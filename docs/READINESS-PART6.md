@@ -20,7 +20,7 @@ Date: 2026-12-17. Branch `claude/jolly-turing-60rnln`, draft PR #1. Scope: every
 | Docker `HEALTHCHECK` | Real container | Healthy after ~9 s |
 | 90 MB synthetic archive through the real container | Real container | See below |
 | Phone-sized browser check (Playwright Chromium, Galaxy-class viewport) | Real browser, local server | Passed after fixing a defect it found (C1) |
-| GitHub Actions run | **Real CI** (GitHub-hosted), after push | Recorded in the PR description once finished |
+| GitHub Actions run 50163700958 (push) and 50163701048 (pull request) on commit `e648925` | **Real CI** on GitHub-hosted runners. Builds the **unmodified** Dockerfile (including the `ghcr.io` uv image). | All jobs passed: 121 tests on Python 3.10 and 3.12, lint, build, Docker build, 12/12 container checks, HEALTHCHECK healthy |
 | Render deploy, Render disk, Render proxy headers, OpenRouter calls, Android device | **Not verified.** Needs a live deploy. | — |
 
 Large-file measurement on the real image, with a 90 MB synthetic transcript of 1,349,000 lines:
