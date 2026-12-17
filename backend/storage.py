@@ -2,6 +2,7 @@
 
 import json
 import os
+import uuid
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -13,8 +14,18 @@ def ensure_data_dir():
     Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
 
 
+def is_valid_conversation_id(conversation_id: str) -> bool:
+    """Only canonical UUIDs are accepted, so an ID can never escape DATA_DIR."""
+    try:
+        return str(uuid.UUID(conversation_id)) == conversation_id
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def get_conversation_path(conversation_id: str) -> str:
     """Get the file path for a conversation."""
+    if not is_valid_conversation_id(conversation_id):
+        raise ValueError("Invalid conversation id")
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
 
 
@@ -37,10 +48,7 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
         "messages": []
     }
 
-    # Save to file
-    path = get_conversation_path(conversation_id)
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    save_conversation(conversation)
 
     return conversation
 
@@ -55,6 +63,9 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
     Returns:
         Conversation dict or None if not found
     """
+    if not is_valid_conversation_id(conversation_id):
+        return None
+
     path = get_conversation_path(conversation_id)
 
     if not os.path.exists(path):
@@ -74,8 +85,10 @@ def save_conversation(conversation: Dict[str, Any]):
     ensure_data_dir()
 
     path = get_conversation_path(conversation['id'])
-    with open(path, 'w') as f:
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, 'w') as f:
         json.dump(conversation, f, indent=2)
+    os.replace(tmp_path, path)
 
 
 def list_conversations() -> List[Dict[str, Any]]:

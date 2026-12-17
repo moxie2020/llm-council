@@ -85,3 +85,9 @@ Then open http://localhost:5173 in your browser.
 - **Frontend:** React + Vite, react-markdown for rendering
 - **Storage:** JSON files in `data/conversations/`
 - **Package Management:** uv for Python, npm for JavaScript
+
+## Cloud deployment
+
+This fork can be deployed to Render with password-protected access. See [DEPLOY.md](DEPLOY.md).
+
+For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app now requires sign-in even locally.

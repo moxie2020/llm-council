@@ -2,14 +2,29 @@
  * API client for the LLM Council backend.
  */
 
-const API_BASE = 'http://localhost:8001';
+// Same-origin by default: in production FastAPI serves the frontend, and in
+// development Vite proxies /api to the backend (see vite.config.js).
+const API_BASE = import.meta.env.VITE_API_BASE ?? '';
+
+/**
+ * fetch() wrapper that sends the session cookie and bounces to the sign-in
+ * page if the session has expired.
+ */
+async function apiFetch(url, options = {}) {
+  const response = await apiFetch(url, { credentials: 'include', ...options });
+  if (response.status === 401) {
+    window.location.href = '/login';
+    throw new Error('Not authenticated');
+  }
+  return response;
+}
 
 export const api = {
   /**
    * List all conversations.
    */
   async listConversations() {
-    const response = await fetch(`${API_BASE}/api/conversations`);
+    const response = await apiFetch(`${API_BASE}/api/conversations`);
     if (!response.ok) {
       throw new Error('Failed to list conversations');
     }
@@ -20,7 +35,7 @@ export const api = {
    * Create a new conversation.
    */
   async createConversation() {
-    const response = await fetch(`${API_BASE}/api/conversations`, {
+    const response = await apiFetch(`${API_BASE}/api/conversations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -37,7 +52,7 @@ export const api = {
    * Get a specific conversation.
    */
   async getConversation(conversationId) {
-    const response = await fetch(
+    const response = await apiFetch(
       `${API_BASE}/api/conversations/${conversationId}`
     );
     if (!response.ok) {
@@ -50,7 +65,7 @@ export const api = {
    * Send a message in a conversation.
    */
   async sendMessage(conversationId, content) {
-    const response = await fetch(
+    const response = await apiFetch(
       `${API_BASE}/api/conversations/${conversationId}/message`,
       {
         method: 'POST',
@@ -74,7 +89,7 @@ export const api = {
    * @returns {Promise<void>}
    */
   async sendMessageStream(conversationId, content, onEvent) {
-    const response = await fetch(
+    const response = await apiFetch(
       `${API_BASE}/api/conversations/${conversationId}/message/stream`,
       {
         method: 'POST',
@@ -91,13 +106,16 @@ export const api = {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
+    // Events can be split across network chunks (common on mobile), so keep
+    // any incomplete trailing line in a buffer until the rest arrives.
+    let buffer = '';
 
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
 
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n');
+      const lines = buffer.split('\n');
+      buffer = done ? '' : lines.pop();
 
       for (const line of lines) {
         if (line.startsWith('data: ')) {
@@ -110,6 +128,8 @@ export const api = {
           }
         }
       }
+
+      if (done) break;
     }
   },
 };

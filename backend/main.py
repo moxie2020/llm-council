@@ -1,27 +1,133 @@
 """FastAPI backend for LLM Council."""
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from typing import List, Dict, Any
+from html import escape
+import os
 import uuid
 import json
 import asyncio
 
-from . import storage
+from . import storage, auth
+from .config import CORS_ORIGINS, FRONTEND_DIST
 from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
-app = FastAPI(title="LLM Council API")
+app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None)
 
-# Enable CORS for local development
+# Paths reachable without logging in
+PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg"}
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    """Gate every route behind the owner's password, except login and health."""
+    path = request.url.path
+    if request.method != "OPTIONS" and path not in PUBLIC_PATHS:
+        if not auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
+            if path.startswith("/api/"):
+                return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+            return RedirectResponse("/login", status_code=303)
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
+
+# CORS only matters for local development, where Vite runs on another port.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+LOGIN_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>LLM Council - Sign in</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f7fa; padding: 16px; }}
+  form {{ width: 100%; max-width: 380px; background: #fff; padding: 28px 24px; border-radius: 12px;
+         box-shadow: 0 2px 12px rgba(0,0,0,.08); }}
+  h1 {{ margin: 0 0 20px; font-size: 22px; color: #333; }}
+  label {{ display: block; font-size: 14px; color: #555; margin-bottom: 8px; }}
+  input {{ width: 100%; font-size: 16px; padding: 14px; border: 1px solid #ccc; border-radius: 8px; }}
+  button {{ width: 100%; margin-top: 16px; font-size: 16px; padding: 14px; border: 0; border-radius: 8px;
+           background: #4a90e2; color: #fff; font-weight: 600; }}
+  .error {{ color: #c0392b; font-size: 14px; margin: 0 0 14px; }}
+</style>
+</head>
+<body>
+<form method="post" action="/login">
+  <h1>LLM Council</h1>
+  {error}
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+  <button type="submit">Sign in</button>
+</form>
+</body>
+</html>"""
+
+
+def _login_page(error: str = "", status_code: int = 200) -> HTMLResponse:
+    error_html = f'<p class="error">{escape(error)}</p>' if error else ""
+    return HTMLResponse(LOGIN_PAGE.format(error=error_html), status_code=status_code)
+
+
+@app.get("/login")
+async def login_form(request: Request):
+    if auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
+        return RedirectResponse("/", status_code=303)
+    if not auth.auth_configured():
+        return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
+    return _login_page()
+
+
+@app.post("/login")
+async def login(request: Request, password: str = Form(...)):
+    ip = request.client.host if request.client else "unknown"
+    if not auth.auth_configured():
+        return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
+    if auth.is_locked_out(ip):
+        return _login_page("Too many failed attempts. Try again in 15 minutes.", 429)
+    if not auth.check_password(password):
+        auth.record_failure(ip)
+        return _login_page("Incorrect password.", 401)
+
+    auth.clear_failures(ip)
+    response = RedirectResponse("/", status_code=303)
+    response.set_cookie(
+        auth.COOKIE_NAME,
+        auth.create_session_token(),
+        max_age=auth.SESSION_SECONDS,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+    return response
+
+
+@app.post("/logout")
+async def logout():
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(auth.COOKIE_NAME, path="/")
+    return response
 
 
 class CreateConversationRequest(BaseModel):
@@ -31,7 +137,7 @@ class CreateConversationRequest(BaseModel):
 
 class SendMessageRequest(BaseModel):
     """Request to send a message in a conversation."""
-    content: str
+    content: str = Field(..., min_length=1, max_length=100_000)
 
 
 class ConversationMetadata(BaseModel):
@@ -50,9 +156,9 @@ class Conversation(BaseModel):
     messages: List[Dict[str, Any]]
 
 
-@app.get("/")
-async def root():
-    """Health check endpoint."""
+@app.get("/api/health")
+async def health():
+    """Health check endpoint (unauthenticated, used by Render)."""
     return {"status": "ok", "service": "LLM Council API"}
 
 
@@ -190,10 +296,36 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
+            # Stop reverse proxies from buffering the stream
+            "X-Accel-Buffering": "no",
         }
     )
 
 
+# --- Built frontend (production) ------------------------------------------
+# Registered last so the API routes above always take precedence.
+if os.path.isdir(FRONTEND_DIST):
+    _assets_dir = os.path.join(FRONTEND_DIST, "assets")
+    if os.path.isdir(_assets_dir):
+        app.mount("/assets", StaticFiles(directory=_assets_dir), name="assets")
+
+    _dist_root = os.path.realpath(FRONTEND_DIST)
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_frontend(full_path: str):
+        """Serve a file from the build if it exists, else the SPA's index.html."""
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not found")
+        candidate = os.path.realpath(os.path.join(_dist_root, full_path))
+        if full_path and candidate.startswith(_dist_root + os.sep) and os.path.isfile(candidate):
+            return FileResponse(candidate)
+        return FileResponse(os.path.join(_dist_root, "index.html"), headers={"Cache-Control": "no-cache"})
+else:
+    @app.get("/", include_in_schema=False)
+    async def root():
+        return {"status": "ok", "service": "LLM Council API", "frontend": "not built"}
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8001")))

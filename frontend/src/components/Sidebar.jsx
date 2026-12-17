@@ -38,6 +38,10 @@ export default function Sidebar({
           ))
         )}
       </div>
+
+      <form className="sidebar-footer" method="post" action="/logout">
+        <button type="submit" className="logout-btn">Sign out</button>
+      </form>
     </div>
   );
 }

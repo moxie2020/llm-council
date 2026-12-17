@@ -13,8 +13,15 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`config.py`**
 - Contains `COUNCIL_MODELS` (list of OpenRouter model identifiers)
 - Contains `CHAIRMAN_MODEL` (model that synthesizes final answer)
+- Every setting can be overridden by environment variable (`COUNCIL_MODELS` comma-separated, `CHAIRMAN_MODEL`, `TITLE_MODEL`, `DATA_DIR`, ...) so the owner can reconfigure from the Render dashboard on a phone
 - Uses environment variable `OPENROUTER_API_KEY` from `.env`
-- Backend runs on **port 8001** (NOT 8000 - user had another app on 8000)
+- Backend runs on **port 8001** locally (NOT 8000 - user had another app on 8000); `$PORT` overrides it in the container
+
+**`auth.py`**
+- Single-owner password auth: `COUNCIL_PASSWORD` env var, HMAC-signed expiring cookie (`council_session`)
+- Signing key mixes `SESSION_SECRET` and the password, so changing either invalidates all sessions
+- Fails closed: no password configured means no login possible
+- In-memory per-IP lockout after 5 failed attempts / 15 min
 
 **`openrouter.py`**
 - `query_model()`: Single async model query
@@ -41,7 +48,9 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
 
 **`main.py`**
-- FastAPI app with CORS enabled for localhost:5173 and localhost:3000
+- `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
+- Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
+- FastAPI app with CORS enabled for localhost:5173 and localhost:3000 (`CORS_ORIGINS`)
 - POST `/api/conversations/{id}/message` returns metadata in addition to stages
 - Metadata includes: label_to_model mapping and aggregate_rankings
 
@@ -116,8 +125,13 @@ All backend modules use relative imports (e.g., `from .config import ...`) not a
 
 ### Port Configuration
 - Backend: 8001 (changed from 8000 to avoid conflict)
-- Frontend: 5173 (Vite default)
-- Update both `backend/main.py` and `frontend/src/api.js` if changing
+- Frontend: 5173 (Vite default); Vite proxies `/api`, `/login`, `/logout` to 8001 so dev is same-origin like production
+- `frontend/src/api.js` uses relative URLs (`VITE_API_BASE` overrides); update `frontend/vite.config.js` if changing the backend port
+
+### Deployment
+- `Dockerfile` (multi-stage: Node builds the frontend, Python serves API + static files) and `render.yaml` Blueprint; see `DEPLOY.md`
+- Conversations persist on a Render disk at `/var/data` (`DATA_DIR=/var/data/conversations`)
+- `storage.py` only accepts canonical UUID conversation IDs (prevents path traversal) and writes atomically
 
 ### Markdown Rendering
 All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
