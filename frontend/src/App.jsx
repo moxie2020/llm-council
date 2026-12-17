@@ -4,12 +4,23 @@ import ChatInterface from './components/ChatInterface';
 import CouncilSettings from './components/CouncilSettings';
 import SpendingDashboard from './components/SpendingDashboard';
 import CostSheet from './components/CostSheet';
-import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon } from './components/Icons';
+import ProjectWorkspace from './components/ProjectWorkspace';
+import SaveToProjectSheet from './components/SaveToProjectSheet';
+import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './components/Icons';
 import { api } from './api';
 import { applyTheme } from './theme';
 import './App.css';
 
-const VIEW_TITLES = { chat: 'Council', history: 'History', spending: 'Spending', settings: 'Settings' };
+const VIEW_TITLES = { chat: 'Council', history: 'History', projects: 'Projects', spending: 'Spending', settings: 'Settings' };
+const SCOPE_KEY = 'council.conversationScope';
+
+function storedScope() {
+  try {
+    return window.localStorage.getItem(SCOPE_KEY) || 'all';
+  } catch {
+    return 'all';
+  }
+}
 
 function newIdempotencyKey() {
   if (window.crypto?.randomUUID) return window.crypto.randomUUID();
@@ -42,6 +53,38 @@ function App() {
   const [roundBusy, setRoundBusy] = useState(false);
   const [roundError, setRoundError] = useState(null);
   const idempotency = useRef(null);
+  // Project workspaces: list, which conversations the history shows ('all' | 'none' | project id),
+  // the project open in the Projects tab, and the "save to project" sheet
+  const [projects, setProjects] = useState([]);
+  const [scope, setScope] = useState(storedScope);
+  const [openProjectId, setOpenProjectId] = useState(null);
+  const [saveTarget, setSaveTarget] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  const loadProjects = useCallback(async () => {
+    try {
+      const list = await api.listProjects();
+      setProjects(list);
+      // A deleted project can't stay selected
+      setScope((s) => (s === 'all' || s === 'none' || list.some((p) => p.id === s) ? s : 'all'));
+    } catch (error) {
+      console.error('Failed to load projects:', error);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SCOPE_KEY, scope);
+    } catch {
+      // storage unavailable: the choice lasts for this visit
+    }
+  }, [scope]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -69,6 +112,9 @@ function App() {
     api.listConversations()
       .then(setConversations)
       .catch((error) => console.error('Failed to load conversations:', error));
+    api.listProjects()
+      .then(setProjects)
+      .catch((error) => console.error('Failed to load projects:', error));
     api.getSettings()
       .then((data) => {
         setSettings(data);
@@ -103,13 +149,16 @@ function App() {
     return () => clearTimeout(timer);
   }, [draft, currentConversationId, view, runMode, singleModel]);
 
-  const handleNewConversation = async () => {
+  /** New conversation: in the given project, else in the project the history is showing. */
+  const handleNewConversation = async (projectId) => {
+    const target = typeof projectId === 'string' ? projectId : (scope !== 'all' && scope !== 'none' ? scope : null);
     try {
-      const newConv = await api.createConversation();
+      const newConv = await api.createConversation(target);
       setConversations([
-        { id: newConv.id, created_at: newConv.created_at, message_count: 0 },
+        { id: newConv.id, created_at: newConv.created_at, message_count: 0, project_id: newConv.project_id },
         ...conversations,
       ]);
+      if (target) loadProjects();
       setCurrentConversationId(newConv.id);
       setSendError(null);
       setView('chat');
@@ -123,6 +172,16 @@ function App() {
     setSendError(null);
     setRoundError(null);
     setView('chat');
+  };
+
+  const handleMoveConversation = async (conversationId, projectId) => {
+    try {
+      await api.moveConversation(conversationId, projectId);
+      await Promise.all([reloadConversation(conversationId), loadConversations(), loadProjects()]);
+      setNotice(projectId ? 'Moved into the project.' : 'Removed from the project.');
+    } catch (error) {
+      setNotice(error.message || 'Could not move the conversation.');
+    }
   };
 
   const handleUiChange = async (prefs) => {
@@ -324,6 +383,7 @@ function App() {
           updateLast({
             mode: event.mode,
             council: { ...event.data, run_id: event.run_id },
+            context: event.context,
             warning: event.warning,
             costEstimate: event.estimate,
           });
@@ -445,10 +505,23 @@ function App() {
         settingsOpen={view === 'settings'}
         onOpenSpending={() => setView(view === 'spending' ? 'chat' : 'spending')}
         spendingOpen={view === 'spending'}
+        projects={projects}
+        scope={scope}
+        onScopeChange={setScope}
+        onOpenProjects={() => setView(view === 'projects' ? 'chat' : 'projects')}
+        projectsOpen={view === 'projects'}
       />
 
       <main className="main-pane">
-        {view === 'spending' ? (
+        {view === 'projects' ? (
+          <ProjectWorkspace
+            projectId={openProjectId}
+            onSelectProject={setOpenProjectId}
+            onProjectsChanged={() => { loadProjects(); loadConversations(); }}
+            onNewConversation={(pid) => { setScope(pid); handleNewConversation(pid); }}
+            onOpenConversation={handleSelectConversation}
+          />
+        ) : view === 'spending' ? (
           <SpendingDashboard onOpenConversation={handleSelectConversation} />
         ) : view === 'settings' ? (
           <CouncilSettings
@@ -486,6 +559,9 @@ function App() {
             roundError={roundError}
             onShowEstimate={() => showEstimateSheet(draft, 'details')}
             onRefresh={() => reloadConversation(currentConversationId)}
+            projects={projects}
+            onMoveConversation={handleMoveConversation}
+            onSaveToProject={setSaveTarget}
           />
         )}
       </main>
@@ -494,6 +570,7 @@ function App() {
         {[
           ['history', 'History', <HistoryIcon key="h" />],
           ['chat', 'Council', <ChatIcon key="c" />],
+          ['projects', 'Projects', <FolderIcon key="p" />],
           ['spending', 'Spending', <SpendIcon key="m" />],
           ['settings', 'Settings', <SettingsIcon key="s" />],
         ].map(([key, label, icon]) => (
@@ -508,6 +585,17 @@ function App() {
           </button>
         ))}
       </nav>
+
+      {saveTarget && currentConversation?.project_id && (
+        <SaveToProjectSheet
+          target={saveTarget}
+          projectId={currentConversation.project_id}
+          onClose={() => setSaveTarget(null)}
+          onSaved={(message) => { setSaveTarget(null); setNotice(message); loadProjects(); }}
+        />
+      )}
+
+      {notice && <div className="toast" role="status">{notice}</div>}
 
       {costSheet && (
         <CostSheet

@@ -64,6 +64,20 @@ SPENDING_DB_PATH = os.getenv("SPENDING_DB_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(DATA_DIR)), "spending.db"
 )
 
+# Project workspaces: original documents, instructions and knowledge entries
+PROJECTS_DIR = os.getenv("PROJECTS_DIR", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "projects"
+)
+
+# Local full-text search index (SQLite FTS5). Derived data: rebuilt from the
+# files above if missing, so it never holds the only copy of anything.
+KNOWLEDGE_DB_PATH = os.getenv("KNOWLEDGE_DB_PATH", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "knowledge.db"
+)
+
+# Largest document accepted for import (bytes)
+MAX_DOCUMENT_BYTES = int(os.getenv("MAX_DOCUMENT_BYTES", str(2 * 1024 * 1024)))
+
 # --- Access control -------------------------------------------------------
 
 # Password required to use the app. If unset, every login is refused (fail closed).

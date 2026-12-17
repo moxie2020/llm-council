@@ -29,7 +29,7 @@ def get_conversation_path(conversation_id: str) -> str:
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
 
 
-def create_conversation(conversation_id: str) -> Dict[str, Any]:
+def create_conversation(conversation_id: str, project_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Create a new conversation.
 
@@ -45,6 +45,7 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
         "id": conversation_id,
         "created_at": datetime.utcnow().isoformat(),
         "title": "New Conversation",
+        "project_id": project_id,
         "messages": []
     }
 
@@ -111,7 +112,8 @@ def list_conversations() -> List[Dict[str, Any]]:
                     "id": data["id"],
                     "created_at": data["created_at"],
                     "title": data.get("title", "New Conversation"),
-                    "message_count": len(data["messages"])
+                    "message_count": len(data["messages"]),
+                    "project_id": data.get("project_id"),
                 })
 
     # Sort by creation time, newest first
@@ -134,7 +136,8 @@ def add_user_message(conversation_id: str, content: str):
 
     conversation["messages"].append({
         "role": "user",
-        "content": content
+        "content": content,
+        "created_at": datetime.utcnow().isoformat(),
     })
 
     save_conversation(conversation)
@@ -167,6 +170,7 @@ def add_assistant_message(
         "stage1": stage1,
         "stage2": stage2,
         "stage3": stage3,
+        "created_at": datetime.utcnow().isoformat(),
         **({"council": council} if council else {}),
         **extra,
     })
@@ -203,3 +207,12 @@ def update_conversation_title(conversation_id: str, title: str):
 
     conversation["title"] = title
     save_conversation(conversation)
+
+
+def set_conversation_project(conversation_id: str, project_id: Optional[str]) -> Dict[str, Any]:
+    conversation = get_conversation(conversation_id)
+    if conversation is None:
+        raise ValueError(f"Conversation {conversation_id} not found")
+    conversation["project_id"] = project_id
+    save_conversation(conversation)
+    return conversation

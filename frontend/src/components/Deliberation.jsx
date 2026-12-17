@@ -52,7 +52,7 @@ function positionSummary(round) {
 }
 
 /** Extended council: stored rounds, a round in progress, and the actions to request another. */
-export function Rounds({ message, costs, onRequestRound, busy, error, canRequest }) {
+export function Rounds({ message, costs, onRequestRound, busy, error, canRequest, onSave }) {
   const rounds = message.rounds || [];
   const pending = message.pendingRound;
   const costOf = (runId) => (costs || []).find((c) => c.run_id === runId) || null;
@@ -77,8 +77,15 @@ export function Rounds({ message, costs, onRequestRound, busy, error, canRequest
             title={`${ROUND_LABELS[round.kind]} responses`}
             defaultOpen={false}
             className="stage1 round-responses"
+            onSave={onSave && ((r) => onSave({ type: 'round_response', model: r.model, round: round.number }, r,
+              `Round ${round.number} ${round.kind}`))}
           />
-          <Stage3 finalResponse={round.synthesis} title="Updated chairman synthesis" defaultOpen />
+          <Stage3
+            finalResponse={round.synthesis}
+            title="Updated chairman synthesis"
+            defaultOpen
+            onSave={onSave && ((r) => onSave({ type: 'round_synthesis', round: round.number }, r, `Round ${round.number} synthesis`))}
+          />
           <CostSummary cost={costOf(round.run_id)} />
         </section>
       ))}

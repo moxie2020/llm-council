@@ -3,6 +3,8 @@ import ReactMarkdown from 'react-markdown';
 import AssistantMessage from './AssistantMessage';
 import CostSummary from './CostSummary';
 import { formatUsd, MODE_LABELS, MODE_HELP } from './money';
+import { api } from '../api';
+import './Projects.css';
 import './ChatInterface.css';
 
 const short = (model) => model?.split('/')[1] || model;
@@ -28,6 +30,39 @@ function orphanRuns(conversation) {
       .filter(Boolean)
   );
   return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id));
+}
+
+/** Project membership and exports for the open conversation. */
+function ConversationTools({ conversation, projects, onMoveConversation, disabled }) {
+  const handleMove = (e) => {
+    const value = e.target.value || null;
+    const target = projects.find((p) => p.id === value);
+    const question = value
+      ? `Move this conversation into “${target?.name}”? Later questions here will use that project’s instructions and knowledge.`
+      : 'Take this conversation out of its project? Later questions here will not use any project knowledge.';
+    if (window.confirm(question)) onMoveConversation(conversation.id, value);
+    else e.target.value = conversation.project_id || '';
+  };
+  return (
+    <div className="conversation-tools">
+      <select
+        className="field"
+        aria-label="Project"
+        value={conversation.project_id || ''}
+        onChange={handleMove}
+        disabled={disabled}
+      >
+        <option value="">No project</option>
+        {projects.map((p) => <option key={p.id} value={p.id}>Project: {p.name}</option>)}
+      </select>
+      {conversation.messages.length > 0 && (
+        <>
+          <a className="btn" href={api.conversationExportUrl(conversation.id, 'markdown')} download>Export .md</a>
+          <a className="btn" href={api.conversationExportUrl(conversation.id, 'json')} download>.json</a>
+        </>
+      )}
+    </div>
+  );
 }
 
 function EstimateLine({ preview, estimating, onShowEstimate }) {
@@ -120,6 +155,9 @@ export default function ChatInterface({
   onRequestRound,
   roundBusy,
   roundError,
+  projects = [],
+  onMoveConversation,
+  onSaveToProject,
 }) {
   const messagesEndRef = useRef(null);
   const expandAll = uiPrefs?.expand_stages === 'all';
@@ -165,9 +203,21 @@ export default function ChatInterface({
     );
   }
 
+  const saveFor = (index) => conversation.project_id && onSaveToProject
+    ? (part, response, label) => onSaveToProject({
+      conversationId: conversation.id, messageIndex: index, part, text: response.response, model: response.model, label,
+    })
+    : null;
+
   return (
     <div className="chat-interface">
       <CouncilBanner activeConfig={activeConfig} onOpenSettings={onOpenSettings} />
+      <ConversationTools
+        conversation={conversation}
+        projects={projects}
+        onMoveConversation={onMoveConversation}
+        disabled={isLoading || roundBusy}
+      />
 
       <div className="messages-container">
         {conversation.messages.length === 0 ? (
@@ -198,6 +248,7 @@ export default function ChatInterface({
                   onRequestRound={onRequestRound}
                   roundBusy={roundBusy}
                   roundError={roundError}
+                  onSave={saveFor(index)}
                 />
               )}
             </div>

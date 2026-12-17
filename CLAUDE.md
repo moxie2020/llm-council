@@ -49,7 +49,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`storage.py`**
 - JSON-based conversation storage in `data/conversations/`
 - Each conversation: `{id, created_at, messages[]}`
-- Assistant messages contain: `{role, mode, stage1, stage2, stage3, metadata, council, failed_models, rounds?}`; `stage3` is null for single/comparison
+- Assistant messages contain: `{role, mode, stage1, stage2, stage3, metadata, council, failed_models, created_at, context?, rounds?}`; `stage3` is null for single/comparison; user messages have `created_at`; conversations may have `project_id`
 - `metadata` (label_to_model, aggregate_rankings, dissent) is persisted for new messages; older messages lack it
 - `append_round()` only appends: original stages are never modified
 
@@ -71,6 +71,14 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40, rounds 2048)
 - `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
 
+**`projects.py`** / **`knowledge.py`** / **`export.py`** - Project workspaces (Part 5)
+- `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes). Same filename -> new version; identical sha256 -> `unchanged`. Only .md/.markdown/.txt/.json, UTF-8, <= `MAX_DOCUMENT_BYTES`
+- Entry kinds: decision, recommendation, hypothesis, rejected, question. `add_entry` enforces: AI author only recommendation/hypothesis/question; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
+- `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25. `build_context()` = instructions + labelled `[S#]` excerpts + rules
+- Context injection: `run_context.current_project_text` set in `_tracked`; `openrouter.query_model` merges it into the system message via `with_project_context` BEFORE `begin_call` (so per-call bounds include it), for every stage except `title`. `_Plan(project_text)` adds the same tokens to every non-title estimate item. Context is computed once per run (`_project_context`) for estimate + run, stored as `context` (sources, not text) on the message / round
+- Rounds exclude the current conversation from retrieval; question runs don't
+- `export.py`: conversation markdown/json, project json bundle (all document versions verbatim) and markdown; text reproduced exactly (fences sized to content)
+
 **`main.py`**
 - `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
 - Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
@@ -79,6 +87,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Modes: `mode` (+ `single_model`) on `/estimate` and `/message[/stream]`; `_prepare_council(mode)` validates only the models that mode calls
 - Extended rounds: `POST /api/conversations/{id}/rounds/estimate` and `/rounds/stream` (`kind`: rebuttal | reconsideration) on the latest extended answer; reserved with `force_confirmation=True`, run kind recorded in `runs.kind`
 - Perspectives: `GET/POST /api/perspectives`, `PUT/DELETE /api/perspectives/{id}`, `POST /api/perspectives/restore-defaults`
+- Projects API: `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/{id}` (delete only when empty), documents (multipart upload with `last_modified`, `GET` text, `/download` original bytes, `DELETE`), entries (`POST` owner, `POST /entries/from-ai` verbatim quote check, `PATCH`, `DELETE`), `GET /search?q=&types=`, `GET /export?format=json|markdown`; `POST /api/conversations {project_id}`, `GET /api/conversations?project_id=<id>|none`, `PATCH /api/conversations/{id}`, `GET /api/conversations/{id}/export`
 - Spending API: `POST /api/conversations/{id}/estimate` (free preview), `GET /api/spending?period=`, `GET /api/spending/balance`, `PUT /api/spending/limits`
 - `/message` and `/message/stream` require `idempotency_key` (+ `approved_max_usd` above the threshold); blocked runs return structured `detail: {code, message}` (402 limits, 409 confirmation/duplicate/busy). After reserving, the council runs as a background task that survives client disconnects; the stream ends with a `cost` event. Conversations include `costs` (per run) and `active_run`
 - Stream emits a `council` event first; `stage1_complete`/`stage2_complete` include `failed_models`; the assistant message stores a `council` record of the config used
@@ -94,6 +103,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - The question draft lives in App so it survives tab switches and is restored if the council refuses to run
 - Handles message sending and metadata storage
 - Mode selector in the composer (remembered as `ui.default_mode`); rounds are requested from the answer, each opens the cost sheet in `round` mode (always requires approval)
+- Projects tab: `ProjectWorkspace.jsx` (Overview, Documents, Knowledge, Search); `SaveToProjectSheet.jsx` saves verbatim AI quotes; `ProjectSources.jsx` shows what was sent; history scope (all / none / project) is kept in localStorage
 - `AssistantMessage.jsx` renders by mode; `Deliberation.jsx` holds the dissent record and rounds; `PerspectiveLibrary.jsx` edits the library
 
 **`components/ChatInterface.jsx`**
@@ -207,7 +217,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds. Run `npm run lint` and `npm run build` in `frontend/`.
+Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 
 Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 

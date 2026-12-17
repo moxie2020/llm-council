@@ -9,7 +9,7 @@ import asyncio
 import httpx
 from typing import List, Dict, Any, Optional
 from .config import OPENROUTER_API_KEY, OPENROUTER_API_URL
-from .run_context import current_run
+from .run_context import current_run, with_project_context
 
 
 async def query_model(
@@ -38,6 +38,8 @@ async def query_model(
         print(f"Refusing untracked paid request to {model}: no spending reservation")
         return None
 
+    # Project context is added before the cost bound is computed from the messages
+    messages = with_project_context(messages, stage)
     call = tracker.begin_call(model, stage, messages)
     if call is None:
         return None

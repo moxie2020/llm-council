@@ -96,6 +96,10 @@ For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app no
 
 Each question can run as **Single** (one model), **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis) or **Extended** (council plus rebuttal and reconsideration rounds, each with its own approved estimate). Members can be given editable perspectives such as Financial analyst or Devil's advocate. Peer review stays anonymous and neutral. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
 
+## Projects
+
+Projects keep separate conversations, original documents (Markdown, text and JSON, stored verbatim with versions), persistent instructions and a knowledge register. The register separates owner decisions, AI recommendations, working hypotheses, rejected proposals and unresolved questions; AI output is never promoted to a decision automatically. Questions in a project draw on that project's material through local full-text search (SQLite FTS5, no extra service), with every excerpt labelled and referenced. Conversations and projects export to Markdown or JSON. See [DEPLOY.md](DEPLOY.md#projects-projects-tab).
+
 ## Spending controls
 
 Every run is estimated before it is sent, with an upper bound covering all stages, reasoning, the chairman and the title. The cost is reserved against server-enforced per-request, daily and monthly limits. Runs above $1 need confirmation. Provider-reported costs are then recorded by model, stage and conversation. The Spending tab shows totals, your OpenRouter balance (read-only) and editable limits. The app never buys credits. See [DEPLOY.md](DEPLOY.md#spending-controls-spending-tab) for how it works and its limitations.

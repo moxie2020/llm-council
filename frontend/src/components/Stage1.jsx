@@ -15,6 +15,7 @@ export default function Stage1({
   title = 'Stage 1: Individual Responses',
   subtitle,
   className = 'stage1',
+  onSave,
 }) {
   const [activeTab, setActiveTab] = useState(0);
 
@@ -55,6 +56,11 @@ export default function Stage1({
         <div className="response-text markdown-content">
           <ReactMarkdown>{active.response}</ReactMarkdown>
         </div>
+        {onSave && (
+          <button type="button" className="btn btn-ghost save-link" onClick={() => onSave(active)}>
+            Save to project…
+          </button>
+        )}
       </div>
     </Collapsible>
   );

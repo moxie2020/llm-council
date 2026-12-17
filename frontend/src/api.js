@@ -164,13 +164,13 @@ export const api = {
   /**
    * Create a new conversation.
    */
-  async createConversation() {
+  async createConversation(projectId = null) {
     const response = await apiFetch(`${API_BASE}/api/conversations`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({}),
+      body: JSON.stringify(projectId ? { project_id: projectId } : {}),
     });
     if (!response.ok) {
       throw new Error('Failed to create conversation');
@@ -189,6 +189,96 @@ export const api = {
       throw new Error('Failed to get conversation');
     }
     return response.json();
+  },
+
+  /** Move a conversation into a project (or out, with null). */
+  moveConversation(conversationId, projectId) {
+    return request(`/api/conversations/${conversationId}`, { method: 'PATCH', body: { project_id: projectId } });
+  },
+
+  /** URL that downloads a conversation export (markdown | json). */
+  conversationExportUrl(conversationId, format = 'markdown') {
+    return `${API_BASE}/api/conversations/${conversationId}/export?format=${format}`;
+  },
+
+  /** Project workspaces. */
+  listProjects() {
+    return request('/api/projects');
+  },
+
+  createProject(project) {
+    return request('/api/projects', { method: 'POST', body: project });
+  },
+
+  getProject(id) {
+    return request(`/api/projects/${id}`);
+  },
+
+  updateProject(id, changes) {
+    return request(`/api/projects/${id}`, { method: 'PATCH', body: changes });
+  },
+
+  deleteProject(id) {
+    return request(`/api/projects/${id}`, { method: 'DELETE' });
+  },
+
+  /** Upload a file unchanged; the file's own date goes with it. */
+  async uploadDocument(projectId, file, note = '') {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    if (file.lastModified) form.append('last_modified', String(file.lastModified));
+    form.append('note', note);
+    const response = await apiFetch(`${API_BASE}/api/projects/${projectId}/documents`, { method: 'POST', body: form });
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // non-JSON body
+    }
+    if (!response.ok) {
+      const detail = data?.detail;
+      throw new Error(typeof detail === 'string' ? detail : `Upload failed (${response.status})`);
+    }
+    return data;
+  },
+
+  getDocument(projectId, documentId, version) {
+    return request(`/api/projects/${projectId}/documents/${documentId}${version ? `?version=${version}` : ''}`);
+  },
+
+  documentDownloadUrl(projectId, documentId, version) {
+    return `${API_BASE}/api/projects/${projectId}/documents/${documentId}/download${version ? `?version=${version}` : ''}`;
+  },
+
+  deleteDocument(projectId, documentId) {
+    return request(`/api/projects/${projectId}/documents/${documentId}`, { method: 'DELETE' });
+  },
+
+  addOwnerEntry(projectId, entry) {
+    return request(`/api/projects/${projectId}/entries`, { method: 'POST', body: entry });
+  },
+
+  /** Save a verbatim quote of AI output (recommendation | hypothesis | question). */
+  addAiEntry(projectId, entry) {
+    return request(`/api/projects/${projectId}/entries/from-ai`, { method: 'POST', body: entry });
+  },
+
+  updateEntry(projectId, entryId, changes) {
+    return request(`/api/projects/${projectId}/entries/${entryId}`, { method: 'PATCH', body: changes });
+  },
+
+  deleteEntry(projectId, entryId) {
+    return request(`/api/projects/${projectId}/entries/${entryId}`, { method: 'DELETE' });
+  },
+
+  searchProject(projectId, q, types) {
+    const params = new URLSearchParams({ q });
+    if (types) params.set('types', types);
+    return request(`/api/projects/${projectId}/search?${params}`);
+  },
+
+  projectExportUrl(projectId, format = 'json') {
+    return `${API_BASE}/api/projects/${projectId}/export?format=${format}`;
   },
 
   /** Perspective library. */

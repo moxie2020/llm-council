@@ -1,5 +1,6 @@
-import { SettingsIcon, PlusIcon, SpendIcon } from './Icons';
+import { SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './Icons';
 import './Sidebar.css';
+import './Projects.css';
 
 export default function Sidebar({
   conversations,
@@ -10,21 +11,40 @@ export default function Sidebar({
   settingsOpen,
   onOpenSpending,
   spendingOpen,
+  projects = [],
+  scope,
+  onScopeChange,
+  onOpenProjects,
+  projectsOpen,
 }) {
+  const projectName = Object.fromEntries(projects.map((p) => [p.id, p.name]));
+  const shown = conversations.filter((c) => (
+    scope === 'all' ? true : scope === 'none' ? !c.project_id : c.project_id === scope
+  ));
+  const scopedProject = scope !== 'all' && scope !== 'none' ? projectName[scope] : null;
   return (
     <aside className="sidebar">
       <div className="sidebar-header">
         <h1 className="sidebar-title">LLM Council</h1>
         <button className="btn btn-primary btn-block" onClick={onNewConversation}>
-          <PlusIcon /> New conversation
+          <PlusIcon /> {scopedProject ? `New in ${scopedProject}` : 'New conversation'}
         </button>
       </div>
 
+      <label className="sidebar-scope">
+        <span className="visually-hidden">Show conversations from</span>
+        <select className="field" value={scope} onChange={(e) => onScopeChange(e.target.value)}>
+          <option value="all">All conversations</option>
+          <option value="none">Not in a project</option>
+          {projects.map((p) => <option key={p.id} value={p.id}>Project: {p.name}</option>)}
+        </select>
+      </label>
+
       <div className="conversation-list">
-        {conversations.length === 0 ? (
+        {shown.length === 0 ? (
           <div className="no-conversations">No conversations yet</div>
         ) : (
-          conversations.map((conv) => (
+          shown.map((conv) => (
             <button
               key={conv.id}
               className={`conversation-item ${
@@ -38,6 +58,9 @@ export default function Sidebar({
               <div className="conversation-meta">
                 {conv.message_count} messages
                 {conv.created_at && ` · ${new Date(conv.created_at + 'Z').toLocaleDateString()}`}
+                {scope === 'all' && conv.project_id && projectName[conv.project_id] && (
+                  <span className="conversation-project"> · {projectName[conv.project_id]}</span>
+                )}
               </div>
             </button>
           ))
@@ -45,6 +68,12 @@ export default function Sidebar({
       </div>
 
       <div className="sidebar-footer">
+        <button
+          className={`btn btn-block desktop-only ${projectsOpen ? 'btn-primary' : ''}`}
+          onClick={onOpenProjects}
+        >
+          <FolderIcon /> {projectsOpen ? 'Back to council' : 'Projects'}
+        </button>
         <button
           className={`btn btn-block desktop-only ${spendingOpen ? 'btn-primary' : ''}`}
           onClick={onOpenSpending}

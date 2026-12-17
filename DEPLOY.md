@@ -62,6 +62,33 @@ An answer can have at most four rounds.
 
 **Limitation.** The no-fabrication rule, the required sections and the dissent rules are instructions to the models, not guarantees. A model can still invent a source or underplay a disagreement. The app flags missing sections and keeps the originals and the dissent record visible so you can check, but it does not fact-check content.
 
+### Projects (Projects tab)
+
+A project is a separate workspace with its own documents, instructions, knowledge register and conversations. Tap **Projects**, then **New project**.
+
+- **Conversations**: tap **New conversation here** in a project, or pick a project from the menu at the top of a conversation to move it in or out. The History tab's menu shows all conversations, those outside projects, or one project's.
+- **Instructions**: written by you and sent with every question in the project, to every model. Title generation is the only call that doesn't get them. Every saved version is kept.
+- **Documents**: **Import files** opens the phone's file picker for Markdown (`.md`), text (`.txt`) and JSON (`.json`) files, up to 2 MB each (`MAX_DOCUMENT_BYTES`). The exact bytes are stored with the file name, the import time, the file's own date (as the phone reports it), the size and a SHA-256 hash. Importing a file with the same name adds a new version; earlier versions stay viewable and downloadable. An identical re-import is recognised and not stored twice. Documents are never summarised or rewritten. Tap a document to read it with line numbers, or **Download original**.
+- **Knowledge register**: entries are typed and attributed:
+  - **Owner decision**: recorded only by you, and only after you tick *I confirm this is my decision*.
+  - **AI recommendation**, **Working hypothesis**, **Unresolved question**: tap **Save to project…** under any answer or synthesis. Trim the passage but don't reword it: the server checks it is word for word from that stored output and records the model, the stage and the conversation. AI text can't be edited afterwards, only annotated.
+  - **Rejected proposal**: recorded by you.
+  - Tap **Decide…** or **Reject…** on an AI recommendation to record your own decision or rejection in your own words. The recommendation itself never changes type; it is only marked *decided* or *rejected* because your separate entry points to it. Nothing is ever promoted automatically, and a council run never writes to the register.
+- **Search**: full-text search of the project's documents, register and earlier conversations, with stemming ("rota" finds "rotas"). Each result says exactly where it came from: file and version, line range or JSON path, speaker and date when the source has them, or the conversation and model.
+- **Retrieval**: before each question in a project, the same local search picks the best-matching excerpts (up to 12,000 characters by default, adjustable or switchable off in Overview). They are sent with the instructions, each labelled with its kind (ORIGINAL SOURCE, OWNER DECISION, AI RECOMMENDATION (not a decision), WORKING HYPOTHESIS, REJECTED PROPOSAL, UNRESOLVED QUESTION, earlier question or AI output) and an `[S1]`-style reference. The models are told that only owner decisions are decisions and that they must not invent sources. The added text is part of the cost estimate. Each answer shows which sources were sent under **Project: …**. The search runs inside the app on SQLite FTS5: no other service, no embeddings, no extra cost.
+- **Export**: a conversation exports as Markdown or JSON from the buttons at its top. A project exports from Overview as JSON (everything: every document version verbatim, instruction history, the register, conversations with costs) or as Markdown for reading. Exports reproduce stored text exactly.
+
+Only an empty project can be deleted. Move its conversations out and delete its documents and entries first, after exporting it.
+
+### Limitations of project retrieval
+
+- **Keyword search, not meaning.** Retrieval matches words (with stemming), not ideas. A question phrased differently from the source can miss it. Use the Search tab to check what a question will find.
+- **Excerpts lose context.** Models see passages, not whole documents, so they can misread them. The originals stay authoritative; check any `[S#]` citation against them.
+- **Labels are instructions, not guarantees.** Models are told what each label means, but a model can still present an AI recommendation or a rejected proposal as settled. The register itself never changes types without you.
+- **Prior AI output is retrieved with its model name.** Earlier answers in a project can be sent to later runs, including to stage 2 evaluators. The current run's answers stay anonymous.
+- **Verbatim checks ignore whitespace.** A quote saved from AI output must match the stored text word for word, but differences in spaces and line breaks are tolerated.
+- **The search index is derived data.** It lives in `knowledge.db` next to the conversations and is rebuilt from the stored files if it is missing. Deleting it loses nothing.
+
 ### Spending controls (Spending tab)
 
 The app never buys OpenRouter credits and has no way to: it only reads your balance.
@@ -131,6 +158,8 @@ Saving an environment change triggers a redeploy.
 | Change login length | `SESSION_DAYS` (default 30) |
 | Rotate the API key | Edit `OPENROUTER_API_KEY` |
 | Move the spending records | `SPENDING_DB_PATH` (default `/var/data/spending.db`, next to the conversations) |
+| Move project files | `PROJECTS_DIR` (default `/var/data/projects`) and `KNOWLEDGE_DB_PATH` (default `/var/data/knowledge.db`, a rebuildable search index) |
+| Change the document size limit | `MAX_DOCUMENT_BYTES` (default 2097152, i.e. 2 MB) |
 
 `COUNCIL_MODELS` and `CHAIRMAN_MODEL` only seed the **first** saved council, when no settings file exists yet. After that, use the Settings tab.
 

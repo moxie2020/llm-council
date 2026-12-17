@@ -1,8 +1,9 @@
 """FastAPI backend for LLM Council."""
 
-from fastapi import FastAPI, HTTPException, Request, Form
+from fastapi import FastAPI, HTTPException, Request, Form, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse
+from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse, Response
+from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import List, Dict, Any, Optional, Literal
@@ -16,8 +17,8 @@ import asyncio
 from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import storage, auth, settings_store, models_catalog, spending
-from .run_context import current_run
+from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export
+from .run_context import current_run, current_project_text
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .council import (
     MODES, ROUND_KINDS, MAX_ROUNDS, generate_conversation_title, stage1_collect_responses,
@@ -31,6 +32,11 @@ async def lifespan(_app):
     recovered = spending.recover_interrupted()
     if recovered:
         print(f"Marked {recovered} interrupted council run(s) after restart")
+    # The search index is derived data: (re)built from the stored files if missing
+    try:
+        knowledge.ensure_ready()
+    except Exception as e:  # search degrades; stored data is unaffected
+        print(f"Knowledge index unavailable: {e}")
     yield
 
 
@@ -149,8 +155,8 @@ async def logout():
 
 
 class CreateConversationRequest(BaseModel):
-    """Request to create a new conversation."""
-    pass
+    """Request to create a new conversation, optionally inside a project."""
+    project_id: Optional[str] = None
 
 
 class SendMessageRequest(BaseModel):
@@ -206,6 +212,7 @@ class ConversationMetadata(BaseModel):
     created_at: str
     title: str
     message_count: int
+    project_id: Optional[str] = None
 
 
 class Conversation(BaseModel):
@@ -214,6 +221,7 @@ class Conversation(BaseModel):
     created_at: str
     title: str
     messages: List[Dict[str, Any]]
+    project_id: Optional[str] = None
     costs: List[Dict[str, Any]] = Field(default_factory=list)
     active_run: Optional[Dict[str, Any]] = None
 
@@ -450,16 +458,34 @@ async def health():
 
 
 @app.get("/api/conversations", response_model=List[ConversationMetadata])
-async def list_conversations():
-    """List all conversations (metadata only)."""
-    return storage.list_conversations()
+async def list_conversations(project_id: Optional[str] = None):
+    """
+    List conversations (metadata only). `project_id` filters to one project;
+    `project_id=none` lists conversations outside any project.
+    """
+    conversations = storage.list_conversations()
+    if project_id == "none":
+        return [c for c in conversations if not c.get("project_id")]
+    if project_id:
+        return [c for c in conversations if c.get("project_id") == project_id]
+    return conversations
+
+
+def _require_project(project_id: str) -> Dict[str, Any]:
+    project = projects.get_project(project_id) if projects.is_valid_id(project_id) else None
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
 
 
 @app.post("/api/conversations", response_model=Conversation)
-async def create_conversation(request: CreateConversationRequest):
-    """Create a new conversation."""
+async def create_conversation(request: CreateConversationRequest = None):
+    """Create a new conversation, inside a project when project_id is given."""
+    project_id = request.project_id if request else None
+    if project_id:
+        _require_project(project_id)
     conversation_id = str(uuid.uuid4())
-    conversation = storage.create_conversation(conversation_id)
+    conversation = storage.create_conversation(conversation_id, project_id)
     return conversation
 
 
@@ -534,12 +560,46 @@ async def _estimate_response(council: Dict[str, Any], make_estimate, force_confi
     return result
 
 
-def _question_estimator(content: str, council: Dict[str, Any], mode: str, include_title: bool):
+def _question_estimator(content: str, council: Dict[str, Any], mode: str, include_title: bool,
+                        context: Optional[Dict[str, Any]] = None):
     return lambda: spending.estimate_run(
         content, council["config"], include_title=include_title, mode=mode,
         single_model=council["members"][0] if mode == "single" else None,
-        perspectives=council["perspectives"],
+        perspectives=council["perspectives"], project_text=(context or {}).get("text"),
     )
+
+
+def _project_context(conversation: Dict[str, Any], question: str,
+                     exclude_conversation: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Instructions and retrieved material for a question in a project conversation,
+    computed once and used for both the estimate and the run. None outside a project.
+    """
+    project_id = conversation.get("project_id")
+    project = projects.get_project(project_id) if project_id else None
+    if project is None:
+        return None
+    try:
+        built = knowledge.build_context(project, question, exclude_conversation)
+    except Exception as e:  # retrieval is best-effort; instructions still apply
+        print(f"Retrieval failed for project {project_id}: {e}")
+        built = knowledge.build_context({**project, "retrieval": {"enabled": False}}, question)
+        built["retrieval_error"] = "Project search was unavailable; only the project instructions were included."
+    return {"project_id": project_id, "project_name": project["name"], **built}
+
+
+def _context_record(context: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """What is stored with an answer and shown to the owner: which project material the models saw."""
+    if not context:
+        return None
+    return {k: context.get(k) for k in ("project_id", "project_name", "instructions", "sources", "retrieval_error")}
+
+
+def _reindex(conversation_id: str) -> None:
+    try:
+        knowledge.index_conversation(conversation_id)
+    except Exception as e:
+        print(f"Could not index conversation {conversation_id}: {e}")
 
 
 @app.post("/api/conversations/{conversation_id}/estimate")
@@ -553,9 +613,12 @@ async def estimate_message(conversation_id: str, request: EstimateRequest):
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     council = await _prepare_council(request.mode, request.single_model)
-    return await _estimate_response(
-        council, _question_estimator(request.content, council, request.mode, len(conversation["messages"]) == 0)
+    context = _project_context(conversation, request.content)
+    result = await _estimate_response(
+        council, _question_estimator(request.content, council, request.mode, len(conversation["messages"]) == 0, context)
     )
+    result["context"] = _context_record(context)
+    return result
 
 
 def _launch(run_id: str, coro) -> Dict[str, Any]:
@@ -579,8 +642,9 @@ async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[
     council = await _prepare_council(request.mode, request.single_model)
     if council["error"]:
         raise _blocked(409, {"code": "model_unavailable", "message": council["error"]})
+    context = _project_context(conversation, request.content)
     try:
-        estimate = await _question_estimator(request.content, council, request.mode, is_first_message)()
+        estimate = await _question_estimator(request.content, council, request.mode, is_first_message, context)()
     except spending.CostBoundError as e:
         raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
     try:
@@ -593,18 +657,22 @@ async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[
 
     # Reserved: from here on the run proceeds even if the client disconnects
     storage.add_user_message(conversation_id, request.content)
+    _reindex(conversation_id)
     return _launch(run_id, lambda emit: _run_council_job(
-        run_id, conversation_id, request.content, council, estimate, emit
+        run_id, conversation_id, request.content, council, estimate, emit, context
     ))
 
 
-async def _tracked(run_id: str, reserved: float, reasoning: Dict[str, str], emit, body) -> Dict[str, Any]:
+async def _tracked(run_id: str, reserved: float, reasoning: Dict[str, str], emit, body,
+                   project_text: Optional[str] = None) -> Dict[str, Any]:
     """
     Run `body(tracker)` under a spending tracker, then settle the run and emit
     its cost. Every paid call inside goes through the tracker; none is retried.
+    Project text (if any) is added to every paid call except the title.
     """
     tracker = spending.RunTracker(run_id, reserved, reasoning)
     current_run.set(tracker)  # task-local; inherited by tasks created below
+    current_project_text.set(project_text)
     status, error = "completed", None
     result: Dict[str, Any] = {}
     try:
@@ -627,7 +695,7 @@ async def _tracked(run_id: str, reserved: float, reasoning: Dict[str, str], emit
     return result
 
 
-async def _run_council_job(run_id, conversation_id, content, council, estimate, emit) -> Dict[str, Any]:
+async def _run_council_job(run_id, conversation_id, content, council, estimate, emit, context=None) -> Dict[str, Any]:
     """Run the chosen mode. Stage 1 answers are always independent and in parallel."""
     config = council["config"]
     mode = council["record"]["mode"]
@@ -638,7 +706,7 @@ async def _run_council_job(run_id, conversation_id, content, council, estimate, 
     async def body(tracker):
         emit({
             "type": "council", "data": council["record"], "warning": council["warning"],
-            "run_id": run_id, "mode": mode,
+            "run_id": run_id, "mode": mode, "context": _context_record(context),
             "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]},
         })
 
@@ -685,19 +753,23 @@ async def _run_council_job(run_id, conversation_id, content, council, estimate, 
             storage.update_conversation_title(conversation_id, title)
             emit({"type": "title_complete", "data": {"title": title}})
 
+        extra = {"context": _context_record(context)} if context else {}
         storage.add_assistant_message(
             conversation_id, stage1_results, stage2_results, stage3_result, record,
-            mode=mode, metadata=metadata, failed_models=failed,
+            mode=mode, metadata=metadata, failed_models=failed, **extra,
         )
+        _reindex(conversation_id)
         return {
             "stage1": stage1_results, "stage2": stage2_results, "stage3": stage3_result,
             "metadata": {
                 **metadata, "mode": mode, "council": council["record"], "failed_models": failed,
                 "skipped_calls": tracker.refused, "warning": council["warning"], "run_id": run_id,
+                "context": _context_record(context),
             },
         }
 
-    return await _tracked(run_id, estimate["total_usd"], config.get("reasoning") or {}, emit, body)
+    return await _tracked(run_id, estimate["total_usd"], config.get("reasoning") or {}, emit, body,
+                          (context or {}).get("text"))
 
 
 @app.post("/api/conversations/{conversation_id}/message")
@@ -777,7 +849,10 @@ async def _round_context(conversation_id: str, kind: str) -> Dict[str, Any]:
         warning = f"Model availability could not be verified ({check['error']})."
     effort = record.get("reasoning") or {}
     previous = rounds[-1]["synthesis"]["response"] if rounds else stage3.get("response", "")
+    # This conversation's own deliberation is already in the round prompts
+    context = _project_context(conversation, question, exclude_conversation=conversation_id)
     return {
+        "context": context,
         "index": index, "question": question, "message": message, "rounds": rounds,
         "chairman": chairman, "effort": effort,
         "reasoning": {m: {"effort": e} for m, e in effort.items() if e in settings_store.REASONING_EFFORTS},
@@ -790,6 +865,7 @@ def _round_estimator(ctx: Dict[str, Any], kind: str):
     return lambda: spending.estimate_round(
         kind, ctx["question"], ctx["message"]["stage1"], ctx["message"].get("stage2") or [],
         ctx["rounds"], ctx["previous"], ctx["chairman"], ctx["effort"],
+        project_text=(ctx.get("context") or {}).get("text"),
     )
 
 
@@ -797,7 +873,9 @@ def _round_estimator(ctx: Dict[str, Any], kind: str):
 async def estimate_round(conversation_id: str, request: RoundRequest):
     """Cost of one more rebuttal or reconsideration round. Always needs confirmation."""
     ctx = await _round_context(conversation_id, request.kind)
-    return await _estimate_response(ctx, _round_estimator(ctx, request.kind), force_confirmation=True)
+    result = await _estimate_response(ctx, _round_estimator(ctx, request.kind), force_confirmation=True)
+    result["context"] = _context_record(ctx["context"])
+    return result
 
 
 @app.post("/api/conversations/{conversation_id}/rounds/stream")
@@ -825,6 +903,7 @@ async def run_round_stream(conversation_id: str, request: RunRoundRequest):
         async def body(tracker):
             emit({"type": "round_start", "kind": request.kind, "run_id": run_id,
                   "round_number": len(ctx["rounds"]) + 1, "warning": ctx["warning"],
+                  "context": _context_record(ctx["context"]),
                   "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]}})
             msg = ctx["message"]
             result = await run_round(
@@ -833,13 +912,367 @@ async def run_round_stream(conversation_id: str, request: RunRoundRequest):
                 on_members_done=lambda r: emit({"type": "round_responses", "data": r}),
             )
             result.update(run_id=run_id, number=len(ctx["rounds"]) + 1)
+            if ctx["context"]:
+                result["context"] = _context_record(ctx["context"])
             storage.append_round(conversation_id, ctx["index"], result)
+            _reindex(conversation_id)
             emit({"type": "round_complete", "data": result})
             return {"round": result}
 
-        return await _tracked(run_id, estimate["total_usd"], ctx["effort"], emit, body)
+        return await _tracked(run_id, estimate["total_usd"], ctx["effort"], emit, body,
+                              (ctx["context"] or {}).get("text"))
 
     return _sse(_launch(run_id, job)["queue"])
+
+
+# --- Project workspaces -------------------------------------------------------
+
+class ProjectIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str = Field(default="", max_length=2000)
+    instructions: str = Field(default="", max_length=projects.MAX_INSTRUCTIONS)
+
+
+class RetrievalIn(BaseModel):
+    enabled: Optional[bool] = None
+    max_context_chars: Optional[int] = Field(default=None, ge=1000, le=60_000)
+
+
+class ProjectPatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    instructions: Optional[str] = Field(default=None, max_length=projects.MAX_INSTRUCTIONS)
+    retrieval: Optional[RetrievalIn] = None
+
+
+class OwnerEntryIn(BaseModel):
+    kind: Literal["decision", "hypothesis", "rejected", "question"]
+    text: str = Field(..., min_length=1, max_length=20_000)
+    note: str = Field(default="", max_length=4000)
+    # The entry this responds to, e.g. the AI recommendation being decided or rejected
+    based_on: Optional[str] = None
+    # Required for decisions: the owner explicitly confirms this is their decision
+    owner_confirmed: bool = False
+
+
+class AiEntryIn(BaseModel):
+    """A verbatim quote from a stored AI output, saved as a recommendation, hypothesis or question."""
+    kind: Literal["recommendation", "hypothesis", "question"]
+    conversation_id: str
+    message_index: int = Field(..., ge=0)
+    part: Dict[str, Any]
+    quote: str = Field(..., min_length=1, max_length=20_000)
+    note: str = Field(default="", max_length=4000)
+
+
+class EntryPatch(BaseModel):
+    text: Optional[str] = Field(default=None, min_length=1, max_length=20_000)
+    note: Optional[str] = Field(default=None, max_length=4000)
+
+
+class ConversationPatch(BaseModel):
+    project_id: Optional[str] = None
+
+
+def _project_error(e: projects.ProjectError) -> HTTPException:
+    return HTTPException(status_code=422, detail=str(e))
+
+
+def _project_summary(project: Dict[str, Any], conversations: List[Dict[str, Any]]) -> Dict[str, Any]:
+    pid = project["id"]
+    return {
+        **{k: project.get(k) for k in ("id", "name", "description", "created_at", "updated_at")},
+        "document_count": len(projects.list_documents(pid)),
+        "entry_count": len(projects.list_entries(pid)),
+        "conversation_count": sum(1 for c in conversations if c.get("project_id") == pid),
+        "has_instructions": bool((project.get("instructions") or "").strip()),
+    }
+
+
+def _reindex_entries(project_id: str) -> None:
+    try:
+        knowledge.index_entries(project_id)
+    except Exception as e:
+        print(f"Could not index entries of project {project_id}: {e}")
+
+
+@app.get("/api/projects")
+async def list_projects():
+    conversations = storage.list_conversations()
+    return [_project_summary(p, conversations) for p in projects.list_projects()]
+
+
+@app.post("/api/projects")
+async def create_project(body: ProjectIn):
+    return projects.create_project(body.name.strip(), body.description.strip(), body.instructions)
+
+
+@app.get("/api/projects/{project_id}")
+async def get_project(project_id: str):
+    project = _require_project(project_id)
+    return {
+        **project,
+        "documents": projects.list_documents(project_id),
+        "entries": projects.list_entries(project_id),
+        "entry_kinds": projects.ENTRY_KINDS,
+        "conversations": [c for c in storage.list_conversations() if c.get("project_id") == project_id],
+    }
+
+
+@app.patch("/api/projects/{project_id}")
+async def update_project(project_id: str, body: ProjectPatch):
+    _require_project(project_id)
+    changes = body.model_dump(exclude_none=True)
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+    if "retrieval" in changes:
+        changes["retrieval"] = {k: v for k, v in changes["retrieval"].items() if v is not None}
+    try:
+        return projects.update_project(project_id, changes)
+    except projects.ProjectError as e:
+        raise _project_error(e)
+
+
+@app.delete("/api/projects/{project_id}")
+async def delete_project(project_id: str):
+    _require_project(project_id)
+    if any(c.get("project_id") == project_id for c in storage.list_conversations()):
+        raise HTTPException(status_code=409, detail="Move or export this project's conversations first.")
+    try:
+        projects.delete_project(project_id)
+    except projects.ProjectError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {"deleted": project_id}
+
+
+def _parse_client_date(value: Optional[str]) -> Optional[str]:
+    """The file's own modification time as reported by the browser (ms since epoch or ISO)."""
+    if not value:
+        return None
+    from datetime import datetime, timezone
+    try:
+        if value.isdigit():
+            return datetime.fromtimestamp(int(value) / 1000, tz=timezone.utc).isoformat(timespec="seconds")
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).isoformat(timespec="seconds")
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+@app.post("/api/projects/{project_id}/documents")
+async def upload_document(
+    project_id: str,
+    file: UploadFile = File(...),
+    last_modified: Optional[str] = Form(default=None),
+    note: str = Form(default="", max_length=2000),
+):
+    """Import a Markdown, text or JSON file. The bytes are stored unchanged; same name = new version."""
+    _require_project(project_id)
+    data = await file.read(projects.MAX_DOCUMENT_BYTES + 1)
+    try:
+        result = projects.import_document(
+            project_id, file.filename or "", data, _parse_client_date(last_modified), note.strip()
+        )
+    except projects.ProjectError as e:
+        raise _project_error(e)
+    if result["status"] != "unchanged":
+        try:
+            knowledge.index_document(project_id, result["document"]["id"])
+        except Exception as e:
+            print(f"Could not index document: {e}")
+    return result
+
+
+def _require_document(project_id: str, document_id: str) -> Dict[str, Any]:
+    _require_project(project_id)
+    meta = projects.get_document(project_id, document_id) if projects.is_valid_id(document_id) else None
+    if meta is None:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return meta
+
+
+@app.get("/api/projects/{project_id}/documents")
+async def list_documents(project_id: str):
+    _require_project(project_id)
+    return projects.list_documents(project_id)
+
+
+@app.get("/api/projects/{project_id}/documents/{document_id}")
+async def get_document(project_id: str, document_id: str, version: Optional[int] = None):
+    """A document version's metadata and its exact text."""
+    meta = _require_document(project_id, document_id)
+    data = projects.read_version(project_id, document_id, version)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Version not found")
+    number = version or meta["versions"][-1]["version"]
+    return {"document": meta, "version": number, "text": data.decode("utf-8-sig")}
+
+
+@app.get("/api/projects/{project_id}/documents/{document_id}/download")
+async def download_document(project_id: str, document_id: str, version: Optional[int] = None):
+    """The original uploaded bytes of a version, as a file download."""
+    meta = _require_document(project_id, document_id)
+    data = projects.read_version(project_id, document_id, version)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Version not found")
+    number = version or meta["versions"][-1]["version"]
+    name = meta["filename"]
+    if number != meta["versions"][-1]["version"]:
+        stem, dot, ext = name.rpartition(".")
+        name = f"{stem}.v{number}.{ext}" if dot else f"{name}.v{number}"
+    media = {"json": "application/json", "markdown": "text/markdown", "text": "text/plain"}[meta["kind"]]
+    return Response(data, media_type=f"{media}; charset=utf-8", headers=_attachment(name))
+
+
+def _attachment(filename: str) -> Dict[str, str]:
+    ascii_name = re.sub(r'[^A-Za-z0-9._ -]', "_", filename) or "download"
+    return {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"}
+
+
+@app.delete("/api/projects/{project_id}/documents/{document_id}")
+async def delete_document(project_id: str, document_id: str):
+    _require_document(project_id, document_id)
+    projects.delete_document(project_id, document_id)
+    try:
+        knowledge.remove_document(document_id)
+    except Exception as e:
+        print(f"Could not unindex document: {e}")
+    return {"deleted": document_id}
+
+
+@app.get("/api/projects/{project_id}/entries")
+async def list_entries(project_id: str):
+    _require_project(project_id)
+    return projects.list_entries(project_id)
+
+
+@app.post("/api/projects/{project_id}/entries")
+async def add_owner_entry(project_id: str, body: OwnerEntryIn):
+    """An entry written by the owner. Decisions require explicit confirmation."""
+    _require_project(project_id)
+    entry = {"kind": body.kind, "author": "owner", "text": body.text, "note": body.note.strip()}
+    if body.based_on:
+        entry["based_on"] = body.based_on
+    if body.kind == "decision":
+        entry["owner_confirmed"] = body.owner_confirmed
+    try:
+        created = projects.add_entry(project_id, entry)
+    except projects.ProjectError as e:
+        raise _project_error(e)
+    _reindex_entries(project_id)
+    return created
+
+
+@app.post("/api/projects/{project_id}/entries/from-ai")
+async def add_ai_entry(project_id: str, body: AiEntryIn):
+    """
+    Save part of a stored AI output to the project. The quote must appear in
+    that output exactly; it is attributed to its model and never becomes a decision.
+    """
+    project = _require_project(project_id)
+    conversation = storage.get_conversation(body.conversation_id) if storage.is_valid_conversation_id(body.conversation_id) else None
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if conversation.get("project_id") != project_id:
+        raise HTTPException(status_code=422, detail="That conversation is not part of this project.")
+    messages = conversation["messages"]
+    if body.message_index >= len(messages) or messages[body.message_index].get("role") != "assistant":
+        raise HTTPException(status_code=404, detail="Message not found")
+    part = projects.message_part_text(messages[body.message_index], body.part)
+    if part is None:
+        raise HTTPException(status_code=404, detail="That part of the answer was not found")
+    quote_text = body.quote.strip()
+    if quote_text not in part["text"] and projects.normalize_ws(quote_text) not in projects.normalize_ws(part["text"]):
+        raise HTTPException(status_code=422, detail="The quote must be copied exactly from the AI output.")
+    entry = {
+        "kind": body.kind, "author": "ai", "text": quote_text, "note": body.note.strip(),
+        "source": {
+            "conversation_id": body.conversation_id, "conversation_title": conversation.get("title"),
+            "message_index": body.message_index, "part": body.part, "model": part["model"], "label": part["label"],
+        },
+    }
+    try:
+        created = projects.add_entry(project["id"], entry)
+    except projects.ProjectError as e:
+        raise _project_error(e)
+    _reindex_entries(project_id)
+    return created
+
+
+@app.patch("/api/projects/{project_id}/entries/{entry_id}")
+async def update_entry(project_id: str, entry_id: str, body: EntryPatch):
+    _require_project(project_id)
+    try:
+        updated = projects.update_entry(project_id, entry_id, body.model_dump(exclude_none=True))
+    except projects.ProjectError as e:
+        raise _project_error(e)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    _reindex_entries(project_id)
+    return updated
+
+
+@app.delete("/api/projects/{project_id}/entries/{entry_id}")
+async def delete_entry(project_id: str, entry_id: str):
+    _require_project(project_id)
+    try:
+        deleted = projects.delete_entry(project_id, entry_id)
+    except projects.ProjectError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    _reindex_entries(project_id)
+    return {"deleted": entry_id}
+
+
+@app.get("/api/projects/{project_id}/search")
+async def search_project(
+    project_id: str,
+    q: str = Query(..., min_length=1, max_length=500),
+    types: Optional[str] = Query(default=None, pattern=r"^(document|entry|conversation)(,(document|entry|conversation))*$"),
+):
+    """Local full-text search over this project's documents, knowledge entries and conversations."""
+    _require_project(project_id)
+    results = knowledge.search(project_id, q, limit=30, source_types=types.split(",") if types else None)
+    return [{**r, "reference": knowledge.reference(r)} for r in results]
+
+
+@app.get("/api/projects/{project_id}/export")
+async def export_project(project_id: str, format: Literal["json", "markdown"] = "json"):
+    project = _require_project(project_id)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", project["name"]).strip("-").lower() or "project"
+    if format == "markdown":
+        return Response(export.project_markdown(project_id), media_type="text/markdown; charset=utf-8",
+                        headers=_attachment(f"{slug}.md"))
+    bundle = export.project_json(project_id, spending.runs_for_conversation)
+    return Response(json.dumps(bundle, indent=2, ensure_ascii=False), media_type="application/json",
+                    headers=_attachment(f"{slug}.json"))
+
+
+@app.patch("/api/conversations/{conversation_id}")
+async def update_conversation(conversation_id: str, body: ConversationPatch):
+    """Move a conversation into a project, or out of one (project_id null)."""
+    if storage.get_conversation(conversation_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if body.project_id:
+        _require_project(body.project_id)
+    storage.set_conversation_project(conversation_id, body.project_id)
+    _reindex(conversation_id)
+    conversation = storage.get_conversation(conversation_id)
+    return {k: conversation.get(k) for k in ("id", "title", "project_id")}
+
+
+@app.get("/api/conversations/{conversation_id}/export")
+async def export_conversation(conversation_id: str, format: Literal["json", "markdown"] = "markdown"):
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    costs = spending.runs_for_conversation(conversation_id)
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", conversation.get("title") or "conversation").strip("-").lower() or "conversation"
+    if format == "markdown":
+        return Response(export.conversation_markdown(conversation, costs), media_type="text/markdown; charset=utf-8",
+                        headers=_attachment(f"{slug}.md"))
+    return Response(json.dumps(export.conversation_json(conversation, costs), indent=2, ensure_ascii=False),
+                    media_type="application/json", headers=_attachment(f"{slug}.json"))
 
 
 # --- Spending dashboard -----------------------------------------------------

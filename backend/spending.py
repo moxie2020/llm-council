@@ -47,7 +47,7 @@ from .config import (
 from .council import (
     build_chairman_prompt, build_ranking_prompt, build_title_prompt, round_messages, stage1_messages,
 )
-from .run_context import current_run  # noqa: F401  (re-exported for callers)
+from .run_context import current_run, with_project_context  # noqa: F401  (current_run re-exported for callers)
 
 # Extra output tokens allowed when a reasoning effort is set for a model.
 # Reasoning tokens are billed as output and count against max_tokens.
@@ -150,9 +150,14 @@ async def _require_catalog() -> Dict[str, Any]:
 class _Plan:
     """Itemised upper bound for a set of calls."""
 
-    def __init__(self, reasoning: Dict[str, str]):
+    def __init__(self, reasoning: Dict[str, str], project_text: Optional[str] = None):
         self.limits = settings_store.get_spending_limits()
         self.reasoning = reasoning or {}
+        # Project context is sent with every call except the title
+        self.project_tokens = (
+            estimate_tokens(with_project_context([], "stage1", project_text)[0]["content"]) + MESSAGE_OVERHEAD_TOKENS
+            if project_text else 0
+        )
         self.items: List[Dict[str, Any]] = []
         self.notes: List[str] = []
 
@@ -166,6 +171,8 @@ class _Plan:
     def add(self, model: str, stage: str, input_tokens: int) -> None:
         price = price_for(model)
         max_out = self.cap(model, stage)
+        if stage != "title":
+            input_tokens += self.project_tokens
         self.items.append({
             "model": model,
             "stage": stage,
@@ -219,11 +226,12 @@ async def estimate_run(
     mode: str = "council",
     single_model: Optional[str] = None,
     perspectives: Optional[Dict[str, Any]] = None,
+    project_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Upper-bound cost of a run in the given mode, itemised by model and stage."""
     catalog = await _require_catalog()
     perspectives = perspectives or {}
-    plan = _Plan(config.get("reasoning") or {})
+    plan = _Plan(config.get("reasoning") or {}, project_text)
     members = [single_model] if mode == "single" else list(config["council_models"])
     chairman = config["chairman_model"]
 
@@ -258,13 +266,14 @@ async def estimate_round(
     previous_synthesis: str,
     chairman: str,
     reasoning: Dict[str, str],
+    project_text: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Upper bound for one extended-council round. Everything already written
     is known exactly; only this round's new outputs are budgeted at their caps.
     """
     catalog = await _require_catalog()
-    plan = _Plan(reasoning)
+    plan = _Plan(reasoning, project_text)
     members = [r["model"] for r in stage1_results]
     for model in members:
         msgs = round_messages(kind, content, model, stage1_results, stage2_results, rounds)

@@ -78,6 +78,14 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
           )}
 
           {blocked && <div className="notice notice-error" role="alert">{blocked.message}</div>}
+          {data?.context && (
+            <div className="notice">
+              Project “{data.context.project_name}”: {[
+                data.context.instructions && 'instructions',
+                data.context.sources?.length && `${data.context.sources.length} retrieved excerpt${data.context.sources.length === 1 ? '' : 's'}`,
+              ].filter(Boolean).join(' and ') || 'nothing matched'} sent with every call except the title; included in this estimate.
+            </div>
+          )}
           {mode === 'round' && !blocked && (
             <div className="notice notice-warning">
               Every extra round needs your approval of its own estimate. The original answers, evaluations and

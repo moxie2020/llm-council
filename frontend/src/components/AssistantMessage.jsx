@@ -3,6 +3,7 @@ import Stage2 from './Stage2';
 import Stage3 from './Stage3';
 import CostSummary from './CostSummary';
 import { DissentRecord, Rounds } from './Deliberation';
+import ProjectSources from './ProjectSources';
 import { MODE_LABELS } from './money';
 
 /** Models that did not answer, from live events or the saved record. */
@@ -24,6 +25,9 @@ function costFor(msg, conversation) {
   return (conversation.costs || []).find((c) => c.run_id === runId) || null;
 }
 
+/** The last answer is still being written while a run is in progress. */
+const isLoadingLast = (isLast, isLoading) => isLast && isLoading;
+
 function Loading({ text }) {
   return (
     <div className="stage-loading">
@@ -41,8 +45,10 @@ const STAGE1_TITLE = {
 };
 
 export default function AssistantMessage({
-  msg, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError,
+  msg, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError, onSave,
 }) {
+  // onSave(part, response, label): offered only for project conversations, once the answer is stored
+  const save = onSave && !msg.loading?.stage1 && !msg.loading?.stage3 && !isLoadingLast(isLast, isLoading) ? onSave : null;
   const mode = msg.mode || msg.council?.mode || 'council';
   const deliberative = mode === 'council' || mode === 'extended';
   const failed = failedMembers(msg);
@@ -54,6 +60,8 @@ export default function AssistantMessage({
         {MODE_LABELS[mode] || 'LLM Council'}
         {msg.council && <span className="message-council"> · {msg.council.config_name}</span>}
       </div>
+
+      <ProjectSources context={msg.context} />
 
       {msg.warning && <div className="notice notice-warning stage-notice">{msg.warning}</div>}
 
@@ -73,6 +81,7 @@ export default function AssistantMessage({
           title={STAGE1_TITLE[mode]}
           subtitle={mode === 'single' ? msg.stage1[0]?.model : undefined}
           defaultOpen={answerOnly || expandAll}
+          onSave={save && ((r) => save({ type: 'stage1', model: r.model }, r, mode === 'single' ? 'Answer' : 'Stage 1 answer'))}
         />
       )}
       {mode === 'comparison' && msg.stage1?.length > 0 && (
@@ -102,7 +111,9 @@ export default function AssistantMessage({
 
       {/* Stage 3: chairman synthesis */}
       {msg.loading?.stage3 && <Loading text="Stage 3: chairman synthesis…" />}
-      {deliberative && msg.stage3 && <Stage3 finalResponse={msg.stage3} defaultOpen />}
+      {deliberative && msg.stage3 && (
+        <Stage3 finalResponse={msg.stage3} defaultOpen onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
+      )}
 
       {msg.error && (
         <div className="notice notice-error stage-notice">
@@ -133,6 +144,7 @@ export default function AssistantMessage({
           busy={roundBusy || isLoading}
           error={isLast ? roundError : null}
           canRequest={isLast && !isLoading && !!msg.stage3 && !msg.stage3.error && !!msg.council?.run_id}
+          onSave={save && !msg.pendingRound ? save : null}
         />
       )}
     </div>

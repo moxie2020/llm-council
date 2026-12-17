@@ -3,7 +3,7 @@ import Collapsible from './Collapsible';
 import './Stage3.css';
 
 /** The chairman's structured synthesis. Advice only: the owner decides. */
-export default function Stage3({ finalResponse, defaultOpen = true, title = 'Stage 3: Chairman Synthesis' }) {
+export default function Stage3({ finalResponse, defaultOpen = true, title = 'Stage 3: Chairman Synthesis', onSave }) {
   if (!finalResponse) {
     return null;
   }
@@ -27,6 +27,11 @@ export default function Stage3({ finalResponse, defaultOpen = true, title = 'Sta
           This is the council’s advice, not a decision. Agreement among models is not proof, and evidence they
           cite may be unverified. You make the final call.
         </p>
+        {onSave && !finalResponse.error && (
+          <button type="button" className="btn btn-ghost save-link" onClick={() => onSave(finalResponse)}>
+            Save to project…
+          </button>
+        )}
       </div>
     </Collapsible>
   );
