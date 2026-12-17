@@ -78,6 +78,8 @@ class FakeOpenRouter:
         self.delay = 0.0
         self.balance_ok = True
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}
+        # Optional hook: responder(body) -> content string, or None for the default reply
+        self.responder = None
 
     def chat_requests(self, model=None):
         return [r for r in self.requests if model is None or r["model"] == model]
@@ -111,7 +113,10 @@ class FakeOpenRouter:
             return httpx.Response(400, json={"error": {"message": "bad request"}})
 
         prompt = body["messages"][-1]["content"]
-        if "Title:" in prompt:
+        custom = self.responder(body) if self.responder else None
+        if custom is not None:
+            content = custom
+        elif "Title:" in prompt:
             content = "Short Title"
         elif "FINAL RANKING" in prompt:
             content = "A is good.\n\nFINAL RANKING:\n1. Response A\n2. Response B"

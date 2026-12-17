@@ -23,3 +23,95 @@
   line-height: 1.7;
   font-size: 16px;
 }
+
+.decision-note {
+  margin: 8px 12px 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.dissent {
+  background: var(--surface-2);
+}
+
+.dissent-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.dissent-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dissent-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dissent-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.round {
+  border-left: 3px solid var(--primary-border);
+  padding-left: 10px;
+}
+
+.round-heading {
+  font-weight: 650;
+  margin: 4px 0 8px;
+}
+
+.round-sub {
+  font-weight: 400;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.round-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.round-actions-title {
+  font-weight: 650;
+}
+
+.round-actions .button-row .btn {
+  flex: 1;
+}
+
+/* The chairman's required sections: compact headings on phones */
+.final-text h2,
+.final-text h3 {
+  font-size: 18px;
+  line-height: 1.3;
+  margin: 18px 0 6px;
+}
+
+.final-text h2:first-child,
+.final-text h3:first-child {
+  margin-top: 4px;
+}

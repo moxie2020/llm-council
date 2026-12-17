@@ -31,22 +31,27 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Graceful degradation: returns None on failure, continues with successful responses
 
 **`council.py`** - The Core Logic
-- `stage1_collect_responses()`: Parallel queries to all council models
+- Modes (`MODES`, chosen per question): `single` (one model, stage 1 only), `comparison` (all members, stage 1 only), `council` (stages 1-3), `extended` (council + optional rounds)
+- `stage1_collect_responses()`: Parallel queries to all council models; each gets only `MEMBER_RULES` (no fabricated evidence, state assumptions, owner decides) + its assigned perspective + the question, never another answer
 - `stage2_collect_rankings()`:
   - Anonymizes responses as "Response A, B, C, etc."
   - Creates `label_to_model` mapping for de-anonymization
   - Prompts models to evaluate and rank (with strict format requirements)
   - Returns tuple: (rankings_list, label_to_model_dict)
   - Each ranking includes both raw text and `parsed_ranking` list
-- `stage3_synthesize_final()`: Chairman synthesizes from all responses + rankings
+- `stage3_synthesize_final()`: Chairman writes the 8 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
+- `dissent_record()`: rank spread / first- and last-place votes per response, computed from the raw rankings so the chairman cannot smooth dissent away
+- `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4
+- Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
 
 **`storage.py`**
 - JSON-based conversation storage in `data/conversations/`
 - Each conversation: `{id, created_at, messages[]}`
-- Assistant messages contain: `{role, stage1, stage2, stage3}`
-- Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
+- Assistant messages contain: `{role, mode, stage1, stage2, stage3, metadata, council, failed_models, rounds?}`; `stage3` is null for single/comparison
+- `metadata` (label_to_model, aggregate_rankings, dissent) is persisted for new messages; older messages lack it
+- `append_round()` only appends: original stages are never modified
 
 **`settings_store.py`**
 - Persistent JSON (`SETTINGS_PATH`, default next to `DATA_DIR`): multiple named council configs `{id, name, council_models, chairman_model, reasoning}`, `active_config_id`, and `ui` prefs (theme, stage expansion)
@@ -63,13 +68,17 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `RunTracker` (set in the `current_run` ContextVar from `run_context.py`, separate to avoid a circular import): every paid call goes through `begin_call` (bound from the real messages, refused if over the remaining reservation) and `finish_call` (provider `usage.cost` -> confirmed, tokens only -> computed, unknown outcome -> counted at the bound)
 - SQLite at `SPENDING_DB_PATH` (default `spending.db` next to `DATA_DIR`), tables `runs` and `calls`; `recover_interrupted()` on startup marks leftover active runs interrupted (single-worker assumption)
 - `summary()` / `limit_status()` / `get_balance()` (read-only `/credits` + `/key`; never purchases)
-- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40)
+- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40, rounds 2048)
+- `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
 
 **`main.py`**
 - `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
 - Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
 - Admin API: `GET /api/settings`, `POST/PUT/DELETE /api/configs[/{id}]`, `POST /api/configs/{id}/activate`, `PUT /api/settings/ui`, `GET /api/models`, `POST /api/models/validate`
 - Before every council run `_prepare_council()` validates the active config against the catalog; any missing model -> HTTP 409 `model_unavailable`, nothing stored. Catalog unreachable -> no cost bound -> HTTP 503 `no_cost_bound`
+- Modes: `mode` (+ `single_model`) on `/estimate` and `/message[/stream]`; `_prepare_council(mode)` validates only the models that mode calls
+- Extended rounds: `POST /api/conversations/{id}/rounds/estimate` and `/rounds/stream` (`kind`: rebuttal | reconsideration) on the latest extended answer; reserved with `force_confirmation=True`, run kind recorded in `runs.kind`
+- Perspectives: `GET/POST /api/perspectives`, `PUT/DELETE /api/perspectives/{id}`, `POST /api/perspectives/restore-defaults`
 - Spending API: `POST /api/conversations/{id}/estimate` (free preview), `GET /api/spending?period=`, `GET /api/spending/balance`, `PUT /api/spending/limits`
 - `/message` and `/message/stream` require `idempotency_key` (+ `approved_max_usd` above the threshold); blocked runs return structured `detail: {code, message}` (402 limits, 409 confirmation/duplicate/busy). After reserving, the council runs as a background task that survives client disconnects; the stream ends with a `cost` event. Conversations include `costs` (per run) and `active_run`
 - Stream emits a `council` event first; `stage1_complete`/`stage2_complete` include `failed_models`; the assistant message stores a `council` record of the config used
@@ -84,7 +93,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Mobile (<=768px): top bar + bottom tab nav, one view at a time; desktop: sidebar always visible
 - The question draft lives in App so it survives tab switches and is restored if the council refuses to run
 - Handles message sending and metadata storage
-- Important: metadata is stored in the UI state for display but not persisted to backend JSON
+- Mode selector in the composer (remembered as `ui.default_mode`); rounds are requested from the answer, each opens the cost sheet in `round` mode (always requires approval)
+- `AssistantMessage.jsx` renders by mode; `Deliberation.jsx` holds the dissent record and rounds; `PerspectiveLibrary.jsx` edits the library
 
 **`components/ChatInterface.jsx`**
 - Multiline textarea (3 rows, resizable)
@@ -126,6 +136,10 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 ## Key Design Decisions
 
+### Perspectives
+- Library in settings (`perspectives`: id, name, instructions, builtin), seeded with 8 roles; editable/deletable/restorable; independent of models
+- Each config maps member model -> perspective id (`perspectives`); a snapshot is stored in the message's `council` record so later library edits don't rewrite history
+
 ### Stage 2 Prompt Format
 The Stage 2 prompt is very specific to ensure parseable output:
 ```
@@ -135,7 +149,7 @@ The Stage 2 prompt is very specific to ensure parseable output:
 4. No additional text after ranking section
 ```
 
-This strict format allows reliable parsing while still getting thoughtful evaluations.
+This strict format allows reliable parsing while still getting thoughtful evaluations. Part 4 added one sentence to step 1 (flag unsupported or fabricated claims; agreement is not evidence) and perspective labels on responses; the ranking format and parser are unchanged.
 
 ### De-anonymization Strategy
 - Models receive: "Response A", "Response B", etc.
@@ -193,7 +207,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions. Run `npm run lint` and `npm run build` in `frontend/`.
+Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds. Run `npm run lint` and `npm run build` in `frontend/`.
 
 Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 
@@ -208,9 +222,11 @@ Stage 2: Anonymize → Parallel ranking queries → [evaluations + parsed rankin
     ↓
 Aggregate Rankings Calculation → [sorted by avg position]
     ↓
-Stage 3: Chairman synthesis with full context
+Stage 3: Chairman synthesis with full context (8 required sections)
     ↓
 Return: {stage1, stage2, stage3, metadata}
+    ↓
+(Extended only, each separately estimated + approved) Round: members rebut/reconsider → chairman updates synthesis
     ↓
 Frontend: Display with tabs + validation UI
 ```

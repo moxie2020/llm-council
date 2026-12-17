@@ -19,10 +19,20 @@ const MONEY_FIELDS = [
   ['monthly_limit_usd', 'Monthly limit', 'Blocks runs that could push this month past this amount.'],
 ];
 
+const KIND_LABELS = {
+  single: 'Single model',
+  comparison: 'Comparison',
+  council: 'Full council',
+  extended: 'Extended council',
+  rebuttal: 'Rebuttal round',
+  reconsideration: 'Reconsideration round',
+};
+
 const TOKEN_FIELDS = [
   ['stage1_max_tokens', 'Stage 1 answer'],
   ['stage2_max_tokens', 'Stage 2 ranking'],
-  ['stage3_max_tokens', 'Stage 3 chairman'],
+  ['stage3_max_tokens', 'Stage 3 chairman (also round updates)'],
+  ['round_max_tokens', 'Extended rounds (each member)'],
   ['title_max_tokens', 'Title'],
 ];
 
@@ -352,7 +362,7 @@ export default function SpendingDashboard({ onOpenConversation }) {
                   <span className="cost-row-main">
                     <span className="cost-row-name">{new Date(r.created_at).toLocaleString()}</span>
                     <span className="cost-row-sub">
-                      {r.config_name} · {r.status} · reserved {formatUsd(r.reserved_usd)}
+                      {KIND_LABELS[r.kind] || r.kind} · {r.config_name} · {r.status} · reserved {formatUsd(r.reserved_usd)}
                     </span>
                   </span>
                   <span className="cost-row-amount">{formatUsd(r.totals.total, { precise: true })}</span>

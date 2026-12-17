@@ -49,6 +49,76 @@ async function request(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+/**
+ * POST and read a Server-Sent Events stream. Throws an Error with
+ * .status/.detail if the server refuses, or .streamLost if the connection
+ * drops after the server accepted (the run continues on the server).
+ * Calls onEvent('accepted') once the server has accepted the request.
+ */
+async function streamEvents(url, body, onEvent) {
+  const response = await apiFetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined && v !== null))
+    ),
+  });
+
+  if (!response.ok) {
+    let detail = null;
+    try {
+      detail = (await response.json()).detail;
+    } catch {
+      // non-JSON error body
+    }
+    const error = new Error(
+      (typeof detail === 'string' ? detail : detail?.message) || `Request failed (${response.status})`
+    );
+    error.status = response.status;
+    error.detail = detail;
+    throw error;
+  }
+
+  onEvent('accepted', {});
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  // Events can be split across network chunks (common on mobile), so keep
+  // any incomplete trailing line in a buffer until the rest arrives.
+  let buffer = '';
+
+  while (true) {
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (e) {
+      const error = new Error('Connection lost while the council was running.');
+      error.streamLost = true;
+      error.cause = e;
+      throw error;
+    }
+    const { done, value } = chunk;
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+
+    const lines = buffer.split('\n');
+    buffer = done ? '' : lines.pop();
+
+    for (const line of lines) {
+      if (line.startsWith('data: ')) {
+        const data = line.slice(6);
+        try {
+          const event = JSON.parse(data);
+          onEvent(event.type, event);
+        } catch (e) {
+          console.error('Failed to parse SSE event:', e);
+        }
+      }
+    }
+
+    if (done) break;
+  }
+}
+
 export const api = {
   /** Saved council configurations, active configuration, UI preferences. */
   getSettings() {
@@ -121,11 +191,42 @@ export const api = {
     return response.json();
   },
 
+  /** Perspective library. */
+  createPerspective(perspective) {
+    return request('/api/perspectives', { method: 'POST', body: perspective });
+  },
+
+  updatePerspective(id, perspective) {
+    return request(`/api/perspectives/${encodeURIComponent(id)}`, { method: 'PUT', body: perspective });
+  },
+
+  deletePerspective(id) {
+    return request(`/api/perspectives/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  restorePerspectives() {
+    return request('/api/perspectives/restore-defaults', { method: 'POST' });
+  },
+
+  /** Cost of one more extended-council round. Sends nothing to any model. */
+  estimateRound(conversationId, kind) {
+    return request(`/api/conversations/${conversationId}/rounds/estimate`, { method: 'POST', body: { kind } });
+  },
+
+  /** Run an approved round and stream its events. */
+  runRoundStream(conversationId, kind, onEvent, { idempotencyKey, approvedMaxUsd } = {}) {
+    return streamEvents(
+      `${API_BASE}/api/conversations/${conversationId}/rounds/stream`,
+      { kind, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+      onEvent
+    );
+  },
+
   /** Cost preview for a question. Sends nothing to any model. */
-  estimate(conversationId, content) {
+  estimate(conversationId, content, { mode, singleModel } = {}) {
     return request(`/api/conversations/${conversationId}/estimate`, {
       method: 'POST',
-      body: { content },
+      body: { content, mode, ...(mode === 'single' && singleModel ? { single_model: singleModel } : {}) },
     });
   },
 
@@ -153,79 +254,18 @@ export const api = {
    * 'confirmation_required'); a dropped connection after acceptance throws
    * with .streamLost = true (the run continues on the server).
    */
-  /**
-   * Start a council run and stream its events. Throws an Error with
-   * .status/.detail if the server refuses it, or .streamLost if the
-   * connection drops after the server accepted the run.
-   */
-  async sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd } = {}) {
-    const response = await apiFetch(
+  /** Start a run in the given mode and stream its events (see streamEvents). */
+  sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, mode, singleModel } = {}) {
+    return streamEvents(
       `${API_BASE}/api/conversations/${conversationId}/message/stream`,
       {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          content,
-          idempotency_key: idempotencyKey,
-          ...(approvedMaxUsd != null ? { approved_max_usd: approvedMaxUsd } : {}),
-        }),
-      }
+        content,
+        idempotency_key: idempotencyKey,
+        approved_max_usd: approvedMaxUsd,
+        mode,
+        single_model: mode === 'single' ? singleModel : undefined,
+      },
+      onEvent
     );
-
-    if (!response.ok) {
-      let detail = null;
-      try {
-        detail = (await response.json()).detail;
-      } catch {
-        // non-JSON error body
-      }
-      const error = new Error(
-        (typeof detail === 'string' ? detail : detail?.message) || `Failed to send message (${response.status})`
-      );
-      error.status = response.status;
-      error.detail = detail;
-      throw error;
-    }
-
-    onEvent('accepted', {});
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    // Events can be split across network chunks (common on mobile), so keep
-    // any incomplete trailing line in a buffer until the rest arrives.
-    let buffer = '';
-
-    while (true) {
-      let chunk;
-      try {
-        chunk = await reader.read();
-      } catch (e) {
-        const error = new Error('Connection lost while the council was running.');
-        error.streamLost = true;
-        error.cause = e;
-        throw error;
-      }
-      const { done, value } = chunk;
-      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-
-      const lines = buffer.split('\n');
-      buffer = done ? '' : lines.pop();
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6);
-          try {
-            const event = JSON.parse(data);
-            onEvent(event.type, event);
-          } catch (e) {
-            console.error('Failed to parse SSE event:', e);
-          }
-        }
-      }
-
-      if (done) break;
-    }
   },
 };

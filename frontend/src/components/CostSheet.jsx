@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CloseIcon, ChevronIcon } from './Icons';
-import { formatUsd, shortModel, STAGE_LABELS } from './money';
+import { formatUsd, shortModel, STAGE_LABELS, MODE_LABELS, ROUND_LABELS } from './money';
 import './Spending.css';
 
 function roleOf(model, council) {
@@ -40,6 +40,10 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
   const available = [balance?.credits_remaining_usd, balance?.key_limit_remaining_usd]
     .filter((v) => v != null);
   const remainingCredit = available.length ? Math.min(...available) : null;
+  const roundKind = estimate?.round_kind;
+  const heading = mode === 'round'
+    ? `Approve ${ROUND_LABELS[roundKind]?.toLowerCase() || 'extra'} round`
+    : mode === 'confirm' ? 'Confirm council run' : 'Cost estimate';
 
   return (
     <div className="sheet-backdrop" onClick={onCancel}>
@@ -47,11 +51,11 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
         className="sheet cost-sheet"
         role="dialog"
         aria-modal="true"
-        aria-label={mode === 'confirm' ? 'Confirm council run' : 'Cost estimate'}
+        aria-label={heading}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="sheet-header">
-          <h2>{mode === 'confirm' ? 'Confirm council run' : 'Cost estimate'}</h2>
+          <h2>{heading}</h2>
           <button className="icon-btn" onClick={onCancel} aria-label="Close">
             <CloseIcon />
           </button>
@@ -60,10 +64,12 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
         <div className="cost-sheet-body">
           {estimate && (
             <div className="cost-total">
-              <span className="cost-total-label">Maximum cost of this run</span>
+              <span className="cost-total-label">
+                Maximum cost of this {mode === 'round' ? 'round' : `run · ${MODE_LABELS[estimate.mode] || 'Council'}`}
+              </span>
               <span className="cost-total-value">{formatUsd(total)}</span>
               <span className="cost-total-note">
-                Upper bound covering all stages, reasoning, the chairman
+                Upper bound covering every call in this {mode === 'round' ? 'round (each member, then the chairman’s updated synthesis)' : 'mode'}, reasoning
                 {estimate.title_enabled ? ' and the title' : ''}, with a {Math.round((estimate.safety_margin - 1) * 100)}% safety
                 margin. This amount is reserved against your limits until the run finishes; actual
                 cost is usually much lower.
@@ -72,6 +78,12 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
           )}
 
           {blocked && <div className="notice notice-error" role="alert">{blocked.message}</div>}
+          {mode === 'round' && !blocked && (
+            <div className="notice notice-warning">
+              Every extra round needs your approval of its own estimate. The original answers, evaluations and
+              synthesis are kept unchanged.
+            </div>
+          )}
           {mode === 'confirm' && !blocked && (
             <div className="notice notice-warning">
               {limits?.always_confirm
@@ -176,7 +188,7 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
             onClick={onConfirm}
             disabled={busy || !!blocked || !estimate}
           >
-            {busy ? 'Sending…' : `Run council · up to ${formatUsd(total)}`}
+            {busy ? 'Sending…' : `${mode === 'round' ? 'Run round' : 'Run'} · up to ${formatUsd(total)}`}
           </button>
         </div>
       </div>

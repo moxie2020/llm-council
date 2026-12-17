@@ -144,8 +144,9 @@ def add_assistant_message(
     conversation_id: str,
     stage1: List[Dict[str, Any]],
     stage2: List[Dict[str, Any]],
-    stage3: Dict[str, Any],
-    council: Optional[Dict[str, Any]] = None
+    stage3: Optional[Dict[str, Any]],
+    council: Optional[Dict[str, Any]] = None,
+    **extra: Any,
 ):
     """
     Add an assistant message with all 3 stages to a conversation.
@@ -166,9 +167,25 @@ def add_assistant_message(
         "stage1": stage1,
         "stage2": stage2,
         "stage3": stage3,
-        **({"council": council} if council else {})
+        **({"council": council} if council else {}),
+        **extra,
     })
 
+    save_conversation(conversation)
+
+
+def append_round(conversation_id: str, message_index: int, round_record: Dict[str, Any]):
+    """
+    Append an extended-council round to an assistant message. Earlier
+    stages and rounds are never modified.
+    """
+    conversation = get_conversation(conversation_id)
+    if conversation is None:
+        raise ValueError(f"Conversation {conversation_id} not found")
+    message = conversation["messages"][message_index]
+    if message.get("role") != "assistant":
+        raise ValueError("Rounds can only be added to an assistant message")
+    message.setdefault("rounds", []).append(round_record)
     save_conversation(conversation)
 
 

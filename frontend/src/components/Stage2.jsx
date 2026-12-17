@@ -101,6 +101,9 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings, defa
               </div>
             ))}
           </div>
+          <p className="stage-description">
+            Rankings show which answers the models preferred. They are opinions, not proof that an answer is correct.
+          </p>
         </div>
       )}
     </Collapsible>

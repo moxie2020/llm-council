@@ -35,6 +35,12 @@ function App() {
   const [costSheet, setCostSheet] = useState(null);
   // Live upper-bound estimate for the draft: { content, data }
   const [preview, setPreview] = useState(null);
+  // Operating mode for the next question, and the model for single mode ('' = chairman)
+  const [runMode, setRunMode] = useState('council');
+  const [singleModel, setSingleModel] = useState('');
+  // Extended council rounds: busy flag and last error
+  const [roundBusy, setRoundBusy] = useState(false);
+  const [roundError, setRoundError] = useState(null);
   const idempotency = useRef(null);
 
   const loadConversations = useCallback(async () => {
@@ -67,6 +73,7 @@ function App() {
       .then((data) => {
         setSettings(data);
         applyTheme(data.ui?.theme);
+        setRunMode(data.ui?.default_mode || 'council');
       })
       .catch((error) => {
         console.error('Failed to load settings:', error);
@@ -87,12 +94,14 @@ function App() {
     const content = draft.trim();
     if (!content || !currentConversationId || view !== 'chat') return;
     const timer = setTimeout(() => {
-      api.estimate(currentConversationId, draft)
-        .then((data) => setPreview({ content: draft, conversationId: currentConversationId, data }))
+      api.estimate(currentConversationId, draft, { mode: runMode, singleModel })
+        .then((data) => setPreview({
+          content: draft, conversationId: currentConversationId, mode: runMode, singleModel, data,
+        }))
         .catch(() => setPreview(null));
     }, 700);
     return () => clearTimeout(timer);
-  }, [draft, currentConversationId, view]);
+  }, [draft, currentConversationId, view, runMode, singleModel]);
 
   const handleNewConversation = async () => {
     try {
@@ -112,6 +121,7 @@ function App() {
   const handleSelectConversation = (id) => {
     setCurrentConversationId(id);
     setSendError(null);
+    setRoundError(null);
     setView('chat');
   };
 
@@ -154,19 +164,26 @@ function App() {
   /**
    * Same question text -> same key until the server accepts it, so a
    * double tap or a retry after a network error can never start a second
-   * paid run (the server answers 409 duplicate_request instead).
+   * paid run (the server answers 409 duplicate instead).
    */
   const keyFor = (content) => {
-    if (idempotency.current?.content !== content) {
-      idempotency.current = { content, key: newIdempotencyKey() };
+    const signature = `${runMode}|${singleModel}|${content}`;
+    if (idempotency.current?.signature !== signature) {
+      idempotency.current = { signature, key: newIdempotencyKey() };
     }
     return idempotency.current.key;
+  };
+
+  const handleModeChange = (mode) => {
+    setRunMode(mode);
+    // Remembered as the default for the next question
+    handleUiChange({ default_mode: mode });
   };
 
   const showEstimateSheet = async (content, mode) => {
     setEstimating(true);
     try {
-      const data = await api.estimate(currentConversationId, content);
+      const data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
       setCostSheet({ data, mode, content });
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost.' });
@@ -182,7 +199,7 @@ function App() {
     setEstimating(true);
     let data;
     try {
-      data = await api.estimate(currentConversationId, content);
+      data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
       setEstimating(false);
@@ -201,9 +218,75 @@ function App() {
   };
 
   const handleConfirmRun = () => {
-    const { content, data } = costSheet;
+    const { content, data, mode, kind } = costSheet;
     setCostSheet(null);
-    runCouncil(content, data.estimate.total_usd);
+    if (mode === 'round') runRound(kind, data.estimate.total_usd);
+    else runCouncil(content, data.estimate.total_usd);
+  };
+
+  /** Extended council: estimate one more round and always ask for approval. */
+  const handleRequestRound = async (kind) => {
+    if (!currentConversationId || roundBusy || isLoading) return;
+    setRoundError(null);
+    setRoundBusy(true);
+    try {
+      const data = await api.estimateRound(currentConversationId, kind);
+      if (data.blocked) setRoundError(data.blocked.message);
+      else setCostSheet({ data, mode: 'round', kind });
+    } catch (error) {
+      setRoundError(error.message || 'Could not estimate the round.');
+    } finally {
+      setRoundBusy(false);
+    }
+  };
+
+  const runRound = async (kind, approvedMaxUsd) => {
+    const conversationId = currentConversationId;
+    const roundsSoFar = currentConversation?.messages?.at(-1)?.rounds?.length || 0;
+    const signature = `round|${conversationId}|${roundsSoFar}|${kind}`;
+    if (idempotency.current?.signature !== signature) {
+      idempotency.current = { signature, key: newIdempotencyKey() };
+    }
+    setRoundBusy(true);
+    setRoundError(null);
+    const onEvent = (eventType, event) => {
+      switch (eventType) {
+        case 'accepted':
+          idempotency.current = null;
+          updateLast({ pendingRound: { kind, responses: null } });
+          break;
+        case 'round_start':
+          updateLast((last) => ({ pendingRound: { ...last.pendingRound, number: event.round_number, warning: event.warning } }));
+          break;
+        case 'round_responses':
+          updateLast((last) => ({ pendingRound: { ...last.pendingRound, responses: event.data.responses } }));
+          break;
+        case 'round_complete':
+          updateLast((last) => ({ rounds: [...(last.rounds || []), event.data], pendingRound: null }));
+          break;
+        case 'error':
+          setRoundError(event.message);
+          break;
+        default:
+          break;
+      }
+    };
+    try {
+      await api.runRoundStream(conversationId, kind, onEvent, { idempotencyKey: idempotency.current.key, approvedMaxUsd });
+    } catch (error) {
+      if (error.streamLost) {
+        setRoundError('Connection lost. The round keeps running on the server; refresh to see it.');
+      } else if (error.detail?.code === 'confirmation_required') {
+        await handleRequestRound(kind);
+      } else {
+        setRoundError(error.message || 'The round could not start.');
+      }
+    } finally {
+      updateLast({ pendingRound: null });
+      setRoundBusy(false);
+      // Pick up the stored round and its recorded cost
+      await reloadConversation(conversationId);
+    }
   };
 
   /** Step 2: start the paid run. */
@@ -230,6 +313,7 @@ function App() {
                 stage2: null,
                 stage3: null,
                 metadata: null,
+                mode: runMode,
                 loading: { stage1: false, stage2: false, stage3: false },
               },
             ],
@@ -238,6 +322,7 @@ function App() {
 
         case 'council':
           updateLast({
+            mode: event.mode,
             council: { ...event.data, run_id: event.run_id },
             warning: event.warning,
             costEstimate: event.estimate,
@@ -306,7 +391,9 @@ function App() {
     };
 
     try {
-      await api.sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd });
+      await api.sendMessageStream(conversationId, content, onEvent, {
+        idempotencyKey, approvedMaxUsd, mode: runMode, singleModel,
+      });
     } catch (error) {
       console.error('Failed to send message:', error);
       const code = error.detail?.code;
@@ -321,7 +408,7 @@ function App() {
         // Prices or limits changed since the estimate: review again.
         setIsLoading(false);
         await showEstimateSheet(content, 'confirm');
-      } else if (code === 'duplicate_request') {
+      } else if (code === 'duplicate') {
         idempotency.current = null;
         setDraft('');
         setSendError({ message: 'This question was already submitted; showing its run instead of starting another.' });
@@ -386,9 +473,17 @@ function App() {
             estimating={estimating}
             preview={
               preview && preview.content === draft && preview.conversationId === currentConversationId
+                && preview.mode === runMode && preview.singleModel === singleModel
                 ? preview.data
                 : null
             }
+            runMode={runMode}
+            onModeChange={handleModeChange}
+            singleModel={singleModel}
+            onSingleModelChange={setSingleModel}
+            onRequestRound={handleRequestRound}
+            roundBusy={roundBusy}
+            roundError={roundError}
             onShowEstimate={() => showEstimateSheet(draft, 'details')}
             onRefresh={() => reloadConversation(currentConversationId)}
           />

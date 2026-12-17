@@ -299,3 +299,43 @@
     resize: none;
   }
 }
+
+.mode-note {
+  margin: 4px 0 12px;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.mode-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 24px 0;
+}
+
+.mode-segmented button {
+  min-height: 44px;
+}
+
+.mode-help {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.single-model {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.single-model .field {
+  flex: 1;
+}
+
+@media (max-width: 768px) {
+  .mode-selector {
+    padding: 8px 12px 0;
+  }
+}

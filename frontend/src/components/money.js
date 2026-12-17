@@ -11,7 +11,29 @@ export const STAGE_LABELS = {
   stage1: 'Stage 1 · Answers',
   stage2: 'Stage 2 · Rankings',
   stage3: 'Stage 3 · Chairman',
+  rebuttal: 'Rebuttal round',
+  reconsideration: 'Reconsideration round',
+  round_synthesis: 'Round · Chairman update',
   title: 'Title',
+};
+
+export const MODE_LABELS = {
+  single: 'Single model',
+  comparison: 'Comparison',
+  council: 'Full council',
+  extended: 'Extended council',
+};
+
+export const MODE_HELP = {
+  single: 'One model answers on its own.',
+  comparison: 'Each member answers independently. No peer review or synthesis.',
+  council: 'Independent answers, anonymous peer evaluation, then the chairman’s structured synthesis.',
+  extended: 'Full council, then optional rebuttal and reconsideration rounds, each approved separately.',
+};
+
+export const ROUND_LABELS = {
+  rebuttal: 'Rebuttal',
+  reconsideration: 'Reconsideration',
 };
 
 export const CATEGORY_LABELS = {

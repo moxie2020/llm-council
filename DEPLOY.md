@@ -25,9 +25,42 @@ Open the app and tap **Settings** in the bottom bar. Changes are saved to the pe
 - **Chairman**: tap **Make chairman** on a member, or **Choose from catalog** to pick any other model.
 - **Reasoning**: set Default / Low / Medium / High per model. This is only offered for models whose catalog entry supports it, and it applies to every call to that model.
 - **Saved councils**: **New**, **Duplicate** and **Delete** manage several named councils. **Use this council** switches the active one.
-- **Appearance**: System / Light / Dark theme, and whether stages 1 and 2 start collapsed.
+- **Perspectives**: give any member a role (Corporate strategist, Financial analyst, Technical architect, Legal and regulatory analyst, Customer advocate, Driver advocate, Devil's advocate, Security and abuse auditor, or your own) with its **Perspective** menu. Create, edit and delete perspectives in the **Perspectives** card. Edits apply to the next question; past answers keep the wording they were given. **Restore built-ins** resets the eight defaults.
+- **Appearance**: System / Light / Dark theme, the default mode for new questions, and whether stages 1 and 2 start collapsed.
 
 **Model availability is checked, never substituted.** Every model is checked against the live OpenRouter catalog, both when you save and again before each council run. If any configured model is missing, the run is refused and the missing models are named. You choose the replacements. If a model fails mid-run, the answer says which one did not respond. If the catalog itself can't be reached, saving still works with a warning, but new runs are blocked: without the catalog's prices the app cannot bound what a run would cost (see *Spending controls*).
+
+### Operating modes (Council tab)
+
+Pick a mode above the question box. The cost estimate updates to match.
+
+| Mode | What runs | Calls |
+|---|---|---|
+| **Single** | One model you pick (default: the chairman) answers on its own | 1 |
+| **Compare** | Every member answers independently. No peer review, no synthesis | 1 per member |
+| **Council** | Independent answers, anonymous peer evaluation and ranking, then the chairman's structured synthesis | 2 per member + 1 |
+| **Extended** | Council, then optional **rebuttal** and **reconsideration** rounds | as Council, plus 1 per member + 1 for each round |
+
+A title call is added for the first question in a conversation.
+
+**How the council stays honest**
+
+- **Independent first opinions.** Members answer in parallel from the question alone (plus their perspective), never seeing each other's answers.
+- **Anonymous peer review.** Evaluators see answers as Response A, B, C with their perspective, never the model. They are asked to flag unsupported or invented claims and are told that agreement is not evidence. Evaluators get no perspective of their own.
+- **A structured synthesis.** The chairman must write eight sections: Executive recommendation, Supporting evidence, Areas of agreement, Significant disagreements, Strongest dissenting argument, Unsupported assumptions, Unresolved questions, Recommended next actions. It is told that consensus is not proof, that it must not invent evidence or citations (a member's citation is reported as *cited by Response X, not verified*), and that it must present dissent fairly. Missing sections are flagged on the answer. They are not re-requested, so there are no hidden retries.
+- **A dissent record the chairman can't edit.** Under the peer rankings, the app shows how each answer was ranked (average, range, first- and last-place votes) and whether evaluators disagreed on the best answer. This is computed from the raw rankings, not written by a model.
+- **Originals are kept.** Every original answer and evaluation stays visible and unchanged. Rounds and updated syntheses are added alongside, never in place of them.
+- **You decide.** Every synthesis ends with a reminder that it is advice, not a decision.
+
+**Extended rounds.** After an Extended answer, choose **Rebuttal round** (members respond to criticism of their answer: they concede or contest) or **Reconsideration round** (members state whether their position changed, and which argument changed it). The chairman then writes an updated synthesis. Each round:
+
+- shows its own cost estimate and **always** needs your approval, whatever your confirmation threshold;
+- is reserved and limited like any other run;
+- is capped by the **Extended rounds** output limit.
+
+An answer can have at most four rounds.
+
+**Limitation.** The no-fabrication rule, the required sections and the dissent rules are instructions to the models, not guarantees. A model can still invent a source or underplay a disagreement. The app flags missing sections and keeps the originals and the dissent record visible so you can check, but it does not fact-check content.
 
 ### Spending controls (Spending tab)
 
@@ -51,7 +84,7 @@ Runs above the confirmation threshold, or every run if you tick **Review the cos
 | Daily limit | $5.00 | Blocks a run that could take today's spending past this |
 | Monthly limit | $25.00 | Blocks a run that could take this month's spending past this |
 | Time zone | UTC | Defines when a day, week (from Monday) and month start |
-| Output limits | 4,096 / 2,048 / 4,096 / 40 tokens | `max_tokens` for stage 1, stage 2, chairman and title calls |
+| Output limits | 4,096 / 2,048 / 4,096 / 2,048 / 40 tokens | `max_tokens` for stage 1, stage 2, chairman (and round updates), extended-round members, and title calls |
 
 The per-request default equals the daily limit; lower it if you want a tighter cap on any single question.
 

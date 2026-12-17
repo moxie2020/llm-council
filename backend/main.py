@@ -19,7 +19,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import storage, auth, settings_store, models_catalog, spending
 from .run_context import current_run
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
-from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
+from .council import (
+    MODES, ROUND_KINDS, MAX_ROUNDS, generate_conversation_title, stage1_collect_responses,
+    stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings, dissent_record, run_round,
+)
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -157,10 +160,30 @@ class SendMessageRequest(BaseModel):
     idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
     # The estimate the user approved (required above the confirmation threshold)
     approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+    mode: Literal["single", "comparison", "council", "extended"] = "council"
+    # Single mode only: the model that answers (defaults to the chairman)
+    single_model: Optional[str] = Field(default=None, max_length=200)
 
 
 class EstimateRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=100_000)
+    mode: Literal["single", "comparison", "council", "extended"] = "council"
+    single_model: Optional[str] = Field(default=None, max_length=200)
+
+
+class RoundRequest(BaseModel):
+    kind: Literal["rebuttal", "reconsideration"]
+
+
+class RunRoundRequest(RoundRequest):
+    idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
+    # Rounds always need explicit approval of their own estimate
+    approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+
+
+class PerspectiveIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    instructions: str = Field(..., min_length=1, max_length=4000)
 
 
 class SpendingLimitsIn(BaseModel):
@@ -173,6 +196,7 @@ class SpendingLimitsIn(BaseModel):
     stage1_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     stage2_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     stage3_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
+    round_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     title_max_tokens: Optional[int] = Field(default=None, ge=10, le=200)
 
 
@@ -205,11 +229,14 @@ class CouncilConfigIn(BaseModel):
     council_models: List[str] = Field(..., min_length=1, max_length=MAX_COUNCIL_SIZE)
     chairman_model: str = Field(..., min_length=1, max_length=200)
     reasoning: Dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict)
+    # Member model ID -> perspective ID from the perspective library
+    perspectives: Dict[str, str] = Field(default_factory=dict)
 
 
 class UiPrefsIn(BaseModel):
     theme: Optional[Literal["system", "light", "dark"]] = None
     expand_stages: Optional[Literal["final_only", "all"]] = None
+    default_mode: Optional[Literal["single", "comparison", "council", "extended"]] = None
 
 
 class ValidateModelsIn(BaseModel):
@@ -239,6 +266,14 @@ async def _validate_config(config: CouncilConfigIn) -> Dict[str, Any]:
     stray = [m for m in data["reasoning"] if m not in models and m != chairman]
     if stray:
         problems.append(f"Reasoning set for a model not in this council: {', '.join(stray)}")
+    data["perspectives"] = {m.strip(): pid for m, pid in data["perspectives"].items() if pid}
+    stray_p = [m for m in data["perspectives"] if m not in models]
+    if stray_p:
+        problems.append(f"Perspective assigned to a model that is not a member: {', '.join(stray_p)}")
+    library = {p["id"] for p in settings_store.get_perspectives()}
+    unknown_p = sorted({pid for pid in data["perspectives"].values() if pid not in library})
+    if unknown_p:
+        problems.append("Unknown perspective: " + ", ".join(unknown_p))
     if problems:
         raise HTTPException(status_code=422, detail={"message": " ".join(problems)})
 
@@ -305,6 +340,44 @@ async def update_ui(prefs: UiPrefsIn):
     return settings_store.update_ui(prefs.model_dump(exclude_none=True))
 
 
+@app.get("/api/perspectives")
+async def list_perspectives():
+    return settings_store.get_perspectives()
+
+
+@app.post("/api/perspectives")
+async def create_perspective(perspective: PerspectiveIn):
+    name, text = perspective.name.strip(), perspective.instructions.strip()
+    if not name or not text:
+        raise HTTPException(status_code=422, detail={"message": "Name and instructions are required."})
+    return settings_store.create_perspective(name, text)
+
+
+@app.put("/api/perspectives/{perspective_id}")
+async def update_perspective(perspective_id: str, perspective: PerspectiveIn):
+    name, text = perspective.name.strip(), perspective.instructions.strip()
+    if not name or not text:
+        raise HTTPException(status_code=422, detail={"message": "Name and instructions are required."})
+    saved = settings_store.update_perspective(perspective_id, name, text)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Perspective not found")
+    return saved
+
+
+@app.delete("/api/perspectives/{perspective_id}")
+async def delete_perspective(perspective_id: str):
+    affected = settings_store.delete_perspective(perspective_id)
+    if affected is None:
+        raise HTTPException(status_code=404, detail="Perspective not found")
+    return {"settings": settings_store.load(), "unassigned_from": affected}
+
+
+@app.post("/api/perspectives/restore-defaults")
+async def restore_perspectives():
+    settings_store.restore_default_perspectives()
+    return settings_store.load()
+
+
 @app.get("/api/models")
 async def list_models(refresh: bool = False):
     """Live OpenRouter catalog with pricing (USD per 1M tokens) and reasoning support."""
@@ -316,14 +389,25 @@ async def validate_models(request: ValidateModelsIn):
     return await models_catalog.check_models(request.models)
 
 
-async def _prepare_council() -> Dict[str, Any]:
+async def _prepare_council(mode: str = "council", single_model: Optional[str] = None) -> Dict[str, Any]:
     """
-    Load the active configuration and verify every model is available.
-    Returns {'config', 'reasoning', 'record', 'error', 'warning'}.
+    Load the active configuration and verify every model this mode will call.
+    Returns {'config', 'reasoning', 'record', 'error', 'warning', 'members', 'perspectives'}.
     """
     config = settings_store.get_active_config()
-    check = await models_catalog.check_models(settings_store.all_models(config))
+    perspectives = settings_store.resolve_perspectives(config)
     error = warning = None
+    if mode == "single":
+        single_model = (single_model or config["chairman_model"]).strip()
+        if not MODEL_ID_RE.match(single_model):
+            return {"error": f"Invalid model ID: {single_model}", "config": config}
+        members, needed = [single_model], [single_model]
+    else:
+        single_model = None
+        members = list(config["council_models"])
+        needed = members if mode == "comparison" else settings_store.all_models(config)
+
+    check = await models_catalog.check_models(needed)
     if check["verified"] and check["missing"]:
         error = (
             "The council did not run. These models are not available on OpenRouter: "
@@ -332,15 +416,22 @@ async def _prepare_council() -> Dict[str, Any]:
         )
     elif not check["verified"]:
         warning = f"Model availability could not be verified ({check['error']})."
+    used_perspectives = {m: p for m, p in perspectives.items() if m in members}
     return {
         "config": config,
+        "members": members,
+        "perspectives": used_perspectives,
         "reasoning": settings_store.reasoning_params(config),
         "record": {
             "config_id": config["id"],
             "config_name": config["name"],
-            "council_models": config["council_models"],
-            "chairman_model": config["chairman_model"],
-            "reasoning": config.get("reasoning") or {},
+            "mode": mode,
+            "council_models": members,
+            "chairman_model": config["chairman_model"] if mode in ("council", "extended") else None,
+            "reasoning": {m: e for m, e in (config.get("reasoning") or {}).items()
+                          if m in members or (mode in ("council", "extended") and m == config["chairman_model"])},
+            # Snapshot, so later edits to the library don't rewrite history
+            "perspectives": used_perspectives,
         },
         "error": error,
         "warning": warning,
@@ -397,39 +488,34 @@ def _cheapest_bound(remaining: List[float]) -> Optional[float]:
     return min(known) if known else None
 
 
-@app.post("/api/conversations/{conversation_id}/estimate")
-async def estimate_message(conversation_id: str, request: EstimateRequest):
-    """
-    Preview what a question would cost. Nothing is sent or reserved.
-    Returns the itemised upper-bound estimate, limit status, OpenRouter
-    balance, whether confirmation is needed, and any rule that would block it.
-    """
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+def _balance_warning(balance: Dict[str, Any], total: float) -> Optional[str]:
+    available = _cheapest_bound([balance.get("credits_remaining_usd"), balance.get("key_limit_remaining_usd")])
+    if available is not None and available < total:
+        return (f"Your OpenRouter balance (${available:.2f}) is below this run's maximum cost (${total:.2f}). "
+                "Some calls may be refused. Credits are never bought automatically.")
+    return None
 
-    council = await _prepare_council()
+
+async def _estimate_response(council: Dict[str, Any], make_estimate, force_confirmation: bool = False) -> Dict[str, Any]:
+    """Shared shape for question and round estimates. Nothing is sent or reserved."""
     limits = spending.limit_status()
     result: Dict[str, Any] = {
-        "council": council["record"],
+        "council": council.get("record"),
         "estimate": None,
         "blocked": None,
-        "requires_confirmation": False,
+        "requires_confirmation": force_confirmation,
         "limits": limits,
         "balance": await spending.get_balance(),
-        "warnings": [w for w in [council["warning"]] if w],
+        "warnings": [w for w in [council.get("warning")] if w],
     }
-    if council["error"]:
+    if council.get("error"):
         result["blocked"] = {"code": "model_unavailable", "message": council["error"]}
         return result
     try:
-        estimate = await spending.estimate_run(
-            request.content, council["config"], include_title=len(conversation["messages"]) == 0
-        )
+        estimate = await make_estimate()
     except spending.CostBoundError as e:
         result["blocked"] = {"code": "no_cost_bound", "message": str(e)}
         return result
-
     result["estimate"] = estimate
     total = estimate["total_usd"]
     stored_limits = settings_store.get_spending_limits()
@@ -440,21 +526,49 @@ async def estimate_message(conversation_id: str, request: EstimateRequest):
     if problem:
         result["blocked"] = {"code": problem.code, "message": problem.message}
     result["requires_confirmation"] = bool(
-        stored_limits["always_confirm"] or total > stored_limits["confirm_threshold_usd"]
+        force_confirmation or stored_limits["always_confirm"] or total > stored_limits["confirm_threshold_usd"]
     )
-    balance = result["balance"]
-    available = _cheapest_bound([balance.get("credits_remaining_usd"), balance.get("key_limit_remaining_usd")])
-    if available is not None and available < total:
-        result["warnings"].append(
-            f"Your OpenRouter balance (${available:.2f}) is below this run's maximum cost (${total:.2f}). "
-            "Some calls may be refused. Credits are never bought automatically."
-        )
+    warning = _balance_warning(result["balance"], total)
+    if warning:
+        result["warnings"].append(warning)
     return result
+
+
+def _question_estimator(content: str, council: Dict[str, Any], mode: str, include_title: bool):
+    return lambda: spending.estimate_run(
+        content, council["config"], include_title=include_title, mode=mode,
+        single_model=council["members"][0] if mode == "single" else None,
+        perspectives=council["perspectives"],
+    )
+
+
+@app.post("/api/conversations/{conversation_id}/estimate")
+async def estimate_message(conversation_id: str, request: EstimateRequest):
+    """
+    Preview what a question would cost in the chosen mode. Nothing is sent or
+    reserved. Returns the itemised upper-bound estimate, limit status,
+    OpenRouter balance, whether confirmation is needed, and any blocking rule.
+    """
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    council = await _prepare_council(request.mode, request.single_model)
+    return await _estimate_response(
+        council, _question_estimator(request.content, council, request.mode, len(conversation["messages"]) == 0)
+    )
+
+
+def _launch(run_id: str, coro) -> Dict[str, Any]:
+    queue: asyncio.Queue = asyncio.Queue()
+    task = asyncio.create_task(coro(queue.put_nowait))
+    _jobs.add(task)
+    task.add_done_callback(_jobs.discard)
+    return {"run_id": run_id, "queue": queue, "task": task}
 
 
 async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[str, Any]:
     """
-    Validate, estimate and reserve; then start the council as a background job.
+    Validate, estimate and reserve; then start the run as a background job.
     Raises HTTPException with a structured detail if any rule blocks the run.
     """
     conversation = storage.get_conversation(conversation_id)
@@ -462,104 +576,46 @@ async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[
         raise HTTPException(status_code=404, detail="Conversation not found")
     is_first_message = len(conversation["messages"]) == 0
 
-    council = await _prepare_council()
+    council = await _prepare_council(request.mode, request.single_model)
     if council["error"]:
         raise _blocked(409, {"code": "model_unavailable", "message": council["error"]})
     try:
-        estimate = await spending.estimate_run(request.content, council["config"], include_title=is_first_message)
+        estimate = await _question_estimator(request.content, council, request.mode, is_first_message)()
     except spending.CostBoundError as e:
         raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
     try:
         run_id = spending.reserve(
             conversation_id, request.idempotency_key, estimate, request.approved_max_usd,
-            council["config"]["name"],
+            council["config"]["name"], kind=request.mode,
         )
     except spending.SpendingBlocked as e:
         raise _blocked(e.status, e.detail())
 
     # Reserved: from here on the run proceeds even if the client disconnects
     storage.add_user_message(conversation_id, request.content)
-    queue: asyncio.Queue = asyncio.Queue()
-    task = asyncio.create_task(
-        _run_council_job(run_id, conversation_id, request.content, council, estimate, queue.put_nowait)
-    )
-    _jobs.add(task)
-    task.add_done_callback(_jobs.discard)
-    return {"run_id": run_id, "queue": queue, "task": task}
+    return _launch(run_id, lambda emit: _run_council_job(
+        run_id, conversation_id, request.content, council, estimate, emit
+    ))
 
 
-async def _run_council_job(run_id, conversation_id, content, council, estimate, emit) -> Dict[str, Any]:
-    """Run the 3-stage council under a spending tracker. Never retries."""
-    config = council["config"]
-    models = config["council_models"]
-    reasoning = council["reasoning"]
-    tracker = spending.RunTracker(run_id, estimate["total_usd"], config.get("reasoning") or {})
+async def _tracked(run_id: str, reserved: float, reasoning: Dict[str, str], emit, body) -> Dict[str, Any]:
+    """
+    Run `body(tracker)` under a spending tracker, then settle the run and emit
+    its cost. Every paid call inside goes through the tracker; none is retried.
+    """
+    tracker = spending.RunTracker(run_id, reserved, reasoning)
     current_run.set(tracker)  # task-local; inherited by tasks created below
-
     status, error = "completed", None
     result: Dict[str, Any] = {}
     try:
-        emit({
-            "type": "council", "data": council["record"], "warning": council["warning"],
-            "run_id": run_id,
-            "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]},
-        })
-
-        title_task = None
-        if estimate["title_enabled"]:
-            title_task = asyncio.create_task(generate_conversation_title(content))
-
-        # Stage 1: Collect responses
-        emit({"type": "stage1_start"})
-        stage1_results = await stage1_collect_responses(content, models, reasoning)
-        emit({"type": "stage1_complete", "data": stage1_results,
-              "failed_models": _failed_models(models, stage1_results)})
-
-        if not stage1_results:
-            # Same rule as run_full_council: no answers, no ranking or synthesis
-            stage2_results, label_to_model, aggregate_rankings = [], {}, []
-            stage3_result = {"model": "error", "response": "All models failed to respond. Please try again."}
-            emit({"type": "stage3_complete", "data": stage3_result})
-        else:
-            # Stage 2: Collect rankings
-            emit({"type": "stage2_start"})
-            stage2_results, label_to_model = await stage2_collect_rankings(content, stage1_results, models, reasoning)
-            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-            emit({"type": "stage2_complete", "data": stage2_results,
-                  "metadata": {"label_to_model": label_to_model, "aggregate_rankings": aggregate_rankings},
-                  "failed_models": _failed_models(models, stage2_results)})
-
-            # Stage 3: Synthesize final answer
-            emit({"type": "stage3_start"})
-            stage3_result = await stage3_synthesize_final(
-                content, stage1_results, stage2_results, config["chairman_model"], reasoning
-            )
-            emit({"type": "stage3_complete", "data": stage3_result})
-
-        if title_task:
-            title = await title_task
-            storage.update_conversation_title(conversation_id, title)
-            emit({"type": "title_complete", "data": {"title": title}})
-
-        storage.add_assistant_message(
-            conversation_id, stage1_results, stage2_results, stage3_result,
-            {**council["record"], "run_id": run_id},
-        )
-        result = {
-            "stage1": stage1_results, "stage2": stage2_results, "stage3": stage3_result,
-            "metadata": {
-                "label_to_model": label_to_model, "aggregate_rankings": aggregate_rankings,
-                "council": council["record"], "failed_models": _failed_models(models, stage1_results),
-                "skipped_calls": tracker.refused, "warning": council["warning"], "run_id": run_id,
-            },
-        }
+        result = await body(tracker) or {}
     except asyncio.CancelledError:
         status, error = "interrupted", "cancelled"
         raise
     except Exception as e:
         status, error = "failed", f"{type(e).__name__}: {e}"
-        print(f"Council run {run_id} failed: {error}")
-        emit({"type": "error", "message": "The council run failed. Spending so far has been recorded."})
+        print(f"Run {run_id} failed: {error}")
+        emit({"type": "error", "message": "The run failed. Spending so far has been recorded."})
     finally:
         spending.finish_run(run_id, status, error)
         cost = spending.get_run(run_id)
@@ -571,10 +627,83 @@ async def _run_council_job(run_id, conversation_id, content, council, estimate, 
     return result
 
 
+async def _run_council_job(run_id, conversation_id, content, council, estimate, emit) -> Dict[str, Any]:
+    """Run the chosen mode. Stage 1 answers are always independent and in parallel."""
+    config = council["config"]
+    mode = council["record"]["mode"]
+    models = council["members"]
+    reasoning = council["reasoning"]
+    record = {**council["record"], "run_id": run_id}
+
+    async def body(tracker):
+        emit({
+            "type": "council", "data": council["record"], "warning": council["warning"],
+            "run_id": run_id, "mode": mode,
+            "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]},
+        })
+
+        title_task = None
+        if estimate["title_enabled"]:
+            title_task = asyncio.create_task(generate_conversation_title(content))
+
+        # Stage 1: independent answers
+        emit({"type": "stage1_start"})
+        stage1_results = await stage1_collect_responses(content, models, reasoning, council["perspectives"])
+        failed = _failed_models(models, stage1_results)
+        emit({"type": "stage1_complete", "data": stage1_results, "failed_models": failed})
+
+        stage2_results, stage3_result, metadata = [], None, {}
+        if mode in ("council", "extended"):
+            if not stage1_results:
+                # No answers, no ranking or synthesis
+                stage3_result = {"model": "error", "response": "All models failed to respond. Please try again.",
+                                 "error": True, "missing_sections": []}
+                emit({"type": "stage3_complete", "data": stage3_result})
+            else:
+                # Stage 2: anonymous peer evaluation
+                emit({"type": "stage2_start"})
+                stage2_results, label_to_model = await stage2_collect_rankings(content, stage1_results, models, reasoning)
+                metadata = {
+                    "label_to_model": label_to_model,
+                    "aggregate_rankings": calculate_aggregate_rankings(stage2_results, label_to_model),
+                    "dissent": dissent_record(stage1_results, stage2_results, label_to_model),
+                }
+                emit({"type": "stage2_complete", "data": stage2_results, "metadata": metadata,
+                      "failed_models": _failed_models(models, stage2_results)})
+
+                # Stage 3: structured chairman synthesis
+                emit({"type": "stage3_start"})
+                stage3_result = await stage3_synthesize_final(
+                    content, stage1_results, stage2_results, config["chairman_model"], reasoning
+                )
+                emit({"type": "stage3_complete", "data": stage3_result})
+        elif not stage1_results:
+            emit({"type": "error", "message": "No model responded. Nothing else was sent."})
+
+        if title_task:
+            title = await title_task
+            storage.update_conversation_title(conversation_id, title)
+            emit({"type": "title_complete", "data": {"title": title}})
+
+        storage.add_assistant_message(
+            conversation_id, stage1_results, stage2_results, stage3_result, record,
+            mode=mode, metadata=metadata, failed_models=failed,
+        )
+        return {
+            "stage1": stage1_results, "stage2": stage2_results, "stage3": stage3_result,
+            "metadata": {
+                **metadata, "mode": mode, "council": council["record"], "failed_models": failed,
+                "skipped_calls": tracker.refused, "warning": council["warning"], "run_id": run_id,
+            },
+        }
+
+    return await _tracked(run_id, estimate["total_usd"], config.get("reasoning") or {}, emit, body)
+
+
 @app.post("/api/conversations/{conversation_id}/message")
 async def send_message(conversation_id: str, request: SendMessageRequest):
     """
-    Send a message and run the 3-stage council process.
+    Send a message and run the chosen mode.
     Returns the complete response with all stages and its cost.
     """
     started = await _start_run(conversation_id, request)
@@ -582,16 +711,7 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     return await asyncio.shield(started["task"])
 
 
-@app.post("/api/conversations/{conversation_id}/message/stream")
-async def send_message_stream(conversation_id: str, request: SendMessageRequest):
-    """
-    Send a message and stream the 3-stage council process.
-    Returns Server-Sent Events as each stage completes. If the client
-    disconnects, the run continues and is saved to the conversation.
-    """
-    started = await _start_run(conversation_id, request)
-    queue = started["queue"]
-
+def _sse(queue: asyncio.Queue) -> StreamingResponse:
     async def event_generator():
         while True:
             event = await queue.get()
@@ -609,6 +729,117 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
             "X-Accel-Buffering": "no",
         }
     )
+
+
+@app.post("/api/conversations/{conversation_id}/message/stream")
+async def send_message_stream(conversation_id: str, request: SendMessageRequest):
+    """
+    Send a message and stream the run as Server-Sent Events. If the client
+    disconnects, the run continues and is saved to the conversation.
+    """
+    started = await _start_run(conversation_id, request)
+    return _sse(started["queue"])
+
+
+# --- Extended council rounds -------------------------------------------------
+
+async def _round_context(conversation_id: str, kind: str) -> Dict[str, Any]:
+    """The latest assistant message, checked as eligible for another round."""
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    messages = conversation["messages"]
+    index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "assistant"), None)
+    if index is None or index == 0:
+        raise _blocked(409, {"code": "round_unavailable", "message": "There is no council answer to deliberate on."})
+    message = messages[index]
+    question = messages[index - 1].get("content", "")
+    record = message.get("council") or {}
+    rounds = message.get("rounds") or []
+    stage3 = message.get("stage3") or {}
+    if message.get("mode") != "extended":
+        raise _blocked(409, {"code": "round_unavailable",
+                             "message": "Rebuttal and reconsideration rounds are only available in Extended council mode."})
+    if not message.get("stage1") or not stage3 or stage3.get("error"):
+        raise _blocked(409, {"code": "round_unavailable",
+                             "message": "The council did not complete, so there is nothing to deliberate on."})
+    if len(rounds) >= MAX_ROUNDS:
+        raise _blocked(409, {"code": "round_limit", "message": f"This answer already has the maximum of {MAX_ROUNDS} rounds."})
+
+    members = [r["model"] for r in message["stage1"]]
+    chairman = record.get("chairman_model") or stage3.get("model")
+    check = await models_catalog.check_models(list(dict.fromkeys([*members, chairman])))
+    error = warning = None
+    if check["verified"] and check["missing"]:
+        error = ("The round did not run. These models are no longer available on OpenRouter: "
+                 + ", ".join(check["missing"]) + ". No substitute models are used.")
+    elif not check["verified"]:
+        warning = f"Model availability could not be verified ({check['error']})."
+    effort = record.get("reasoning") or {}
+    previous = rounds[-1]["synthesis"]["response"] if rounds else stage3.get("response", "")
+    return {
+        "index": index, "question": question, "message": message, "rounds": rounds,
+        "chairman": chairman, "effort": effort,
+        "reasoning": {m: {"effort": e} for m, e in effort.items() if e in settings_store.REASONING_EFFORTS},
+        "previous": previous, "record": {**record, "round_kind": kind, "round_number": len(rounds) + 1},
+        "error": error, "warning": warning,
+    }
+
+
+def _round_estimator(ctx: Dict[str, Any], kind: str):
+    return lambda: spending.estimate_round(
+        kind, ctx["question"], ctx["message"]["stage1"], ctx["message"].get("stage2") or [],
+        ctx["rounds"], ctx["previous"], ctx["chairman"], ctx["effort"],
+    )
+
+
+@app.post("/api/conversations/{conversation_id}/rounds/estimate")
+async def estimate_round(conversation_id: str, request: RoundRequest):
+    """Cost of one more rebuttal or reconsideration round. Always needs confirmation."""
+    ctx = await _round_context(conversation_id, request.kind)
+    return await _estimate_response(ctx, _round_estimator(ctx, request.kind), force_confirmation=True)
+
+
+@app.post("/api/conversations/{conversation_id}/rounds/stream")
+async def run_round_stream(conversation_id: str, request: RunRoundRequest):
+    """
+    Run one approved round. Every member who answered in stage 1 responds,
+    then the chairman updates the synthesis. Earlier stages are preserved.
+    """
+    ctx = await _round_context(conversation_id, request.kind)
+    if ctx["error"]:
+        raise _blocked(409, {"code": "model_unavailable", "message": ctx["error"]})
+    try:
+        estimate = await _round_estimator(ctx, request.kind)()
+    except spending.CostBoundError as e:
+        raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
+    try:
+        run_id = spending.reserve(
+            conversation_id, request.idempotency_key, estimate, request.approved_max_usd,
+            ctx["record"].get("config_name") or "Extended council", kind=request.kind, force_confirmation=True,
+        )
+    except spending.SpendingBlocked as e:
+        raise _blocked(e.status, e.detail())
+
+    async def job(emit):
+        async def body(tracker):
+            emit({"type": "round_start", "kind": request.kind, "run_id": run_id,
+                  "round_number": len(ctx["rounds"]) + 1, "warning": ctx["warning"],
+                  "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]}})
+            msg = ctx["message"]
+            result = await run_round(
+                request.kind, ctx["question"], msg["stage1"], msg.get("stage2") or [], ctx["rounds"],
+                ctx["previous"], ctx["chairman"], ctx["reasoning"],
+                on_members_done=lambda r: emit({"type": "round_responses", "data": r}),
+            )
+            result.update(run_id=run_id, number=len(ctx["rounds"]) + 1)
+            storage.append_round(conversation_id, ctx["index"], result)
+            emit({"type": "round_complete", "data": result})
+            return {"round": result}
+
+        return await _tracked(run_id, estimate["total_usd"], ctx["effort"], emit, body)
+
+    return _sse(_launch(run_id, job)["queue"])
 
 
 # --- Spending dashboard -----------------------------------------------------

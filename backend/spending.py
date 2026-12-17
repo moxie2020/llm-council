@@ -44,7 +44,9 @@ from .config import (
     SPENDING_DB_PATH,
     TITLE_MODEL,
 )
-from .council import build_chairman_prompt, build_ranking_prompt, build_title_prompt
+from .council import (
+    build_chairman_prompt, build_ranking_prompt, build_title_prompt, round_messages, stage1_messages,
+)
 from .run_context import current_run  # noqa: F401  (re-exported for callers)
 
 # Extra output tokens allowed when a reasoning effort is set for a model.
@@ -62,7 +64,10 @@ MESSAGE_OVERHEAD_TOKENS = 32
 # with (writer and reader tokenizers differ). Budget for that.
 REUSED_TEXT_FACTOR = 1.5
 
-STAGES = ("stage1", "stage2", "stage3", "title")
+STAGES = ("stage1", "stage2", "stage3", "rebuttal", "reconsideration", "round_synthesis", "title")
+
+# Which output cap (spending limits key prefix) each stage uses
+CAP_KEY = {"rebuttal": "round", "reconsideration": "round", "round_synthesis": "stage3"}
 
 class CostBoundError(Exception):
     """A safe upper bound on cost cannot be established; nothing may be sent."""
@@ -117,7 +122,7 @@ def price_for(model_id: str) -> Dict[str, float]:
 
 def output_cap(limits: Dict[str, Any], stage: str, effort: Optional[str]) -> int:
     """max_tokens for a call: the stage cap plus any reasoning allowance."""
-    cap = int(limits[f"{stage}_max_tokens"])
+    cap = int(limits[f"{CAP_KEY.get(stage, stage)}_max_tokens"])
     if stage != "title" and effort in REASONING_ALLOWANCE:
         cap += REASONING_ALLOWANCE[effort]
     return cap
@@ -132,26 +137,36 @@ def messages_tokens(messages: List[Dict[str, str]]) -> int:
     return sum(estimate_tokens(m.get("content") or "") for m in messages) + MESSAGE_OVERHEAD_TOKENS
 
 
-async def estimate_run(content: str, config: Dict[str, Any], include_title: bool) -> Dict[str, Any]:
-    """Upper-bound cost of a full council run, itemised by model and stage."""
+async def _require_catalog() -> Dict[str, Any]:
     catalog = await models_catalog.get_catalog()
     if not catalog["available"]:
         raise CostBoundError(
             "The OpenRouter price list could not be loaded, so a safe cost limit can't be "
             "worked out. No paid request was sent."
         )
+    return catalog
 
-    limits = settings_store.get_spending_limits()
-    reasoning = config.get("reasoning") or {}
-    members = config["council_models"]
-    chairman = config["chairman_model"]
-    items: List[Dict[str, Any]] = []
-    notes: List[str] = []
 
-    def add(model: str, stage: str, input_tokens: int, effort: Optional[str]):
+class _Plan:
+    """Itemised upper bound for a set of calls."""
+
+    def __init__(self, reasoning: Dict[str, str]):
+        self.limits = settings_store.get_spending_limits()
+        self.reasoning = reasoning or {}
+        self.items: List[Dict[str, Any]] = []
+        self.notes: List[str] = []
+
+    def cap(self, model: str, stage: str) -> int:
+        return output_cap(self.limits, stage, None if stage == "title" else self.reasoning.get(model))
+
+    def reused(self, model: str, stage: str) -> int:
+        """Budgeted tokens when this call's (not yet written) output is pasted into a later prompt."""
+        return math.ceil(self.cap(model, stage) * REUSED_TEXT_FACTOR)
+
+    def add(self, model: str, stage: str, input_tokens: int) -> None:
         price = price_for(model)
-        max_out = output_cap(limits, stage, effort)
-        items.append({
+        max_out = self.cap(model, stage)
+        self.items.append({
             "model": model,
             "stage": stage,
             "input_tokens": input_tokens,
@@ -159,55 +174,106 @@ async def estimate_run(content: str, config: Dict[str, Any], include_title: bool
             "max_cost_usd": call_bound(price, input_tokens, max_out),
         })
 
-    # Stage 1: every member answers the question
-    stage1_in = estimate_tokens(content) + MESSAGE_OVERHEAD_TOKENS
-    stage1_caps = {m: output_cap(limits, "stage1", reasoning.get(m)) for m in members}
-    for model in members:
-        add(model, "stage1", stage1_in, reasoning.get(model))
-
-    # Stage 2: every member reads all answers (each at most its output cap)
-    blank1 = [{"model": m, "response": ""} for m in members]
-    template2, _ = build_ranking_prompt(content, blank1)
-    reused1 = sum(math.ceil(c * REUSED_TEXT_FACTOR) for c in stage1_caps.values())
-    stage2_in = estimate_tokens(template2) + MESSAGE_OVERHEAD_TOKENS + reused1
-    stage2_caps = {m: output_cap(limits, "stage2", reasoning.get(m)) for m in members}
-    for model in members:
-        add(model, "stage2", stage2_in, reasoning.get(model))
-
-    # Stage 3: the chairman reads all answers and all rankings
-    blank2 = [{"model": m, "ranking": ""} for m in members]
-    template3 = build_chairman_prompt(content, blank1, blank2)
-    reused2 = sum(math.ceil(c * REUSED_TEXT_FACTOR) for c in stage2_caps.values())
-    stage3_in = estimate_tokens(template3) + MESSAGE_OVERHEAD_TOKENS + reused1 + reused2
-    add(chairman, "stage3", stage3_in, reasoning.get(chairman))
-
-    # Title (first message only). Optional: skipped rather than unbounded.
-    title_enabled = False
-    if include_title:
+    def add_title(self, content: str) -> bool:
+        """Optional: skipped rather than unbounded."""
         try:
-            title_in = estimate_tokens(build_title_prompt(content)) + MESSAGE_OVERHEAD_TOKENS
-            add(TITLE_MODEL, "title", title_in, None)
-            title_enabled = True
+            self.add(TITLE_MODEL, "title", estimate_tokens(build_title_prompt(content)) + MESSAGE_OVERHEAD_TOKENS)
+            return True
         except CostBoundError as e:
-            notes.append(f"The conversation title will not be generated: {e}")
+            self.notes.append(f"The conversation title will not be generated: {e}")
+            return False
 
-    total = round(sum(i["max_cost_usd"] for i in items), 6)
-    by_model: Dict[str, float] = {}
-    by_stage: Dict[str, float] = {}
-    for i in items:
-        by_model[i["model"]] = round(by_model.get(i["model"], 0) + i["max_cost_usd"], 6)
-        by_stage[i["stage"]] = round(by_stage.get(i["stage"], 0) + i["max_cost_usd"], 6)
+    def result(self, catalog: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+        total = round(sum(i["max_cost_usd"] for i in self.items), 6)
+        by_model: Dict[str, float] = {}
+        by_stage: Dict[str, float] = {}
+        for i in self.items:
+            by_model[i["model"]] = round(by_model.get(i["model"], 0) + i["max_cost_usd"], 6)
+            by_stage[i["stage"]] = round(by_stage.get(i["stage"], 0) + i["max_cost_usd"], 6)
+        return {
+            "total_usd": total,
+            "items": self.items,
+            "by_model": [{"model": m, "max_cost_usd": c} for m, c in by_model.items()],
+            "by_stage": [{"stage": s, "max_cost_usd": c} for s, c in by_stage.items()],
+            "safety_margin": SAFETY_MARGIN,
+            "notes": self.notes,
+            "price_list_fetched_at": catalog.get("fetched_at"),
+            **extra,
+        }
 
-    return {
-        "total_usd": total,
-        "items": items,
-        "by_model": [{"model": m, "max_cost_usd": c} for m, c in by_model.items()],
-        "by_stage": [{"stage": s, "max_cost_usd": c} for s, c in by_stage.items()],
-        "title_enabled": title_enabled,
-        "safety_margin": SAFETY_MARGIN,
-        "notes": notes,
-        "price_list_fetched_at": catalog.get("fetched_at"),
-    }
+
+def _blank_results(models: List[str], perspectives: Dict[str, Any]) -> List[Dict[str, Any]]:
+    out = []
+    for m in models:
+        r = {"model": m, "response": ""}
+        if perspectives.get(m):
+            r["perspective"] = perspectives[m]
+        out.append(r)
+    return out
+
+
+async def estimate_run(
+    content: str,
+    config: Dict[str, Any],
+    include_title: bool,
+    mode: str = "council",
+    single_model: Optional[str] = None,
+    perspectives: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Upper-bound cost of a run in the given mode, itemised by model and stage."""
+    catalog = await _require_catalog()
+    perspectives = perspectives or {}
+    plan = _Plan(config.get("reasoning") or {})
+    members = [single_model] if mode == "single" else list(config["council_models"])
+    chairman = config["chairman_model"]
+
+    # Stage 1: every answering model sees the question (and its own perspective)
+    for model in members:
+        plan.add(model, "stage1", messages_tokens(stage1_messages(content, perspectives.get(model))))
+
+    if mode in ("council", "extended"):
+        blank1 = _blank_results(members, perspectives)
+        reused1 = sum(plan.reused(m, "stage1") for m in members)
+        # Stage 2: every member reads all answers (each at most its output cap)
+        template2, _ = build_ranking_prompt(content, blank1)
+        stage2_in = estimate_tokens(template2) + MESSAGE_OVERHEAD_TOKENS + reused1
+        for model in members:
+            plan.add(model, "stage2", stage2_in)
+        # Stage 3: the chairman reads all answers and all evaluations
+        blank2 = [{"model": m, "ranking": ""} for m in members]
+        template3 = build_chairman_prompt(content, blank1, blank2)
+        reused2 = sum(plan.reused(m, "stage2") for m in members)
+        plan.add(chairman, "stage3", estimate_tokens(template3) + MESSAGE_OVERHEAD_TOKENS + reused1 + reused2)
+
+    title_enabled = plan.add_title(content) if include_title else False
+    return plan.result(catalog, title_enabled=title_enabled, mode=mode)
+
+
+async def estimate_round(
+    kind: str,
+    content: str,
+    stage1_results: List[Dict[str, Any]],
+    stage2_results: List[Dict[str, Any]],
+    rounds: List[Dict[str, Any]],
+    previous_synthesis: str,
+    chairman: str,
+    reasoning: Dict[str, str],
+) -> Dict[str, Any]:
+    """
+    Upper bound for one extended-council round. Everything already written
+    is known exactly; only this round's new outputs are budgeted at their caps.
+    """
+    catalog = await _require_catalog()
+    plan = _Plan(reasoning)
+    members = [r["model"] for r in stage1_results]
+    for model in members:
+        msgs = round_messages(kind, content, model, stage1_results, stage2_results, rounds)
+        plan.add(model, kind, messages_tokens(msgs))
+    blank_round = {"kind": kind, "responses": [{"model": m, "response": ""} for m in members]}
+    template = build_chairman_prompt(content, stage1_results, stage2_results, [*rounds, blank_round], previous_synthesis)
+    reused = sum(plan.reused(m, kind) for m in members)
+    plan.add(chairman, "round_synthesis", estimate_tokens(template) + MESSAGE_OVERHEAD_TOKENS + reused)
+    return plan.result(catalog, title_enabled=False, mode="extended", round_kind=kind)
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +294,8 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at TEXT,
     reserved_usd REAL NOT NULL,
     estimate_json TEXT NOT NULL,
-    error TEXT
+    error TEXT,
+    kind TEXT                        -- single | comparison | council | extended | rebuttal | reconsideration
 );
 CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY,
@@ -267,6 +334,10 @@ def _connect() -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=FULL")
     if not _schema_ready:
         conn.executescript(SCHEMA)
+        # Databases created before modes existed lack runs.kind
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+        if "kind" not in columns:
+            conn.execute("ALTER TABLE runs ADD COLUMN kind TEXT")
         _schema_ready = True
     return conn
 
@@ -326,6 +397,7 @@ def check_limits(
     approved_max_usd: Optional[float],
     estimate: Optional[Dict[str, Any]] = None,
     check_confirmation: bool = True,
+    force_confirmation: bool = False,
 ) -> Optional[SpendingBlocked]:
     """The first spending rule a run of `amount` would break, or None."""
     if amount > limits["per_request_limit_usd"]:
@@ -349,7 +421,9 @@ def check_limits(
             f"could cost up to ${amount:.2f}, which would exceed the monthly limit.",
             estimate=estimate,
         )
-    needs_confirmation = limits["always_confirm"] or amount > limits["confirm_threshold_usd"]
+    needs_confirmation = (
+        force_confirmation or limits["always_confirm"] or amount > limits["confirm_threshold_usd"]
+    )
     if check_confirmation and needs_confirmation and (
         approved_max_usd is None or approved_max_usd + 1e-9 < amount
     ):
@@ -367,6 +441,8 @@ def reserve(
     estimate: Dict[str, Any],
     approved_max_usd: Optional[float],
     config_name: str,
+    kind: str = "council",
+    force_confirmation: bool = False,
 ) -> str:
     """
     Atomically apply every spending rule and reserve the estimate.
@@ -398,15 +474,15 @@ def reserve(
             starts = _period_starts(limits["timezone"])
             problem = check_limits(
                 amount, limits, _total_since(conn, starts["day"]), _total_since(conn, starts["month"]),
-                approved_max_usd, estimate,
+                approved_max_usd, estimate, force_confirmation=force_confirmation,
             )
             if problem:
                 raise problem
             run_id = str(uuid.uuid4())
             conn.execute(
                 "INSERT INTO runs (id, idempotency_key, conversation_id, config_name, status, created_at,"
-                " reserved_usd, estimate_json) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
-                (run_id, idempotency_key, conversation_id, config_name, _now(), amount, json.dumps(estimate)),
+                " reserved_usd, estimate_json, kind) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)",
+                (run_id, idempotency_key, conversation_id, config_name, _now(), amount, json.dumps(estimate), kind),
             )
             conn.execute("COMMIT")
             return run_id
@@ -627,6 +703,7 @@ def run_summary(run: sqlite3.Row, calls: List[sqlite3.Row]) -> Dict[str, Any]:
         "run_id": run["id"],
         "conversation_id": run["conversation_id"],
         "config_name": run["config_name"],
+        "kind": run["kind"] or "council",
         "status": run["status"],
         "created_at": run["created_at"],
         "finished_at": run["finished_at"],

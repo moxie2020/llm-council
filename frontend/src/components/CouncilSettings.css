@@ -399,3 +399,48 @@
     padding-bottom: var(--safe-bottom);
   }
 }
+
+/* ---- Perspective library ---- */
+.perspective-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perspective {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perspective-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.perspective-preview {
+  color: var(--text-muted);
+  font-size: 14px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.perspective-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perspective-text {
+  min-height: 140px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+}

@@ -1,0 +1,129 @@
+import Collapsible from './Collapsible';
+import Stage1 from './Stage1';
+import Stage3 from './Stage3';
+import CostSummary from './CostSummary';
+import { ROUND_LABELS } from './money';
+
+const short = (model) => model?.split('/')[1] || model;
+const MAX_ROUNDS = 4;
+
+/**
+ * How the peer evaluations were spread. Computed by the server from the raw
+ * rankings, not written by the chairman, so minority views stay visible.
+ */
+export function DissentRecord({ dissent, defaultOpen = false }) {
+  if (!dissent || !dissent.evaluations) return null;
+  const summary = dissent.top_choice_split
+    ? 'Evaluators disagreed on the best answer'
+    : dissent.unanimous_top
+      ? `All evaluators ranked ${dissent.unanimous_top} first`
+      : `${dissent.evaluations} evaluation${dissent.evaluations === 1 ? '' : 's'}`;
+  return (
+    <Collapsible className="dissent" title="Dissent record" subtitle={summary} defaultOpen={defaultOpen}>
+      <p className="stage-description">
+        Taken directly from the peer rankings. Read low-ranked and split answers in Stage 1: a minority view can
+        still be right. Unanimity is not proof.
+      </p>
+      <ul className="dissent-list">
+        {dissent.responses.map((r) => (
+          <li key={r.model} className="dissent-row">
+            <span className="dissent-main">
+              <span className="cost-row-name">{r.label}: {short(r.model)}</span>
+              {r.perspective && <span className="cost-row-sub">{r.perspective}</span>}
+            </span>
+            <span className="dissent-stats">
+              <span>avg {r.average_rank ?? '—'}</span>
+              {r.positions.length > 0 && <span>range {r.best_rank}–{r.worst_rank}</span>}
+              <span>1st ×{r.first_place_votes}</span>
+              <span>last ×{r.last_place_votes}</span>
+            </span>
+          </li>
+        ))}
+      </ul>
+    </Collapsible>
+  );
+}
+
+function positionSummary(round) {
+  if (round.kind !== 'reconsideration') return null;
+  const changed = round.responses.filter((r) => r.position === 'changed').length;
+  const unknown = round.responses.filter((r) => !r.position).length;
+  return `${changed} of ${round.responses.length} changed position${unknown ? ` · ${unknown} unstated` : ''}`;
+}
+
+/** Extended council: stored rounds, a round in progress, and the actions to request another. */
+export function Rounds({ message, costs, onRequestRound, busy, error, canRequest }) {
+  const rounds = message.rounds || [];
+  const pending = message.pendingRound;
+  const costOf = (runId) => (costs || []).find((c) => c.run_id === runId) || null;
+  const remaining = MAX_ROUNDS - rounds.length;
+  const lastKind = rounds.at(-1)?.kind;
+
+  return (
+    <div className="rounds">
+      {rounds.map((round) => (
+        <section key={round.run_id || round.number} className="round">
+          <div className="round-heading">
+            Round {round.number}: {ROUND_LABELS[round.kind]}
+            {positionSummary(round) && <span className="round-sub"> · {positionSummary(round)}</span>}
+          </div>
+          {round.failed_models?.length > 0 && (
+            <div className="notice notice-warning stage-notice">
+              Did not respond (not retried): {round.failed_models.join(', ')}
+            </div>
+          )}
+          <Stage1
+            responses={round.responses}
+            title={`${ROUND_LABELS[round.kind]} responses`}
+            defaultOpen={false}
+            className="stage1 round-responses"
+          />
+          <Stage3 finalResponse={round.synthesis} title="Updated chairman synthesis" defaultOpen />
+          <CostSummary cost={costOf(round.run_id)} />
+        </section>
+      ))}
+
+      {pending && (
+        <div className="stage-loading">
+          <div className="spinner"></div>
+          <span>
+            {pending.responses
+              ? 'Members have responded. The chairman is updating the synthesis…'
+              : `Running ${ROUND_LABELS[pending.kind]?.toLowerCase()} round: members are responding…`}
+          </span>
+        </div>
+      )}
+
+      {canRequest && !pending && (
+        <div className="round-actions card">
+          <div className="round-actions-title">Continue deliberating</div>
+          <p className="settings-muted">
+            Each round asks every member to respond to the evaluations and earlier rounds, then the chairman updates
+            the synthesis. You approve each round’s cost separately. {remaining > 0
+              ? `${remaining} round${remaining === 1 ? '' : 's'} left.`
+              : 'The maximum number of rounds has been reached.'}
+          </p>
+          {error && <div className="notice notice-error" role="alert">{error}</div>}
+          {remaining > 0 && (
+            <div className="button-row">
+              <button
+                className={`btn ${lastKind === 'rebuttal' ? '' : 'btn-primary'}`}
+                onClick={() => onRequestRound('rebuttal')}
+                disabled={busy}
+              >
+                Rebuttal round
+              </button>
+              <button
+                className={`btn ${lastKind === 'rebuttal' ? 'btn-primary' : ''}`}
+                onClick={() => onRequestRound('reconsideration')}
+                disabled={busy}
+              >
+                Reconsideration round
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

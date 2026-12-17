@@ -1,23 +1,11 @@
 import { useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
-import Stage1 from './Stage1';
-import Stage2 from './Stage2';
-import Stage3 from './Stage3';
+import AssistantMessage from './AssistantMessage';
 import CostSummary from './CostSummary';
-import { formatUsd } from './money';
+import { formatUsd, MODE_LABELS, MODE_HELP } from './money';
 import './ChatInterface.css';
 
 const short = (model) => model?.split('/')[1] || model;
-
-/** Council members that did not answer, from live events or the saved record. */
-function failedMembers(msg) {
-  if (msg.failedModels) return msg.failedModels;
-  if (msg.council && msg.stage1) {
-    const responded = new Set(msg.stage1.map((r) => r.model));
-    return msg.council.council_models.filter((m) => !responded.has(m));
-  }
-  return [];
-}
 
 function CouncilBanner({ activeConfig, onOpenSettings }) {
   if (!activeConfig) return null;
@@ -32,17 +20,13 @@ function CouncilBanner({ activeConfig, onOpenSettings }) {
   );
 }
 
-/** The recorded cost for an assistant message: live event first, then saved runs. */
-function costFor(msg, conversation) {
-  if (msg.cost) return msg.cost;
-  const runId = msg.council?.run_id;
-  if (!runId) return null;
-  return (conversation.costs || []).find((c) => c.run_id === runId) || null;
-}
-
 /** Finished runs with no saved answer to attach their cost to. */
 function orphanRuns(conversation) {
-  const shown = new Set(conversation.messages.map((m) => m.council?.run_id || m.cost?.run_id).filter(Boolean));
+  const shown = new Set(
+    conversation.messages
+      .flatMap((m) => [m.council?.run_id, m.cost?.run_id, ...(m.rounds || []).map((r) => r.run_id)])
+      .filter(Boolean)
+  );
   return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id));
 }
 
@@ -67,6 +51,53 @@ function EstimateLine({ preview, estimating, onShowEstimate }) {
   );
 }
 
+const MODE_ORDER = ['single', 'comparison', 'council', 'extended'];
+const MODE_SHORT = { single: 'Single', comparison: 'Compare', council: 'Council', extended: 'Extended' };
+
+function ModeSelector({ mode, onChange, singleModel, onSingleModelChange, activeConfig, disabled }) {
+  const candidates = activeConfig
+    ? [...new Set([activeConfig.chairman_model, ...activeConfig.council_models])]
+    : [];
+  return (
+    <div className="mode-selector">
+      <div className="segmented mode-segmented" role="radiogroup" aria-label="Mode">
+        {MODE_ORDER.map((m) => (
+          <button
+            key={m}
+            type="button"
+            role="radio"
+            aria-checked={mode === m}
+            className={mode === m ? 'active' : ''}
+            onClick={() => onChange(m)}
+            disabled={disabled}
+          >
+            {MODE_SHORT[m]}
+          </button>
+        ))}
+      </div>
+      <p className="mode-help">
+        <strong>{MODE_LABELS[mode]}:</strong> {MODE_HELP[mode]}
+      </p>
+      {mode === 'single' && candidates.length > 0 && (
+        <label className="single-model">
+          <span>Model</span>
+          <select
+            className="field"
+            value={singleModel || ''}
+            onChange={(e) => onSingleModelChange(e.target.value)}
+            disabled={disabled}
+          >
+            <option value="">{short(activeConfig.chairman_model)} (chairman)</option>
+            {candidates.filter((m) => m !== activeConfig.chairman_model).map((m) => (
+              <option key={m} value={m}>{short(m)}</option>
+            ))}
+          </select>
+        </label>
+      )}
+    </div>
+  );
+}
+
 export default function ChatInterface({
   conversation,
   onSendMessage,
@@ -82,6 +113,13 @@ export default function ChatInterface({
   preview,
   onShowEstimate,
   onRefresh,
+  runMode,
+  onModeChange,
+  singleModel,
+  onSingleModelChange,
+  onRequestRound,
+  roundBusy,
+  roundError,
 }) {
   const messagesEndRef = useRef(null);
   const expandAll = uiPrefs?.expand_stages === 'all';
@@ -150,82 +188,17 @@ export default function ChatInterface({
                   </div>
                 </div>
               ) : (
-                <div className="assistant-message">
-                  <div className="message-label">
-                    LLM Council
-                    {msg.council && (
-                      <span className="message-council"> · {msg.council.config_name}</span>
-                    )}
-                  </div>
-
-                  {msg.warning && <div className="notice notice-warning stage-notice">{msg.warning}</div>}
-
-                  {failedMembers(msg).length > 0 && (
-                    <div className="notice notice-warning stage-notice">
-                      Did not respond (no substitute used): {failedMembers(msg).join(', ')}
-                    </div>
-                  )}
-
-                  {/* Stage 1 */}
-                  {msg.loading?.stage1 && (
-                    <div className="stage-loading">
-                      <div className="spinner"></div>
-                      <span>Running Stage 1: Collecting individual responses...</span>
-                    </div>
-                  )}
-                  {msg.stage1 && <Stage1 responses={msg.stage1} defaultOpen={expandAll} />}
-
-                  {/* Stage 2 */}
-                  {msg.loading?.stage2 && (
-                    <div className="stage-loading">
-                      <div className="spinner"></div>
-                      <span>Running Stage 2: Peer rankings...</span>
-                    </div>
-                  )}
-                  {msg.failedRankers?.length > 0 && (
-                    <div className="notice notice-warning stage-notice">
-                      Did not submit a ranking: {msg.failedRankers.join(', ')}
-                    </div>
-                  )}
-                  {msg.stage2 && (
-                    <Stage2
-                      rankings={msg.stage2}
-                      labelToModel={msg.metadata?.label_to_model}
-                      aggregateRankings={msg.metadata?.aggregate_rankings}
-                      defaultOpen={expandAll}
-                    />
-                  )}
-
-                  {/* Stage 3 */}
-                  {msg.loading?.stage3 && (
-                    <div className="stage-loading">
-                      <div className="spinner"></div>
-                      <span>Running Stage 3: Final synthesis...</span>
-                    </div>
-                  )}
-                  {msg.stage3 && <Stage3 finalResponse={msg.stage3} defaultOpen />}
-
-                  {msg.error && (
-                    <div className="notice notice-error stage-notice">
-                      {msg.error}
-                      {msg.streamLost && (
-                        <>
-                          {' '}
-                          <button className="link-btn" onClick={onRefresh}>Refresh</button>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {msg.skippedCalls?.length > 0 && (
-                    <div className="notice notice-warning stage-notice">
-                      Not sent because no safe cost bound was left in the reservation:{' '}
-                      {msg.skippedCalls.map((c) => `${c.model} (${c.stage})`).join(', ')}
-                    </div>
-                  )}
-
-                  <CostSummary cost={costFor(msg, conversation)} />
-                </div>
+                <AssistantMessage
+                  msg={msg}
+                  conversation={conversation}
+                  expandAll={expandAll}
+                  isLast={index === conversation.messages.length - 1}
+                  isLoading={isLoading}
+                  onRefresh={onRefresh}
+                  onRequestRound={onRequestRound}
+                  roundBusy={roundBusy}
+                  roundError={roundError}
+                />
               )}
             </div>
           ))
@@ -269,6 +242,14 @@ export default function ChatInterface({
               )}
             </div>
           )}
+          <ModeSelector
+            mode={runMode}
+            onChange={onModeChange}
+            singleModel={singleModel}
+            onSingleModelChange={onSingleModelChange}
+            activeConfig={activeConfig}
+            disabled={isLoading || estimating}
+          />
           <form className="input-form" onSubmit={handleSubmit}>
             <textarea
               className="message-input"

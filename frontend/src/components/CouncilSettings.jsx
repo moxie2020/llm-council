@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import ModelPicker from './ModelPicker';
+import PerspectiveLibrary from './PerspectiveLibrary';
 import { CloseIcon, PlusIcon } from './Icons';
 import { formatPrice, formatContext } from './modelFormat';
 import { api } from '../api';
@@ -19,6 +20,7 @@ const editable = (config) => ({
   council_models: [...(config?.council_models || [])],
   chairman_model: config?.chairman_model || '',
   reasoning: { ...(config?.reasoning || {}) },
+  perspectives: { ...(config?.perspectives || {}) },
 });
 
 function ModelStatus({ status }) {
@@ -120,7 +122,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
     setDraft(
       copyFrom
         ? { ...editable(copyFrom), name: `${copyFrom.name} (copy)`.slice(0, 60) }
-        : { name: 'New council', council_models: [], chairman_model: '', reasoning: {} }
+        : { name: 'New council', council_models: [], chairman_model: '', reasoning: {}, perspectives: {} }
     );
     setStatus(null);
     setServerMissing([]);
@@ -145,9 +147,12 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
 
   const removeMember = (id) => {
     const members = draft.council_models.filter((m) => m !== id);
+    const perspectives = { ...draft.perspectives };
+    delete perspectives[id];
     update({
       council_models: members,
       reasoning: pruneReasoning(draft.reasoning, members, draft.chairman_model),
+      perspectives,
     });
   };
 
@@ -157,6 +162,13 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
       reasoning: pruneReasoning(draft.reasoning, draft.council_models, id),
     });
     setPicker(null);
+  };
+
+  const setPerspective = (id, perspectiveId) => {
+    const perspectives = { ...draft.perspectives };
+    if (perspectiveId) perspectives[id] = perspectiveId;
+    else delete perspectives[id];
+    update({ perspectives });
   };
 
   const setEffort = (id, effort) => {
@@ -196,7 +208,11 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
 
   const save = (andActivate = false) =>
     run(async () => {
-      const payload = { ...draft, name: draft.name.trim() };
+      const known = new Set((settings.perspectives || []).map((p) => p.id));
+      const perspectives = Object.fromEntries(
+        Object.entries(draft.perspectives || {}).filter(([, pid]) => known.has(pid))
+      );
+      const payload = { ...draft, name: draft.name.trim(), perspectives };
       const result =
         editingId === NEW_ID
           ? await api.createConfig(payload)
@@ -289,6 +305,22 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
       </label>
     );
   };
+
+  const perspectiveControl = (id) => (
+    <label className="effort">
+      <span>Perspective</span>
+      <select
+        className="field"
+        value={draft.perspectives?.[id] || ''}
+        onChange={(e) => setPerspective(id, e.target.value)}
+      >
+        <option value="">None (neutral)</option>
+        {(settings.perspectives || []).map((p) => (
+          <option key={p.id} value={p.id}>{p.name}</option>
+        ))}
+      </select>
+    </label>
+  );
 
   return (
     <div className="settings">
@@ -392,6 +424,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
                         {modelMeta(id)}
                       </div>
                       <div className="member-controls">
+                        {perspectiveControl(id)}
                         {effortControl(id)}
                         {draft.chairman_model !== id && (
                           <button className="btn" onClick={() => setChairman(id)}>Make chairman</button>
@@ -408,6 +441,10 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
               >
                 <PlusIcon /> Add member
               </button>
+              <p className="settings-hint">
+                A perspective gives a member a role (for example Financial analyst) when it writes its own answer
+                and in extended rounds. Peer evaluation stays neutral and anonymous. Edit perspectives below.
+              </p>
             </section>
 
             {/* ---- Chairman ---- */}
@@ -457,6 +494,9 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
           </>
         )}
 
+        {/* ---- Perspective library (independent of model choice) ---- */}
+        <PerspectiveLibrary perspectives={settings.perspectives || []} onSettingsChange={onSettingsChange} />
+
         {/* ---- Appearance ---- */}
         <section className="card">
           <h2 className="card-title">Appearance</h2>
@@ -465,6 +505,12 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
             value={ui.theme || 'system'}
             options={[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]}
             onChange={(theme) => onUiChange({ theme })}
+          />
+          <Segmented
+            label="Default mode for new questions"
+            value={ui.default_mode || 'council'}
+            options={[['single', 'Single'], ['comparison', 'Compare'], ['council', 'Council'], ['extended', 'Extended']]}
+            onChange={(default_mode) => onUiChange({ default_mode })}
           />
           <Segmented
             label="Show stages"

@@ -3,7 +3,19 @@ import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
 import './Stage1.css';
 
-export default function Stage1({ responses, defaultOpen = true }) {
+const POSITION_TEXT = { changed: 'Position changed', unchanged: 'Position unchanged' };
+
+/**
+ * Tabbed view of answers (stage 1, or a round's member responses). The
+ * text is shown exactly as the model wrote it.
+ */
+export default function Stage1({
+  responses,
+  defaultOpen = true,
+  title = 'Stage 1: Individual Responses',
+  subtitle,
+  className = 'stage1',
+}) {
   const [activeTab, setActiveTab] = useState(0);
 
   if (!responses || responses.length === 0) {
@@ -11,30 +23,35 @@ export default function Stage1({ responses, defaultOpen = true }) {
   }
 
   const active = responses[Math.min(activeTab, responses.length - 1)];
+  const count = `${responses.length} model${responses.length === 1 ? '' : 's'} responded`;
 
   return (
-    <Collapsible
-      className="stage1"
-      title="Stage 1: Individual Responses"
-      subtitle={`${responses.length} model${responses.length === 1 ? '' : 's'} responded`}
-      defaultOpen={defaultOpen}
-    >
-      <div className="tabs" role="tablist">
-        {responses.map((resp, index) => (
-          <button
-            key={index}
-            role="tab"
-            aria-selected={activeTab === index}
-            className={`tab ${activeTab === index ? 'active' : ''}`}
-            onClick={() => setActiveTab(index)}
-          >
-            {resp.model.split('/')[1] || resp.model}
-          </button>
-        ))}
-      </div>
+    <Collapsible className={className} title={title} subtitle={subtitle || count} defaultOpen={defaultOpen}>
+      {responses.length > 1 && (
+        <div className="tabs" role="tablist">
+          {responses.map((resp, index) => (
+            <button
+              key={index}
+              role="tab"
+              aria-selected={activeTab === index}
+              className={`tab ${activeTab === index ? 'active' : ''}`}
+              onClick={() => setActiveTab(index)}
+            >
+              {resp.model.split('/')[1] || resp.model}
+              {resp.perspective && <span className="tab-perspective"> · {resp.perspective.name}</span>}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="tab-content" role="tabpanel">
-        <div className="model-name">{active.model}</div>
+        <div className="model-name">
+          {active.model}
+          {active.perspective && <span className="perspective-chip">{active.perspective.name}</span>}
+          {active.position && (
+            <span className={`perspective-chip position-${active.position}`}>{POSITION_TEXT[active.position]}</span>
+          )}
+        </div>
         <div className="response-text markdown-content">
           <ReactMarkdown>{active.response}</ReactMarkdown>
         </div>
