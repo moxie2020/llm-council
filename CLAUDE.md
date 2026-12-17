@@ -25,7 +25,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - In-memory per-IP lockout after 5 failed attempts / 15 min
 
 **`openrouter.py`**
-- `query_model()`: Single async model query
+- `query_model()`: Single async model query. Refuses (returns None, sends nothing) unless a spending tracker is active; sends `max_tokens` and `usage: {include: true}`; never retries
 - `query_models_parallel()`: Parallel queries using `asyncio.gather()`
 - Returns dict with 'content' and optional 'reasoning_details'
 - Graceful degradation: returns None on failure, continues with successful responses
@@ -57,11 +57,21 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Prices normalized to USD per 1M tokens; `supports_reasoning` from `supported_parameters`
 - `check_models()` reports missing IDs. **Never substitute models**: callers refuse or report, never swap
 
+**`spending.py`** / **`run_context.py`** - Financial controls
+- `estimate_run()`: worst-case bound per call (generous token count of the real prompt, full `max_tokens` + reasoning allowance, max(completion, internal_reasoning) price + per-request fee, x1.25). Raises `CostBoundError` if any price is unknown/variable or the catalog is unreachable -> run refused
+- `reserve()`: duplicate key / busy conversation / per-request, daily, monthly limits / confirmation threshold, checked and inserted atomically (process RLock + SQLite `BEGIN IMMEDIATE`)
+- `RunTracker` (set in the `current_run` ContextVar from `run_context.py`, separate to avoid a circular import): every paid call goes through `begin_call` (bound from the real messages, refused if over the remaining reservation) and `finish_call` (provider `usage.cost` -> confirmed, tokens only -> computed, unknown outcome -> counted at the bound)
+- SQLite at `SPENDING_DB_PATH` (default `spending.db` next to `DATA_DIR`), tables `runs` and `calls`; `recover_interrupted()` on startup marks leftover active runs interrupted (single-worker assumption)
+- `summary()` / `limit_status()` / `get_balance()` (read-only `/credits` + `/key`; never purchases)
+- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40)
+
 **`main.py`**
 - `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
 - Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
 - Admin API: `GET /api/settings`, `POST/PUT/DELETE /api/configs[/{id}]`, `POST /api/configs/{id}/activate`, `PUT /api/settings/ui`, `GET /api/models`, `POST /api/models/validate`
-- Before every council run `_prepare_council()` validates the active config against the catalog; any missing model -> run refused (stream `error` event / HTTP 409), nothing stored. Catalog unreachable -> run proceeds with a `warning`
+- Before every council run `_prepare_council()` validates the active config against the catalog; any missing model -> HTTP 409 `model_unavailable`, nothing stored. Catalog unreachable -> no cost bound -> HTTP 503 `no_cost_bound`
+- Spending API: `POST /api/conversations/{id}/estimate` (free preview), `GET /api/spending?period=`, `GET /api/spending/balance`, `PUT /api/spending/limits`
+- `/message` and `/message/stream` require `idempotency_key` (+ `approved_max_usd` above the threshold); blocked runs return structured `detail: {code, message}` (402 limits, 409 confirmation/duplicate/busy). After reserving, the council runs as a background task that survives client disconnects; the stream ends with a `cost` event. Conversations include `costs` (per run) and `active_run`
 - Stream emits a `council` event first; `stage1_complete`/`stage2_complete` include `failed_models`; the assistant message stores a `council` record of the config used
 - FastAPI app with CORS enabled for localhost:5173 and localhost:3000 (`CORS_ORIGINS`)
 - POST `/api/conversations/{id}/message` returns metadata in addition to stages
@@ -84,6 +94,10 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`components/CouncilSettings.jsx` / `ModelPicker.jsx`**
 - Mobile-first admin screen: saved councils, members, chairman, per-model reasoning, appearance
 - `ModelPicker` is a full-screen sheet searching the live catalog (sort by price/context/newest, reasoning filter); manual ID entry only when the catalog is unreachable
+
+**`components/SpendingDashboard.jsx` / `CostSheet.jsx` / `CostSummary.jsx` / `money.js`**
+- Send flow in `App.jsx`: estimate -> blocked message, or confirmation sheet, or run; the idempotency key is stable per draft text until the server accepts it; the draft is cleared only on acceptance
+- Spending tab: limit progress, balance, period breakdowns, per-conversation costs, editable limits
 
 **`components/Collapsible.jsx`**
 - Stage cards are collapsible; stages 1-2 start collapsed unless UI pref `expand_stages` is `all`
@@ -179,7 +193,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and OpenRouter calls, so it needs no network or API key. Run `npm run lint` and `npm run build` in `frontend/`.
+Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions. Run `npm run lint` and `npm run build` in `frontend/`.
 
 Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 

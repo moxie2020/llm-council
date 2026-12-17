@@ -31,6 +31,14 @@ def _per_million(value: Any) -> Optional[float]:
     return round(price * 1_000_000, 4)
 
 
+def _per_request(value: Any) -> Optional[float]:
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return 0.0 if value in (None, "") else None
+    return None if price < 0 else price
+
+
 def _normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
     pricing = raw.get("pricing") or {}
     params = raw.get("supported_parameters") or []
@@ -42,6 +50,10 @@ def _normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
         "pricing": {
             "prompt": _per_million(pricing.get("prompt")),
             "completion": _per_million(pricing.get("completion")),
+            # Some models bill hidden reasoning at a separate rate
+            "internal_reasoning": _per_million(pricing.get("internal_reasoning")),
+            # Flat fee per request, in USD (not per token)
+            "request": _per_request(pricing.get("request")),
         },
         "supports_reasoning": "reasoning" in params or "include_reasoning" in params,
     }
@@ -102,6 +114,11 @@ async def check_models(model_ids: Iterable[str]) -> Dict[str, Any]:
         return {"verified": False, "missing": [], "error": catalog["error"]}
     missing = [m for m in ids if m not in _cache["by_id"]]
     return {"verified": True, "missing": missing, "error": None}
+
+
+def get_model(model_id: str) -> Optional[Dict[str, Any]]:
+    """The cached catalog entry for a model, or None."""
+    return _cache["by_id"].get(model_id)
 
 
 def supports_reasoning(model_id: str) -> Optional[bool]:

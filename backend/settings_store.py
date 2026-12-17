@@ -21,6 +21,20 @@ STAGE_DEFAULTS = ("final_only", "all")
 
 DEFAULT_UI = {"theme": "system", "expand_stages": "final_only"}
 
+# Spending protection defaults (all editable in the Spending dashboard)
+DEFAULT_SPENDING = {
+    "confirm_threshold_usd": 1.0,    # runs estimated above this need explicit approval
+    "per_request_limit_usd": 5.0,    # hard cap for a single council run
+    "daily_limit_usd": 5.0,
+    "monthly_limit_usd": 25.0,
+    "always_confirm": False,         # review the estimate before every run
+    "timezone": "UTC",               # defines "today", "this week", "this month"
+    "stage1_max_tokens": 4096,       # output token caps sent as max_tokens
+    "stage2_max_tokens": 2048,
+    "stage3_max_tokens": 4096,
+    "title_max_tokens": 40,
+}
+
 _lock = threading.RLock()
 
 
@@ -42,6 +56,7 @@ def _seed() -> Dict[str, Any]:
             "updated_at": _now(),
         }],
         "ui": dict(DEFAULT_UI),
+        "spending": dict(DEFAULT_SPENDING),
     }
 
 
@@ -63,6 +78,7 @@ def load() -> Dict[str, Any]:
             settings = json.load(f)
         settings.setdefault("ui", {})
         settings["ui"] = {**DEFAULT_UI, **settings["ui"]}
+        settings["spending"] = {**DEFAULT_SPENDING, **(settings.get("spending") or {})}
         if not settings.get("configs"):
             settings = _seed()
             _write(settings)
@@ -127,6 +143,18 @@ def update_ui(prefs: Dict[str, Any]) -> Dict[str, Any]:
         settings["ui"] = {**settings["ui"], **prefs}
         _write(settings)
         return settings["ui"]
+
+
+def get_spending_limits() -> Dict[str, Any]:
+    return load()["spending"]
+
+
+def update_spending_limits(limits: Dict[str, Any]) -> Dict[str, Any]:
+    with _lock:
+        settings = load()
+        settings["spending"] = {**settings["spending"], **limits}
+        _write(settings)
+        return settings["spending"]
 
 
 def reasoning_params(config: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:

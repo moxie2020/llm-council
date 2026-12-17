@@ -1,4 +1,4 @@
-import { SettingsIcon, PlusIcon } from './Icons';
+import { SettingsIcon, PlusIcon, SpendIcon } from './Icons';
 import './Sidebar.css';
 
 export default function Sidebar({
@@ -8,6 +8,8 @@ export default function Sidebar({
   onNewConversation,
   onOpenSettings,
   settingsOpen,
+  onOpenSpending,
+  spendingOpen,
 }) {
   return (
     <aside className="sidebar">
@@ -43,6 +45,12 @@ export default function Sidebar({
       </div>
 
       <div className="sidebar-footer">
+        <button
+          className={`btn btn-block desktop-only ${spendingOpen ? 'btn-primary' : ''}`}
+          onClick={onOpenSpending}
+        >
+          <SpendIcon /> {spendingOpen ? 'Back to council' : 'Spending'}
+        </button>
         <button
           className={`btn btn-block desktop-only ${settingsOpen ? 'btn-primary' : ''}`}
           onClick={onOpenSettings}

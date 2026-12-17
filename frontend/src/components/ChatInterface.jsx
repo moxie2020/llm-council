@@ -3,6 +3,8 @@ import ReactMarkdown from 'react-markdown';
 import Stage1 from './Stage1';
 import Stage2 from './Stage2';
 import Stage3 from './Stage3';
+import CostSummary from './CostSummary';
+import { formatUsd } from './money';
 import './ChatInterface.css';
 
 const short = (model) => model?.split('/')[1] || model;
@@ -30,6 +32,41 @@ function CouncilBanner({ activeConfig, onOpenSettings }) {
   );
 }
 
+/** The recorded cost for an assistant message: live event first, then saved runs. */
+function costFor(msg, conversation) {
+  if (msg.cost) return msg.cost;
+  const runId = msg.council?.run_id;
+  if (!runId) return null;
+  return (conversation.costs || []).find((c) => c.run_id === runId) || null;
+}
+
+/** Finished runs with no saved answer to attach their cost to. */
+function orphanRuns(conversation) {
+  const shown = new Set(conversation.messages.map((m) => m.council?.run_id || m.cost?.run_id).filter(Boolean));
+  return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id));
+}
+
+function EstimateLine({ preview, estimating, onShowEstimate }) {
+  if (estimating) return <div className="cost-preview">Estimating cost…</div>;
+  if (!preview) return null;
+  if (preview.blocked) {
+    return (
+      <div className="cost-preview cost-preview-blocked" role="status">
+        {preview.blocked.message}
+      </div>
+    );
+  }
+  const l = preview.limits;
+  return (
+    <div className="cost-preview">
+      <span>Up to <strong>{formatUsd(preview.estimate.total_usd)}</strong></span>
+      {l && <span>· Today {formatUsd(l.day_spent_usd)} of {formatUsd(l.daily_limit_usd)}</span>}
+      {preview.requires_confirmation && <span>· needs confirmation</span>}
+      <button type="button" className="link-btn" onClick={onShowEstimate}>Details</button>
+    </div>
+  );
+}
+
 export default function ChatInterface({
   conversation,
   onSendMessage,
@@ -41,6 +78,10 @@ export default function ChatInterface({
   activeConfig,
   uiPrefs,
   onOpenSettings,
+  estimating,
+  preview,
+  onShowEstimate,
+  onRefresh,
 }) {
   const messagesEndRef = useRef(null);
   const expandAll = uiPrefs?.expand_stages === 'all';
@@ -55,9 +96,9 @@ export default function ChatInterface({
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (input.trim() && !isLoading) {
+    // The draft is cleared by App once the server accepts the run
+    if (input.trim() && !isLoading && !estimating) {
       onSendMessage(input);
-      setInput('');
     }
   };
 
@@ -164,12 +205,48 @@ export default function ChatInterface({
                   )}
                   {msg.stage3 && <Stage3 finalResponse={msg.stage3} defaultOpen />}
 
-                  {msg.error && <div className="notice notice-error stage-notice">{msg.error}</div>}
+                  {msg.error && (
+                    <div className="notice notice-error stage-notice">
+                      {msg.error}
+                      {msg.streamLost && (
+                        <>
+                          {' '}
+                          <button className="link-btn" onClick={onRefresh}>Refresh</button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {msg.skippedCalls?.length > 0 && (
+                    <div className="notice notice-warning stage-notice">
+                      Not sent because no safe cost bound was left in the reservation:{' '}
+                      {msg.skippedCalls.map((c) => `${c.model} (${c.stage})`).join(', ')}
+                    </div>
+                  )}
+
+                  <CostSummary cost={costFor(msg, conversation)} />
                 </div>
               )}
             </div>
           ))
         )}
+
+        {conversation.active_run && !isLoading && (
+          <div className="notice notice-warning stage-notice" role="status">
+            A council run for this conversation is still in progress on the server.{' '}
+            <button className="link-btn" onClick={onRefresh}>Refresh</button>
+          </div>
+        )}
+
+        {orphanRuns(conversation).map((c) => (
+          <div key={c.run_id} className="notice notice-warning stage-notice">
+            {c.status === 'interrupted'
+              ? 'A council run was interrupted (server restart or cancellation) before it saved an answer.'
+              : 'A council run ended without a saved answer.'}{' '}
+            Its spending is recorded; calls with an unknown outcome are counted at their maximum cost.
+            <CostSummary cost={c} />
+          </div>
+        ))}
 
         {isLoading && (
           <div className="loading-indicator">
@@ -187,7 +264,9 @@ export default function ChatInterface({
             <div className="notice notice-error composer-error" role="alert">
               {sendError.message}
               {' '}
-              <button className="link-btn" onClick={onOpenSettings}>Open settings</button>
+              {sendError.code === 'model_unavailable' && (
+                <button className="link-btn" onClick={onOpenSettings}>Open settings</button>
+              )}
             </div>
           )}
           <form className="input-form" onSubmit={handleSubmit}>
@@ -198,18 +277,19 @@ export default function ChatInterface({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              disabled={isLoading}
+              disabled={isLoading || estimating}
               rows={3}
               enterKeyHint="enter"
             />
             <button
               type="submit"
               className="send-button btn btn-primary"
-              disabled={!input.trim() || isLoading}
+              disabled={!input.trim() || isLoading || estimating}
             >
-              Send
+              {estimating ? 'Checking…' : 'Send'}
             </button>
           </form>
+          <EstimateLine preview={preview} estimating={estimating} onShowEstimate={onShowEstimate} />
         </div>
       )}
     </div>

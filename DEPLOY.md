@@ -27,7 +27,65 @@ Open the app and tap **Settings** in the bottom bar. Changes are saved to the pe
 - **Saved councils**: **New**, **Duplicate** and **Delete** manage several named councils. **Use this council** switches the active one.
 - **Appearance**: System / Light / Dark theme, and whether stages 1 and 2 start collapsed.
 
-**Model availability is checked, never substituted.** Every model is checked against the live OpenRouter catalog, both when you save and again before each council run. If any configured model is missing, the run is refused and the missing models are named. You choose the replacements. If a model fails mid-run, the answer says which one did not respond. If the catalog itself can't be reached, saving and running still work, but you'll see a warning that availability wasn't verified.
+**Model availability is checked, never substituted.** Every model is checked against the live OpenRouter catalog, both when you save and again before each council run. If any configured model is missing, the run is refused and the missing models are named. You choose the replacements. If a model fails mid-run, the answer says which one did not respond. If the catalog itself can't be reached, saving still works with a warning, but new runs are blocked: without the catalog's prices the app cannot bound what a run would cost (see *Spending controls*).
+
+### Spending controls (Spending tab)
+
+The app never buys OpenRouter credits and has no way to: it only reads your balance.
+
+**Before a run.** As you type, the composer shows the run's **maximum** cost and today's spending. Tap **Details** for the estimate by model and stage, your limits after the run and your OpenRouter credit. The estimate covers all three stages, every council member, reasoning, the chairman and (for a new conversation) the title. It is an upper bound, not a forecast:
+
+- the input is the real prompt, counted generously;
+- the output is the full output cap for that stage, plus a reasoning allowance (2,048 / 8,192 / 16,384 tokens for low / medium / high reasoning);
+- the price is the model's catalog price (the higher of its output and reasoning rates, plus any per-request fee);
+- a 25% margin is added on top.
+
+Runs above the confirmation threshold, or every run if you tick **Review the cost before every run**, open a confirmation sheet. Nothing is sent until you tap **Run council**. **Cancel** sends nothing.
+
+**Limits (all enforced on the server).**
+
+| Setting | Default | Effect |
+|---|---|---|
+| Ask for confirmation above | $1.00 | Runs whose maximum cost exceeds this need your approval |
+| Per-request limit | $5.00 | A run whose maximum cost exceeds this is blocked |
+| Daily limit | $5.00 | Blocks a run that could take today's spending past this |
+| Monthly limit | $25.00 | Blocks a run that could take this month's spending past this |
+| Time zone | UTC | Defines when a day, week (from Monday) and month start |
+| Output limits | 4,096 / 2,048 / 4,096 / 40 tokens | `max_tokens` for stage 1, stage 2, chairman and title calls |
+
+The per-request default equals the daily limit; lower it if you want a tighter cap on any single question.
+
+**How a run is protected.**
+
+1. The server works out the maximum cost and **reserves** it against your daily and monthly limits in one atomic database transaction. If two runs are submitted at once, the second sees the first's reservation, so concurrent requests can't slip past a limit together.
+2. Each question carries a one-time key, so a double tap or a retry after a dropped connection can't start a second paid run. Only one run per conversation can be active at a time.
+3. Every model call is checked against what's left of the reservation before it is sent. A call whose price can't be established, or that could exceed the remainder, is skipped and reported, never sent. Failed calls are **not retried**.
+4. The run continues on the server even if your phone loses its connection. Refresh to see it.
+5. After each call, the provider-reported cost is recorded and the unused part of the reservation is released.
+
+New runs are refused when a safe bound can't be established. This happens when the model catalog can't be reached, a model has no fixed price, or a model is missing.
+
+**After a run.** Each answer has a **Cost** card showing totals by model, stage and call. The Spending tab shows today, this week, this month and all time, plus breakdowns by model, stage and conversation, your OpenRouter credit and recent runs. Records are stored in `spending.db` on the persistent disk, next to the conversations, so they survive restarts and redeploys. Amounts are labelled:
+
+- **Confirmed**: the cost reported by OpenRouter for that call.
+- **Computed**: OpenRouter returned token counts but no cost, so the cost was calculated from the catalog price.
+- **Unconfirmed**: the outcome is unknown (for example a timeout, a lost connection or a server restart mid-call). It is counted at the call's maximum, because the provider may have charged for it.
+- **Reserved**: a run in progress, held at its maximum until it finishes.
+
+The totals used for limits include all four categories.
+
+### Limitations of cost enforcement
+
+These controls make overspending unlikely, but they are not a guarantee from OpenRouter. Know where they stop:
+
+- **Token counts are estimated.** There is no tokenizer for every model, so input is counted generously (about 1 token per 3 characters, plus 1 per non-ASCII character, plus 25%). Unusual text could still tokenize larger.
+- **Bounds trust the provider.** They assume each provider honours `max_tokens` and charges the catalog price. The price list is cached for up to 15 minutes, so a price raised inside that window isn't seen until the next refresh.
+- **Unknown outcomes stay at their maximum.** A call that timed out or was cut off by a restart is counted at its maximum cost. It is not reconciled automatically against OpenRouter's billing, so your recorded spending may be higher than what you were actually charged.
+- **Only this app's spending is counted.** Other use of the same OpenRouter key (another app, the OpenRouter website) doesn't count towards these limits. For a hard cap, also set a credit limit on the key itself in OpenRouter. The app shows that limit when the key has one.
+- **One server instance.** Reservations are atomic within one service using one disk, which is how `render.yaml` deploys it. Running several instances against separate disks would let each enforce its limits separately.
+- **The balance may be unavailable.** It is read-only and depends on OpenRouter's credits and key endpoints. When it can't be read, the app says so and keeps enforcing its own limits.
+- **Output caps can cut answers short.** Lower output limits mean cheaper bounds but may truncate long answers. Reasoning effort adds to the cap.
+- **Limits apply to the maximum, not the likely cost.** A run can be refused even though its real cost would have fitted, because the reservation is deliberately conservative.
 
 ### In the Render dashboard (Environment)
 
@@ -39,6 +97,7 @@ Saving an environment change triggers a redeploy.
 | Sign out every device | Click **Generate** on `SESSION_SECRET`. |
 | Change login length | `SESSION_DAYS` (default 30) |
 | Rotate the API key | Edit `OPENROUTER_API_KEY` |
+| Move the spending records | `SPENDING_DB_PATH` (default `/var/data/spending.db`, next to the conversations) |
 
 `COUNCIL_MODELS` and `CHAIRMAN_MODEL` only seed the **first** saved council, when no settings file exists yet. After that, use the Settings tab.
 

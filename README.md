@@ -91,3 +91,7 @@ Then open http://localhost:5173 in your browser.
 This fork can be deployed to Render with password-protected access. See [DEPLOY.md](DEPLOY.md).
 
 For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app now requires sign-in even locally.
+
+## Spending controls
+
+Every run is estimated before it is sent, with an upper bound covering all stages, reasoning, the chairman and the title. The cost is reserved against server-enforced per-request, daily and monthly limits. Runs above $1 need confirmation. Provider-reported costs are then recorded by model, stage and conversation. The Spending tab shows totals, your OpenRouter balance (read-only) and editable limits. The app never buys credits. See [DEPLOY.md](DEPLOY.md#spending-controls-spending-tab) for how it works and its limitations.

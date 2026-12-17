@@ -5,55 +5,11 @@ from .openrouter import query_models_parallel, query_model
 from .config import COUNCIL_MODELS, CHAIRMAN_MODEL, TITLE_MODEL
 
 
-async def stage1_collect_responses(
+def build_ranking_prompt(
     user_query: str,
-    council_models: Optional[List[str]] = None,
-    reasoning: Optional[Dict[str, Dict[str, Any]]] = None
-) -> List[Dict[str, Any]]:
-    """
-    Stage 1: Collect individual responses from all council models.
-
-    Args:
-        user_query: The user's question
-        council_models: Models to query (defaults to COUNCIL_MODELS)
-        reasoning: Optional per-model OpenRouter reasoning parameters
-
-    Returns:
-        List of dicts with 'model' and 'response' keys
-    """
-    messages = [{"role": "user", "content": user_query}]
-
-    # Query all models in parallel
-    responses = await query_models_parallel(council_models or COUNCIL_MODELS, messages, reasoning)
-
-    # Format results
-    stage1_results = []
-    for model, response in responses.items():
-        if response is not None:  # Only include successful responses
-            stage1_results.append({
-                "model": model,
-                "response": response.get('content', '')
-            })
-
-    return stage1_results
-
-
-async def stage2_collect_rankings(
-    user_query: str,
-    stage1_results: List[Dict[str, Any]],
-    council_models: Optional[List[str]] = None,
-    reasoning: Optional[Dict[str, Dict[str, Any]]] = None
-) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
-    """
-    Stage 2: Each model ranks the anonymized responses.
-
-    Args:
-        user_query: The original user query
-        stage1_results: Results from Stage 1
-
-    Returns:
-        Tuple of (rankings list, label_to_model mapping)
-    """
+    stage1_results: List[Dict[str, Any]]
+) -> Tuple[str, Dict[str, str]]:
+    """Build the Stage 2 ranking prompt and the label -> model mapping."""
     # Create anonymized labels for responses (Response A, Response B, etc.)
     labels = [chr(65 + i) for i in range(len(stage1_results))]  # A, B, C, ...
 
@@ -100,10 +56,113 @@ FINAL RANKING:
 
 Now provide your evaluation and ranking:"""
 
+    return ranking_prompt, label_to_model
+
+
+def build_chairman_prompt(
+    user_query: str,
+    stage1_results: List[Dict[str, Any]],
+    stage2_results: List[Dict[str, Any]]
+) -> str:
+    """Build the Stage 3 chairman prompt."""
+    # Build comprehensive context for chairman
+    stage1_text = "\n\n".join([
+        f"Model: {result['model']}\nResponse: {result['response']}"
+        for result in stage1_results
+    ])
+
+    stage2_text = "\n\n".join([
+        f"Model: {result['model']}\nRanking: {result['ranking']}"
+        for result in stage2_results
+    ])
+
+    chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
+
+Original Question: {user_query}
+
+STAGE 1 - Individual Responses:
+{stage1_text}
+
+STAGE 2 - Peer Rankings:
+{stage2_text}
+
+Your task as Chairman is to synthesize all of this information into a single, comprehensive, accurate answer to the user's original question. Consider:
+- The individual responses and their insights
+- The peer rankings and what they reveal about response quality
+- Any patterns of agreement or disagreement
+
+Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
+
+    return chairman_prompt
+
+
+def build_title_prompt(user_query: str) -> str:
+    """Build the conversation-title prompt."""
+    title_prompt = f"""Generate a very short title (3-5 words maximum) that summarizes the following question.
+The title should be concise and descriptive. Do not use quotes or punctuation in the title.
+
+Question: {user_query}
+
+Title:"""
+
+    return title_prompt
+
+
+async def stage1_collect_responses(
+    user_query: str,
+    council_models: Optional[List[str]] = None,
+    reasoning: Optional[Dict[str, Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """
+    Stage 1: Collect individual responses from all council models.
+
+    Args:
+        user_query: The user's question
+        council_models: Models to query (defaults to COUNCIL_MODELS)
+        reasoning: Optional per-model OpenRouter reasoning parameters
+
+    Returns:
+        List of dicts with 'model' and 'response' keys
+    """
+    messages = [{"role": "user", "content": user_query}]
+
+    # Query all models in parallel
+    responses = await query_models_parallel(council_models or COUNCIL_MODELS, messages, reasoning, stage="stage1")
+
+    # Format results
+    stage1_results = []
+    for model, response in responses.items():
+        if response is not None:  # Only include successful responses
+            stage1_results.append({
+                "model": model,
+                "response": response.get('content', '')
+            })
+
+    return stage1_results
+
+
+async def stage2_collect_rankings(
+    user_query: str,
+    stage1_results: List[Dict[str, Any]],
+    council_models: Optional[List[str]] = None,
+    reasoning: Optional[Dict[str, Dict[str, Any]]] = None
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """
+    Stage 2: Each model ranks the anonymized responses.
+
+    Args:
+        user_query: The original user query
+        stage1_results: Results from Stage 1
+
+    Returns:
+        Tuple of (rankings list, label_to_model mapping)
+    """
+    ranking_prompt, label_to_model = build_ranking_prompt(user_query, stage1_results)
+
     messages = [{"role": "user", "content": ranking_prompt}]
 
     # Get rankings from all council models in parallel
-    responses = await query_models_parallel(council_models or COUNCIL_MODELS, messages, reasoning)
+    responses = await query_models_parallel(council_models or COUNCIL_MODELS, messages, reasoning, stage="stage2")
 
     # Format results
     stage2_results = []
@@ -138,40 +197,14 @@ async def stage3_synthesize_final(
     Returns:
         Dict with 'model' and 'response' keys
     """
-    # Build comprehensive context for chairman
-    stage1_text = "\n\n".join([
-        f"Model: {result['model']}\nResponse: {result['response']}"
-        for result in stage1_results
-    ])
-
-    stage2_text = "\n\n".join([
-        f"Model: {result['model']}\nRanking: {result['ranking']}"
-        for result in stage2_results
-    ])
-
-    chairman_prompt = f"""You are the Chairman of an LLM Council. Multiple AI models have provided responses to a user's question, and then ranked each other's responses.
-
-Original Question: {user_query}
-
-STAGE 1 - Individual Responses:
-{stage1_text}
-
-STAGE 2 - Peer Rankings:
-{stage2_text}
-
-Your task as Chairman is to synthesize all of this information into a single, comprehensive, accurate answer to the user's original question. Consider:
-- The individual responses and their insights
-- The peer rankings and what they reveal about response quality
-- Any patterns of agreement or disagreement
-
-Provide a clear, well-reasoned final answer that represents the council's collective wisdom:"""
+    chairman_prompt = build_chairman_prompt(user_query, stage1_results, stage2_results)
 
     messages = [{"role": "user", "content": chairman_prompt}]
 
     chairman = chairman_model or CHAIRMAN_MODEL
 
     # Query the chairman model (never substituted: if it fails, say so)
-    response = await query_model(chairman, messages, reasoning=(reasoning or {}).get(chairman))
+    response = await query_model(chairman, messages, reasoning=(reasoning or {}).get(chairman), stage="stage3")
 
     if response is None:
         # Fallback if chairman fails
@@ -277,17 +310,12 @@ async def generate_conversation_title(user_query: str) -> str:
     Returns:
         A short title (3-5 words)
     """
-    title_prompt = f"""Generate a very short title (3-5 words maximum) that summarizes the following question.
-The title should be concise and descriptive. Do not use quotes or punctuation in the title.
-
-Question: {user_query}
-
-Title:"""
+    title_prompt = build_title_prompt(user_query)
 
     messages = [{"role": "user", "content": title_prompt}]
 
     # Use a fast, cheap model for title generation (TITLE_MODEL)
-    response = await query_model(TITLE_MODEL, messages, timeout=30.0)
+    response = await query_model(TITLE_MODEL, messages, timeout=30.0, stage="title")
 
     if response is None:
         # Fallback to a generic title

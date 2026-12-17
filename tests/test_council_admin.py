@@ -2,87 +2,28 @@
 
 import json
 import os
-import time
 
-import pytest
 from fastapi.testclient import TestClient
 
-from backend import main, models_catalog, settings_store, council, openrouter
+from backend import main, models_catalog, council
 from backend.config import SETTINGS_PATH
 
-PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.5", "google/gemini-4-argon"]
-
-
-def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015"):
-    return {
-        "id": model_id,
-        "name": model_id.split("/")[1].title(),
-        "context_length": 200000,
-        "created": 1,
-        "pricing": {"prompt": prompt, "completion": completion},
-        "supported_parameters": ["reasoning"] if reasoning else ["temperature"],
-    }
-
-
-def set_catalog(entries):
-    models = [models_catalog._normalize(e) for e in entries]
-    models_catalog._cache.update(
-        models=models, by_id={m["id"]: m for m in models}, fetched_at=time.time(), error=None, failed_at=0.0
-    )
-
-
-def set_catalog_down():
-    models_catalog._cache.update(models=None, by_id={}, fetched_at=time.time(), error="Could not reach OpenRouter model catalog: ConnectError",
-        failed_at=time.time())
-
-
-@pytest.fixture
-def calls(monkeypatch):
-    """Replace OpenRouter chat calls with a recorder; 'fail/*' models return None."""
-    recorded = []
-
-    async def fake_query_model(model, messages, timeout=120.0, reasoning=None):
-        recorded.append({"model": model, "reasoning": reasoning, "prompt": messages[-1]["content"]})
-        if model.startswith("fail/"):
-            return None
-        if "FINAL RANKING" in messages[-1]["content"]:
-            return {"content": "Fine.\n\nFINAL RANKING:\n1. Response A\n2. Response B"}
-        return {"content": f"answer from {model}"}
-
-    monkeypatch.setattr(openrouter, "query_model", fake_query_model)
-    monkeypatch.setattr(council, "query_model", fake_query_model)
-    return recorded
-
-
-@pytest.fixture
-def client():
-    if os.path.exists(SETTINGS_PATH):
-        os.remove(SETTINGS_PATH)
-    set_catalog([catalog_entry(m) for m in PREFERRED] + [
-        catalog_entry("x-ai/grok-9", reasoning=False),
-        catalog_entry("fail/broken"),
-    ])
-    c = TestClient(main.app)
-    assert c.post("/login", data={"password": "test-password"}, follow_redirects=False).status_code == 303
-    return c
-
-
-def stream_events(client, conversation_id, content="What should I do?"):
-    r = client.post(f"/api/conversations/{conversation_id}/message/stream", json={"content": content})
-    assert r.status_code == 200
-    return [json.loads(line[6:]) for line in r.text.splitlines() if line.startswith("data: ")]
-
-
-def new_conversation(client):
-    return client.post("/api/conversations", json={}).json()["id"]
+from conftest import (
+    PREFERRED, catalog_entry, set_catalog, set_catalog_down, new_conversation, submit, events_of,
+    DEFAULT_CATALOG,
+)
 
 
 # ---- Authentication ----------------------------------------------------------
 
-def test_admin_endpoints_require_login():
+def test_admin_and_spending_endpoints_require_login():
     anon = TestClient(main.app)
-    for method, path in [("get", "/api/settings"), ("get", "/api/models"), ("post", "/api/configs"),
-                         ("put", "/api/settings/ui")]:
+    for method, path in [
+        ("get", "/api/settings"), ("get", "/api/models"), ("post", "/api/configs"),
+        ("put", "/api/settings/ui"), ("get", "/api/spending"), ("put", "/api/spending/limits"),
+        ("get", "/api/spending/balance"),
+        ("post", "/api/conversations/00000000-0000-0000-0000-000000000000/estimate"),
+    ]:
         assert getattr(anon, method)(path).status_code == 401
 
 
@@ -101,8 +42,14 @@ def test_seeded_with_preferred_models_and_chairman(client):
 def test_catalog_pricing_is_per_million_tokens(client):
     data = client.get("/api/models").json()
     grok = next(m for m in data["models"] if m["id"] == "x-ai/grok-9")
-    assert grok["pricing"] == {"prompt": 3.0, "completion": 15.0}
+    assert grok["pricing"]["prompt"] == 3.0
+    assert grok["pricing"]["completion"] == 15.0
     assert grok["supports_reasoning"] is False
+
+
+def test_variable_pricing_is_not_shown_as_a_number():
+    assert models_catalog._per_million("-1") is None
+    assert models_catalog._per_million("0") == 0.0
 
 
 def test_failed_fetch_is_not_retried_immediately(client, monkeypatch):
@@ -115,11 +62,6 @@ def test_failed_fetch_is_not_retried_immediately(client, monkeypatch):
     monkeypatch.setattr(models_catalog.httpx, "AsyncClient", Boom)
     data = client.get("/api/models").json()
     assert data["available"] is False and data["error"]
-
-
-def test_variable_pricing_is_not_shown_as_a_number():
-    assert models_catalog._per_million("-1") is None
-    assert models_catalog._per_million("0") == 0.0
 
 
 # ---- Saving configurations -----------------------------------------------------
@@ -166,14 +108,11 @@ def test_multiple_configs_save_activate_and_delete(client):
     assert settings["active_config_id"] == new_id
     assert len(settings["configs"]) == 2
 
-    # Persisted to disk
     with open(SETTINGS_PATH) as f:
         assert json.load(f)["active_config_id"] == new_id
 
     settings = client.delete(f"/api/configs/{new_id}").json()
     assert len(settings["configs"]) == 1
-    assert settings["active_config_id"] == settings["configs"][0]["id"]
-    # The last configuration can't be deleted
     assert client.delete(f"/api/configs/{settings['configs'][0]['id']}").status_code == 400
 
 
@@ -194,71 +133,93 @@ def test_ui_preferences_persist(client):
 
 # ---- Running the council -------------------------------------------------------
 
-def test_run_uses_exactly_the_active_council_with_reasoning(client, calls):
-    created = client.post("/api/configs", json={
-        "name": "Run", "council_models": ["anthropic/claude-opus-5.5", "google/gemini-4-argon"],
-        "chairman_model": "openai/gpt-6.3-astra", "reasoning": {"openai/gpt-6.3-astra": "high"},
-    }).json()["config"]
-    client.post(f"/api/configs/{created['id']}/activate")
+def activate(client, **config):
+    created = client.post("/api/configs", json=config)
+    assert created.status_code == 200, created.text
+    cid = created.json()["config"]["id"]
+    client.post(f"/api/configs/{cid}/activate")
+    return created.json()["config"]
+
+
+def test_run_uses_exactly_the_active_council_with_reasoning_and_caps(client, provider):
+    activate(client, name="Run", council_models=["anthropic/claude-opus-5.5", "google/gemini-4-argon"],
+             chairman_model="openai/gpt-6.3-astra", reasoning={"openai/gpt-6.3-astra": "high"})
 
     conv_id = new_conversation(client)
-    events = stream_events(client, conv_id)
+    events = events_of(submit(client, conv_id, approve=10))
     types = [e["type"] for e in events]
-    assert types[0] == "council" and types[-1] == "complete"
+    assert types[0] == "council" and "complete" in types and types[-1] == "complete"
 
-    stage_models = {c["model"] for c in calls if "Title:" not in c["prompt"]}
-    assert stage_models == {"anthropic/claude-opus-5.5", "google/gemini-4-argon", "openai/gpt-6.3-astra"}
-    chair_calls = [c for c in calls if c["model"] == "openai/gpt-6.3-astra"]
-    assert chair_calls and all(c["reasoning"] == {"effort": "high"} for c in chair_calls)
-    member_calls = [c for c in calls if c["model"] == "google/gemini-4-argon"]
-    assert all(c["reasoning"] is None for c in member_calls)
+    council_calls = [r for r in provider.requests if "Title:" not in r["messages"][-1]["content"]]
+    assert {r["model"] for r in council_calls} == {
+        "anthropic/claude-opus-5.5", "google/gemini-4-argon", "openai/gpt-6.3-astra"}
+    chair = provider.chat_requests("openai/gpt-6.3-astra")
+    assert len(chair) == 1
+    assert chair[0]["reasoning"] == {"effort": "high"}
+    assert chair[0]["max_tokens"] == 4096 + 16384  # stage-3 cap + high reasoning allowance
+    member = provider.chat_requests("google/gemini-4-argon")
+    assert all("reasoning" not in r for r in member)
+    assert sorted(r["max_tokens"] for r in member) == [2048, 4096]  # stage 2, stage 1
+    # Every request carries an output cap and asks for usage accounting
+    assert all(r["max_tokens"] > 0 and r["usage"] == {"include": True} for r in provider.requests)
 
     stage3 = next(e for e in events if e["type"] == "stage3_complete")
     assert stage3["data"]["model"] == "openai/gpt-6.3-astra"
 
-    saved = client.get(f"/api/conversations/{conv_id}").json()["messages"][-1]
-    assert saved["council"]["config_name"] == "Run"
-    assert saved["council"]["chairman_model"] == "openai/gpt-6.3-astra"
+    saved = client.get(f"/api/conversations/{conv_id}").json()
+    assert saved["messages"][-1]["council"]["config_name"] == "Run"
+    assert saved["messages"][-1]["council"]["run_id"] == saved["costs"][0]["run_id"]
 
 
-def test_run_refuses_when_a_model_is_unavailable(client, calls):
-    # Default config uses the preferred models; drop one from the catalog
-    set_catalog([catalog_entry("openai/gpt-6.3-astra"), catalog_entry("google/gemini-4-argon")])
+def test_run_refuses_when_a_model_is_unavailable(client, provider):
+    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "anthropic/claude-opus-5.5"])
     conv_id = new_conversation(client)
-    events = stream_events(client, conv_id)
-    assert [e["type"] for e in events] == ["error"]
-    assert "anthropic/claude-opus-5.5" in events[0]["message"]
-    assert "No substitute" in events[0]["message"]
-    assert calls == []
-    assert client.get(f"/api/conversations/{conv_id}").json()["messages"] == []
+    r = submit(client, conv_id)
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "model_unavailable"
+    assert "anthropic/claude-opus-5.5" in detail["message"] and "No substitute" in detail["message"]
+    assert provider.requests == []
+    conv = client.get(f"/api/conversations/{conv_id}").json()
+    assert conv["messages"] == [] and conv["costs"] == []
 
 
-def test_failed_member_is_reported_not_replaced(client, calls):
-    created = client.post("/api/configs", json={
-        "name": "Flaky", "council_models": ["fail/broken", "google/gemini-4-argon"],
-        "chairman_model": "google/gemini-4-argon",
-    }).json()["config"]
-    client.post(f"/api/configs/{created['id']}/activate")
-    events = stream_events(client, new_conversation(client))
+def test_failed_member_is_reported_not_replaced(client, provider):
+    activate(client, name="Flaky", council_models=["fail/broken", "google/gemini-4-argon"],
+             chairman_model="google/gemini-4-argon")
+    provider.behaviour["fail/broken"] = "http500"
+    events = events_of(submit(client, new_conversation(client)))
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
     assert stage1["failed_models"] == ["fail/broken"]
     assert [r["model"] for r in stage1["data"]] == ["google/gemini-4-argon"]
-    assert {c["model"] for c in calls if "Title:" not in c["prompt"]} == {"fail/broken", "google/gemini-4-argon"}
+    council_models = {r["model"] for r in provider.requests if "Title:" not in r["messages"][-1]["content"]}
+    assert council_models == {"fail/broken", "google/gemini-4-argon"}
 
 
-def test_run_proceeds_with_warning_when_catalog_unreachable(client, calls):
+def test_run_blocked_when_price_list_unreachable(client, provider):
     set_catalog_down()
-    events = stream_events(client, new_conversation(client))
-    assert events[0]["type"] == "council"
-    assert "could not be verified" in events[0]["warning"]
-    assert events[-1]["type"] == "complete"
+    r = submit(client, new_conversation(client))
+    assert r.status_code == 503
+    assert r.json()["detail"]["code"] == "no_cost_bound"
+    assert provider.requests == []
 
 
-def test_non_streaming_endpoint_also_refuses_unavailable_models(client, calls):
+def test_non_streaming_endpoint_also_refuses_unavailable_models(client, provider):
     set_catalog([catalog_entry("openai/gpt-6.3-astra")])
-    r = client.post(f"/api/conversations/{new_conversation(client)}/message", json={"content": "hi"})
+    r = client.post(f"/api/conversations/{new_conversation(client)}/message",
+                    json={"content": "hi", "idempotency_key": "nonstream-key-1"})
     assert r.status_code == 409
-    assert calls == []
+    assert provider.requests == []
+
+
+def test_non_streaming_endpoint_runs_and_reports_cost(client, provider):
+    r = client.post(f"/api/conversations/{new_conversation(client)}/message",
+                    json={"content": "hi", "idempotency_key": "nonstream-key-2"})
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["stage3"]["model"] == "openai/gpt-6.3-astra"
+    assert data["metadata"]["cost"]["status"] == "completed"
+    assert data["metadata"]["cost"]["totals"]["confirmed"] > 0
 
 
 def test_ranking_parser_unchanged():

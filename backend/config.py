@@ -43,6 +43,9 @@ TITLE_MODEL = os.getenv("TITLE_MODEL", "").strip() or "google/gemini-2.5-flash"
 # OpenRouter API endpoints
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+# Read-only balance endpoints (never used to purchase anything)
+OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 # How long the model catalog is cached, in seconds
 MODEL_CATALOG_TTL = int(os.getenv("MODEL_CATALOG_TTL", "900"))
@@ -54,6 +57,11 @@ DATA_DIR = os.getenv("DATA_DIR", "").strip() or "data/conversations"
 # so it lives on the same persistent disk)
 SETTINGS_PATH = os.getenv("SETTINGS_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(DATA_DIR)), "settings.json"
+)
+
+# Spending ledger (SQLite, on the same persistent disk as the conversations)
+SPENDING_DB_PATH = os.getenv("SPENDING_DB_PATH", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "spending.db"
 )
 
 # --- Access control -------------------------------------------------------

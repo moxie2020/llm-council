@@ -121,34 +121,44 @@ export const api = {
     return response.json();
   },
 
-  /**
-   * Send a message in a conversation.
-   */
-  async sendMessage(conversationId, content) {
-    const response = await apiFetch(
-      `${API_BASE}/api/conversations/${conversationId}/message`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ content }),
-      }
-    );
-    if (!response.ok) {
-      throw new Error('Failed to send message');
-    }
-    return response.json();
+  /** Cost preview for a question. Sends nothing to any model. */
+  estimate(conversationId, content) {
+    return request(`/api/conversations/${conversationId}/estimate`, {
+      method: 'POST',
+      body: { content },
+    });
+  },
+
+  /** Spending dashboard data; period is day | week | month | lifetime. */
+  getSpending(period = 'month') {
+    return request(`/api/spending?period=${encodeURIComponent(period)}`);
+  },
+
+  getBalance(refresh = false) {
+    return request(`/api/spending/balance${refresh ? '?refresh=true' : ''}`);
+  },
+
+  updateLimits(limits) {
+    return request('/api/spending/limits', { method: 'PUT', body: limits });
   },
 
   /**
    * Send a message and receive streaming updates.
    * @param {string} conversationId - The conversation ID
    * @param {string} content - The message content
-   * @param {function} onEvent - Callback function for each event: (eventType, data) => void
-   * @returns {Promise<void>}
+   * @param {function} onEvent - Callback for each event: (eventType, data) => void.
+   *   Receives ('accepted') as soon as the server has reserved the run.
+   * @param {object} options - { idempotencyKey, approvedMaxUsd }
+   * Errors: a refused run throws with .status and .detail (e.g. detail.code
+   * 'confirmation_required'); a dropped connection after acceptance throws
+   * with .streamLost = true (the run continues on the server).
    */
-  async sendMessageStream(conversationId, content, onEvent) {
+  /**
+   * Start a council run and stream its events. Throws an Error with
+   * .status/.detail if the server refuses it, or .streamLost if the
+   * connection drops after the server accepted the run.
+   */
+  async sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd } = {}) {
     const response = await apiFetch(
       `${API_BASE}/api/conversations/${conversationId}/message/stream`,
       {
@@ -156,13 +166,30 @@ export const api = {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ content }),
+        body: JSON.stringify({
+          content,
+          idempotency_key: idempotencyKey,
+          ...(approvedMaxUsd != null ? { approved_max_usd: approvedMaxUsd } : {}),
+        }),
       }
     );
 
     if (!response.ok) {
-      throw new Error('Failed to send message');
+      let detail = null;
+      try {
+        detail = (await response.json()).detail;
+      } catch {
+        // non-JSON error body
+      }
+      const error = new Error(
+        (typeof detail === 'string' ? detail : detail?.message) || `Failed to send message (${response.status})`
+      );
+      error.status = response.status;
+      error.detail = detail;
+      throw error;
     }
+
+    onEvent('accepted', {});
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -171,7 +198,16 @@ export const api = {
     let buffer = '';
 
     while (true) {
-      const { done, value } = await reader.read();
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (e) {
+        const error = new Error('Connection lost while the council was running.');
+        error.streamLost = true;
+        error.cause = e;
+        throw error;
+      }
+      const { done, value } = chunk;
       buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
 
       const lines = buffer.split('\n');

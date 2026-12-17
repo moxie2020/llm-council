@@ -13,11 +13,25 @@ import uuid
 import json
 import asyncio
 
-from . import storage, auth, settings_store, models_catalog
+from contextlib import asynccontextmanager
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import storage, auth, settings_store, models_catalog, spending
+from .run_context import current_run
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
-app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(_app):
+    # Runs that were in progress when the server stopped can't be resumed;
+    # their in-flight calls stay counted at their upper bound.
+    recovered = spending.recover_interrupted()
+    if recovered:
+        print(f"Marked {recovered} interrupted council run(s) after restart")
+    yield
+
+
+app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 # Paths reachable without logging in
 PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg"}
@@ -139,6 +153,27 @@ class CreateConversationRequest(BaseModel):
 class SendMessageRequest(BaseModel):
     """Request to send a message in a conversation."""
     content: str = Field(..., min_length=1, max_length=100_000)
+    # Unique per submission: a repeated key is rejected, never run twice
+    idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
+    # The estimate the user approved (required above the confirmation threshold)
+    approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+
+
+class EstimateRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=100_000)
+
+
+class SpendingLimitsIn(BaseModel):
+    confirm_threshold_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    per_request_limit_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    daily_limit_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
+    monthly_limit_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+    always_confirm: Optional[bool] = None
+    timezone: Optional[str] = Field(default=None, max_length=64)
+    stage1_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
+    stage2_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
+    stage3_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
+    title_max_tokens: Optional[int] = Field(default=None, ge=10, le=200)
 
 
 class ConversationMetadata(BaseModel):
@@ -155,6 +190,8 @@ class Conversation(BaseModel):
     created_at: str
     title: str
     messages: List[Dict[str, Any]]
+    costs: List[Dict[str, Any]] = Field(default_factory=list)
+    active_run: Optional[Dict[str, Any]] = None
 
 
 # --- Council configuration & model catalog ---------------------------------
@@ -294,7 +331,7 @@ async def _prepare_council() -> Dict[str, Any]:
             + ". Choose replacements in Settings. No substitute models are used."
         )
     elif not check["verified"]:
-        warning = f"Model availability could not be verified ({check['error']}). Running the council as configured."
+        warning = f"Model availability could not be verified ({check['error']})."
     return {
         "config": config,
         "reasoning": settings_store.reasoning_params(config),
@@ -341,140 +378,226 @@ async def get_conversation(conversation_id: str):
     conversation = storage.get_conversation(conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
-    return conversation
+    costs = spending.runs_for_conversation(conversation_id)
+    active = next((c for c in costs if c["status"] == "active"), None)
+    return {**conversation, "costs": costs, "active_run": active}
+
+
+# --- Spending-controlled council runs --------------------------------------
+
+_jobs: set = set()  # strong references so running jobs aren't garbage-collected
+
+
+def _blocked(status: int, detail: Dict[str, Any]) -> HTTPException:
+    return HTTPException(status_code=status, detail=detail)
+
+
+def _cheapest_bound(remaining: List[float]) -> Optional[float]:
+    known = [r for r in remaining if r is not None]
+    return min(known) if known else None
+
+
+@app.post("/api/conversations/{conversation_id}/estimate")
+async def estimate_message(conversation_id: str, request: EstimateRequest):
+    """
+    Preview what a question would cost. Nothing is sent or reserved.
+    Returns the itemised upper-bound estimate, limit status, OpenRouter
+    balance, whether confirmation is needed, and any rule that would block it.
+    """
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    council = await _prepare_council()
+    limits = spending.limit_status()
+    result: Dict[str, Any] = {
+        "council": council["record"],
+        "estimate": None,
+        "blocked": None,
+        "requires_confirmation": False,
+        "limits": limits,
+        "balance": await spending.get_balance(),
+        "warnings": [w for w in [council["warning"]] if w],
+    }
+    if council["error"]:
+        result["blocked"] = {"code": "model_unavailable", "message": council["error"]}
+        return result
+    try:
+        estimate = await spending.estimate_run(
+            request.content, council["config"], include_title=len(conversation["messages"]) == 0
+        )
+    except spending.CostBoundError as e:
+        result["blocked"] = {"code": "no_cost_bound", "message": str(e)}
+        return result
+
+    result["estimate"] = estimate
+    total = estimate["total_usd"]
+    stored_limits = settings_store.get_spending_limits()
+    problem = spending.check_limits(
+        total, stored_limits, limits["day_spent_usd"], limits["month_spent_usd"], None,
+        check_confirmation=False,
+    )
+    if problem:
+        result["blocked"] = {"code": problem.code, "message": problem.message}
+    result["requires_confirmation"] = bool(
+        stored_limits["always_confirm"] or total > stored_limits["confirm_threshold_usd"]
+    )
+    balance = result["balance"]
+    available = _cheapest_bound([balance.get("credits_remaining_usd"), balance.get("key_limit_remaining_usd")])
+    if available is not None and available < total:
+        result["warnings"].append(
+            f"Your OpenRouter balance (${available:.2f}) is below this run's maximum cost (${total:.2f}). "
+            "Some calls may be refused. Credits are never bought automatically."
+        )
+    return result
+
+
+async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[str, Any]:
+    """
+    Validate, estimate and reserve; then start the council as a background job.
+    Raises HTTPException with a structured detail if any rule blocks the run.
+    """
+    conversation = storage.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    is_first_message = len(conversation["messages"]) == 0
+
+    council = await _prepare_council()
+    if council["error"]:
+        raise _blocked(409, {"code": "model_unavailable", "message": council["error"]})
+    try:
+        estimate = await spending.estimate_run(request.content, council["config"], include_title=is_first_message)
+    except spending.CostBoundError as e:
+        raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
+    try:
+        run_id = spending.reserve(
+            conversation_id, request.idempotency_key, estimate, request.approved_max_usd,
+            council["config"]["name"],
+        )
+    except spending.SpendingBlocked as e:
+        raise _blocked(e.status, e.detail())
+
+    # Reserved: from here on the run proceeds even if the client disconnects
+    storage.add_user_message(conversation_id, request.content)
+    queue: asyncio.Queue = asyncio.Queue()
+    task = asyncio.create_task(
+        _run_council_job(run_id, conversation_id, request.content, council, estimate, queue.put_nowait)
+    )
+    _jobs.add(task)
+    task.add_done_callback(_jobs.discard)
+    return {"run_id": run_id, "queue": queue, "task": task}
+
+
+async def _run_council_job(run_id, conversation_id, content, council, estimate, emit) -> Dict[str, Any]:
+    """Run the 3-stage council under a spending tracker. Never retries."""
+    config = council["config"]
+    models = config["council_models"]
+    reasoning = council["reasoning"]
+    tracker = spending.RunTracker(run_id, estimate["total_usd"], config.get("reasoning") or {})
+    current_run.set(tracker)  # task-local; inherited by tasks created below
+
+    status, error = "completed", None
+    result: Dict[str, Any] = {}
+    try:
+        emit({
+            "type": "council", "data": council["record"], "warning": council["warning"],
+            "run_id": run_id,
+            "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]},
+        })
+
+        title_task = None
+        if estimate["title_enabled"]:
+            title_task = asyncio.create_task(generate_conversation_title(content))
+
+        # Stage 1: Collect responses
+        emit({"type": "stage1_start"})
+        stage1_results = await stage1_collect_responses(content, models, reasoning)
+        emit({"type": "stage1_complete", "data": stage1_results,
+              "failed_models": _failed_models(models, stage1_results)})
+
+        if not stage1_results:
+            # Same rule as run_full_council: no answers, no ranking or synthesis
+            stage2_results, label_to_model, aggregate_rankings = [], {}, []
+            stage3_result = {"model": "error", "response": "All models failed to respond. Please try again."}
+            emit({"type": "stage3_complete", "data": stage3_result})
+        else:
+            # Stage 2: Collect rankings
+            emit({"type": "stage2_start"})
+            stage2_results, label_to_model = await stage2_collect_rankings(content, stage1_results, models, reasoning)
+            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
+            emit({"type": "stage2_complete", "data": stage2_results,
+                  "metadata": {"label_to_model": label_to_model, "aggregate_rankings": aggregate_rankings},
+                  "failed_models": _failed_models(models, stage2_results)})
+
+            # Stage 3: Synthesize final answer
+            emit({"type": "stage3_start"})
+            stage3_result = await stage3_synthesize_final(
+                content, stage1_results, stage2_results, config["chairman_model"], reasoning
+            )
+            emit({"type": "stage3_complete", "data": stage3_result})
+
+        if title_task:
+            title = await title_task
+            storage.update_conversation_title(conversation_id, title)
+            emit({"type": "title_complete", "data": {"title": title}})
+
+        storage.add_assistant_message(
+            conversation_id, stage1_results, stage2_results, stage3_result,
+            {**council["record"], "run_id": run_id},
+        )
+        result = {
+            "stage1": stage1_results, "stage2": stage2_results, "stage3": stage3_result,
+            "metadata": {
+                "label_to_model": label_to_model, "aggregate_rankings": aggregate_rankings,
+                "council": council["record"], "failed_models": _failed_models(models, stage1_results),
+                "skipped_calls": tracker.refused, "warning": council["warning"], "run_id": run_id,
+            },
+        }
+    except asyncio.CancelledError:
+        status, error = "interrupted", "cancelled"
+        raise
+    except Exception as e:
+        status, error = "failed", f"{type(e).__name__}: {e}"
+        print(f"Council run {run_id} failed: {error}")
+        emit({"type": "error", "message": "The council run failed. Spending so far has been recorded."})
+    finally:
+        spending.finish_run(run_id, status, error)
+        cost = spending.get_run(run_id)
+        result.setdefault("metadata", {})["cost"] = cost
+        emit({"type": "cost", "data": cost, "skipped_calls": tracker.refused})
+        if status == "completed":
+            emit({"type": "complete"})
+        emit(None)
+    return result
 
 
 @app.post("/api/conversations/{conversation_id}/message")
 async def send_message(conversation_id: str, request: SendMessageRequest):
     """
     Send a message and run the 3-stage council process.
-    Returns the complete response with all stages.
+    Returns the complete response with all stages and its cost.
     """
-    # Check if conversation exists
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    # Check if this is the first message
-    is_first_message = len(conversation["messages"]) == 0
-
-    # Verify the active council before doing anything
-    council = await _prepare_council()
-    if council["error"]:
-        raise HTTPException(status_code=409, detail=council["error"])
-    config = council["config"]
-
-    # Add user message
-    storage.add_user_message(conversation_id, request.content)
-
-    # If this is the first message, generate a title
-    if is_first_message:
-        title = await generate_conversation_title(request.content)
-        storage.update_conversation_title(conversation_id, title)
-
-    # Run the 3-stage council process
-    stage1_results, stage2_results, stage3_result, metadata = await run_full_council(
-        request.content,
-        config["council_models"],
-        config["chairman_model"],
-        council["reasoning"],
-    )
-    metadata = {
-        **metadata,
-        "council": council["record"],
-        "failed_models": _failed_models(config["council_models"], stage1_results),
-        "warning": council["warning"],
-    }
-
-    # Add assistant message with all stages
-    storage.add_assistant_message(
-        conversation_id,
-        stage1_results,
-        stage2_results,
-        stage3_result,
-        council["record"]
-    )
-
-    # Return the complete response with metadata
-    return {
-        "stage1": stage1_results,
-        "stage2": stage2_results,
-        "stage3": stage3_result,
-        "metadata": metadata
-    }
+    started = await _start_run(conversation_id, request)
+    # Shielded: a dropped client doesn't cancel calls that are already paid for
+    return await asyncio.shield(started["task"])
 
 
 @app.post("/api/conversations/{conversation_id}/message/stream")
 async def send_message_stream(conversation_id: str, request: SendMessageRequest):
     """
     Send a message and stream the 3-stage council process.
-    Returns Server-Sent Events as each stage completes.
+    Returns Server-Sent Events as each stage completes. If the client
+    disconnects, the run continues and is saved to the conversation.
     """
-    # Check if conversation exists
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-
-    # Check if this is the first message
-    is_first_message = len(conversation["messages"]) == 0
+    started = await _start_run(conversation_id, request)
+    queue = started["queue"]
 
     async def event_generator():
-        try:
-            # Verify the active council before doing anything
-            council = await _prepare_council()
-            if council["error"]:
-                yield f"data: {json.dumps({'type': 'error', 'message': council['error']})}\n\n"
-                return
-            config = council["config"]
-            models = config["council_models"]
-            reasoning = council["reasoning"]
-            yield f"data: {json.dumps({'type': 'council', 'data': council['record'], 'warning': council['warning']})}\n\n"
-
-            # Add user message
-            storage.add_user_message(conversation_id, request.content)
-
-            # Start title generation in parallel (don't await yet)
-            title_task = None
-            if is_first_message:
-                title_task = asyncio.create_task(generate_conversation_title(request.content))
-
-            # Stage 1: Collect responses
-            yield f"data: {json.dumps({'type': 'stage1_start'})}\n\n"
-            stage1_results = await stage1_collect_responses(request.content, models, reasoning)
-            yield f"data: {json.dumps({'type': 'stage1_complete', 'data': stage1_results, 'failed_models': _failed_models(models, stage1_results)})}\n\n"
-
-            # Stage 2: Collect rankings
-            yield f"data: {json.dumps({'type': 'stage2_start'})}\n\n"
-            stage2_results, label_to_model = await stage2_collect_rankings(request.content, stage1_results, models, reasoning)
-            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'label_to_model': label_to_model, 'aggregate_rankings': aggregate_rankings}, 'failed_models': _failed_models(models, stage2_results)})}\n\n"
-
-            # Stage 3: Synthesize final answer
-            yield f"data: {json.dumps({'type': 'stage3_start'})}\n\n"
-            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results, config["chairman_model"], reasoning)
-            yield f"data: {json.dumps({'type': 'stage3_complete', 'data': stage3_result})}\n\n"
-
-            # Wait for title generation if it was started
-            if title_task:
-                title = await title_task
-                storage.update_conversation_title(conversation_id, title)
-                yield f"data: {json.dumps({'type': 'title_complete', 'data': {'title': title}})}\n\n"
-
-            # Save complete assistant message
-            storage.add_assistant_message(
-                conversation_id,
-                stage1_results,
-                stage2_results,
-                stage3_result,
-                council["record"]
-            )
-
-            # Send completion event
-            yield f"data: {json.dumps({'type': 'complete'})}\n\n"
-
-        except Exception as e:
-            # Send error event
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield f"data: {json.dumps(event)}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -486,6 +609,33 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
             "X-Accel-Buffering": "no",
         }
     )
+
+
+# --- Spending dashboard -----------------------------------------------------
+
+@app.get("/api/spending")
+async def get_spending(period: Literal["day", "week", "month", "lifetime"] = "month"):
+    """Totals by period, limits, breakdowns by model/stage/conversation, balance."""
+    titles = {c["id"]: c["title"] for c in storage.list_conversations()}
+    data = spending.summary(titles, breakdown_period=period)
+    data["balance"] = await spending.get_balance()
+    return data
+
+
+@app.get("/api/spending/balance")
+async def get_balance(refresh: bool = False):
+    return await spending.get_balance(force=refresh)
+
+
+@app.put("/api/spending/limits")
+async def update_spending_limits(limits: SpendingLimitsIn):
+    data = limits.model_dump(exclude_none=True)
+    if "timezone" in data:
+        try:
+            ZoneInfo(data["timezone"])
+        except (ZoneInfoNotFoundError, ValueError):
+            raise HTTPException(status_code=422, detail={"message": f"Unknown time zone: {data['timezone']}"})
+    return settings_store.update_spending_limits(data)
 
 
 # --- Built frontend (production) ------------------------------------------
