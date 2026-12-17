@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { SettingsIcon, PlusIcon } from './Icons';
 import './Sidebar.css';
 
 export default function Sidebar({
@@ -6,13 +6,15 @@ export default function Sidebar({
   currentConversationId,
   onSelectConversation,
   onNewConversation,
+  onOpenSettings,
+  settingsOpen,
 }) {
   return (
-    <div className="sidebar">
+    <aside className="sidebar">
       <div className="sidebar-header">
-        <h1>LLM Council</h1>
-        <button className="new-conversation-btn" onClick={onNewConversation}>
-          + New Conversation
+        <h1 className="sidebar-title">LLM Council</h1>
+        <button className="btn btn-primary btn-block" onClick={onNewConversation}>
+          <PlusIcon /> New conversation
         </button>
       </div>
 
@@ -21,7 +23,7 @@ export default function Sidebar({
           <div className="no-conversations">No conversations yet</div>
         ) : (
           conversations.map((conv) => (
-            <div
+            <button
               key={conv.id}
               className={`conversation-item ${
                 conv.id === currentConversationId ? 'active' : ''
@@ -33,15 +35,24 @@ export default function Sidebar({
               </div>
               <div className="conversation-meta">
                 {conv.message_count} messages
+                {conv.created_at && ` · ${new Date(conv.created_at + 'Z').toLocaleDateString()}`}
               </div>
-            </div>
+            </button>
           ))
         )}
       </div>
 
-      <form className="sidebar-footer" method="post" action="/logout">
-        <button type="submit" className="logout-btn">Sign out</button>
-      </form>
-    </div>
+      <div className="sidebar-footer">
+        <button
+          className={`btn btn-block desktop-only ${settingsOpen ? 'btn-primary' : ''}`}
+          onClick={onOpenSettings}
+        >
+          <SettingsIcon /> {settingsOpen ? 'Back to council' : 'Council settings'}
+        </button>
+        <form method="post" action="/logout">
+          <button type="submit" className="btn btn-ghost btn-block logout-btn">Sign out</button>
+        </form>
+      </div>
+    </aside>
   );
 }

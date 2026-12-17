@@ -5,15 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Literal
 from html import escape
 import os
+import re
 import uuid
 import json
 import asyncio
 
-from . import storage, auth
-from .config import CORS_ORIGINS, FRONTEND_DIST
+from . import storage, auth, settings_store, models_catalog
+from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
 app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None)
@@ -156,6 +157,164 @@ class Conversation(BaseModel):
     messages: List[Dict[str, Any]]
 
 
+# --- Council configuration & model catalog ---------------------------------
+
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}$")
+
+
+class CouncilConfigIn(BaseModel):
+    """A named council configuration as submitted by the settings screen."""
+    name: str = Field(..., min_length=1, max_length=60)
+    council_models: List[str] = Field(..., min_length=1, max_length=MAX_COUNCIL_SIZE)
+    chairman_model: str = Field(..., min_length=1, max_length=200)
+    reasoning: Dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict)
+
+
+class UiPrefsIn(BaseModel):
+    theme: Optional[Literal["system", "light", "dark"]] = None
+    expand_stages: Optional[Literal["final_only", "all"]] = None
+
+
+class ValidateModelsIn(BaseModel):
+    models: List[str] = Field(..., min_length=1, max_length=50)
+
+
+async def _validate_config(config: CouncilConfigIn) -> Dict[str, Any]:
+    """
+    Check a configuration's shape and every model against the live catalog.
+    Raises 422 listing exactly what is wrong; never swaps in another model.
+    Returns a dict with a 'warning' if the catalog could not be reached.
+    """
+    data = config.model_dump()
+    data["name"] = data["name"].strip()
+    models = [m.strip() for m in data["council_models"]]
+    chairman = data["chairman_model"].strip()
+    data["council_models"], data["chairman_model"] = models, chairman
+
+    problems = []
+    if not data["name"]:
+        problems.append("Name is required.")
+    if len(set(models)) != len(models):
+        problems.append("Each council member may appear only once.")
+    bad_ids = [m for m in [*models, chairman] if not MODEL_ID_RE.match(m)]
+    if bad_ids:
+        problems.append(f"Invalid model ID: {', '.join(bad_ids)}")
+    stray = [m for m in data["reasoning"] if m not in models and m != chairman]
+    if stray:
+        problems.append(f"Reasoning set for a model not in this council: {', '.join(stray)}")
+    if problems:
+        raise HTTPException(status_code=422, detail={"message": " ".join(problems)})
+
+    check = await models_catalog.check_models([*models, chairman])
+    if check["verified"]:
+        if check["missing"]:
+            raise HTTPException(status_code=422, detail={
+                "message": "These models are not available on OpenRouter. Pick replacements; nothing was substituted.",
+                "missing": check["missing"],
+            })
+        unsupported = [m for m in data["reasoning"] if models_catalog.supports_reasoning(m) is False]
+        if unsupported:
+            raise HTTPException(status_code=422, detail={
+                "message": f"Reasoning settings are not supported by: {', '.join(unsupported)}",
+            })
+        data["warning"] = None
+    else:
+        data["warning"] = f"Saved, but model availability could not be verified ({check['error']})."
+    return data
+
+
+def _strip_warning(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in data.items() if k != "warning"}
+
+
+@app.get("/api/settings")
+async def get_settings():
+    """All saved council configurations, the active one, and UI preferences."""
+    return settings_store.load()
+
+
+@app.post("/api/configs")
+async def create_config(config: CouncilConfigIn):
+    data = await _validate_config(config)
+    saved = settings_store.create_config(_strip_warning(data))
+    return {"config": saved, "warning": data["warning"]}
+
+
+@app.put("/api/configs/{config_id}")
+async def update_config(config_id: str, config: CouncilConfigIn):
+    data = await _validate_config(config)
+    saved = settings_store.update_config(config_id, _strip_warning(data))
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Configuration not found")
+    return {"config": saved, "warning": data["warning"]}
+
+
+@app.delete("/api/configs/{config_id}")
+async def delete_config(config_id: str):
+    if not settings_store.delete_config(config_id):
+        raise HTTPException(status_code=400, detail="Configuration not found, or it is the last one")
+    return settings_store.load()
+
+
+@app.post("/api/configs/{config_id}/activate")
+async def activate_config(config_id: str):
+    if not settings_store.activate_config(config_id):
+        raise HTTPException(status_code=404, detail="Configuration not found")
+    return settings_store.load()
+
+
+@app.put("/api/settings/ui")
+async def update_ui(prefs: UiPrefsIn):
+    return settings_store.update_ui(prefs.model_dump(exclude_none=True))
+
+
+@app.get("/api/models")
+async def list_models(refresh: bool = False):
+    """Live OpenRouter catalog with pricing (USD per 1M tokens) and reasoning support."""
+    return await models_catalog.get_catalog(force_refresh=refresh)
+
+
+@app.post("/api/models/validate")
+async def validate_models(request: ValidateModelsIn):
+    return await models_catalog.check_models(request.models)
+
+
+async def _prepare_council() -> Dict[str, Any]:
+    """
+    Load the active configuration and verify every model is available.
+    Returns {'config', 'reasoning', 'record', 'error', 'warning'}.
+    """
+    config = settings_store.get_active_config()
+    check = await models_catalog.check_models(settings_store.all_models(config))
+    error = warning = None
+    if check["verified"] and check["missing"]:
+        error = (
+            "The council did not run. These models are not available on OpenRouter: "
+            + ", ".join(check["missing"])
+            + ". Choose replacements in Settings. No substitute models are used."
+        )
+    elif not check["verified"]:
+        warning = f"Model availability could not be verified ({check['error']}). Running the council as configured."
+    return {
+        "config": config,
+        "reasoning": settings_store.reasoning_params(config),
+        "record": {
+            "config_id": config["id"],
+            "config_name": config["name"],
+            "council_models": config["council_models"],
+            "chairman_model": config["chairman_model"],
+            "reasoning": config.get("reasoning") or {},
+        },
+        "error": error,
+        "warning": warning,
+    }
+
+
+def _failed_models(requested: List[str], results: List[Dict[str, Any]]) -> List[str]:
+    responded = {r["model"] for r in results}
+    return [m for m in requested if m not in responded]
+
+
 @app.get("/api/health")
 async def health():
     """Health check endpoint (unauthenticated, used by Render)."""
@@ -199,6 +358,12 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     # Check if this is the first message
     is_first_message = len(conversation["messages"]) == 0
 
+    # Verify the active council before doing anything
+    council = await _prepare_council()
+    if council["error"]:
+        raise HTTPException(status_code=409, detail=council["error"])
+    config = council["config"]
+
     # Add user message
     storage.add_user_message(conversation_id, request.content)
 
@@ -209,15 +374,25 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
 
     # Run the 3-stage council process
     stage1_results, stage2_results, stage3_result, metadata = await run_full_council(
-        request.content
+        request.content,
+        config["council_models"],
+        config["chairman_model"],
+        council["reasoning"],
     )
+    metadata = {
+        **metadata,
+        "council": council["record"],
+        "failed_models": _failed_models(config["council_models"], stage1_results),
+        "warning": council["warning"],
+    }
 
     # Add assistant message with all stages
     storage.add_assistant_message(
         conversation_id,
         stage1_results,
         stage2_results,
-        stage3_result
+        stage3_result,
+        council["record"]
     )
 
     # Return the complete response with metadata
@@ -245,6 +420,16 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 
     async def event_generator():
         try:
+            # Verify the active council before doing anything
+            council = await _prepare_council()
+            if council["error"]:
+                yield f"data: {json.dumps({'type': 'error', 'message': council['error']})}\n\n"
+                return
+            config = council["config"]
+            models = config["council_models"]
+            reasoning = council["reasoning"]
+            yield f"data: {json.dumps({'type': 'council', 'data': council['record'], 'warning': council['warning']})}\n\n"
+
             # Add user message
             storage.add_user_message(conversation_id, request.content)
 
@@ -255,18 +440,18 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 
             # Stage 1: Collect responses
             yield f"data: {json.dumps({'type': 'stage1_start'})}\n\n"
-            stage1_results = await stage1_collect_responses(request.content)
-            yield f"data: {json.dumps({'type': 'stage1_complete', 'data': stage1_results})}\n\n"
+            stage1_results = await stage1_collect_responses(request.content, models, reasoning)
+            yield f"data: {json.dumps({'type': 'stage1_complete', 'data': stage1_results, 'failed_models': _failed_models(models, stage1_results)})}\n\n"
 
             # Stage 2: Collect rankings
             yield f"data: {json.dumps({'type': 'stage2_start'})}\n\n"
-            stage2_results, label_to_model = await stage2_collect_rankings(request.content, stage1_results)
+            stage2_results, label_to_model = await stage2_collect_rankings(request.content, stage1_results, models, reasoning)
             aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'label_to_model': label_to_model, 'aggregate_rankings': aggregate_rankings}})}\n\n"
+            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'label_to_model': label_to_model, 'aggregate_rankings': aggregate_rankings}, 'failed_models': _failed_models(models, stage2_results)})}\n\n"
 
             # Stage 3: Synthesize final answer
             yield f"data: {json.dumps({'type': 'stage3_start'})}\n\n"
-            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results)
+            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results, config["chairman_model"], reasoning)
             yield f"data: {json.dumps({'type': 'stage3_complete', 'data': stage3_result})}\n\n"
 
             # Wait for title generation if it was started
@@ -280,7 +465,8 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
                 conversation_id,
                 stage1_results,
                 stage2_results,
-                stage3_result
+                stage3_result,
+                council["record"]
             )
 
             # Send completion event

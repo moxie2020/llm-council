@@ -1,22 +1,30 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
+import Collapsible from './Collapsible';
 import './Stage1.css';
 
-export default function Stage1({ responses }) {
+export default function Stage1({ responses, defaultOpen = true }) {
   const [activeTab, setActiveTab] = useState(0);
 
   if (!responses || responses.length === 0) {
     return null;
   }
 
-  return (
-    <div className="stage stage1">
-      <h3 className="stage-title">Stage 1: Individual Responses</h3>
+  const active = responses[Math.min(activeTab, responses.length - 1)];
 
-      <div className="tabs">
+  return (
+    <Collapsible
+      className="stage1"
+      title="Stage 1: Individual Responses"
+      subtitle={`${responses.length} model${responses.length === 1 ? '' : 's'} responded`}
+      defaultOpen={defaultOpen}
+    >
+      <div className="tabs" role="tablist">
         {responses.map((resp, index) => (
           <button
             key={index}
+            role="tab"
+            aria-selected={activeTab === index}
             className={`tab ${activeTab === index ? 'active' : ''}`}
             onClick={() => setActiveTab(index)}
           >
@@ -25,12 +33,12 @@ export default function Stage1({ responses }) {
         ))}
       </div>
 
-      <div className="tab-content">
-        <div className="model-name">{responses[activeTab].model}</div>
+      <div className="tab-content" role="tabpanel">
+        <div className="model-name">{active.model}</div>
         <div className="response-text markdown-content">
-          <ReactMarkdown>{responses[activeTab].response}</ReactMarkdown>
+          <ReactMarkdown>{active.response}</ReactMarkdown>
         </div>
       </div>
-    </div>
+    </Collapsible>
   );
 }

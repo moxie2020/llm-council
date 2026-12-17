@@ -21,26 +21,40 @@ def _env_list(name: str, default: list[str]) -> list[str]:
 # OpenRouter API key
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
-# Council members - list of OpenRouter model identifiers
-# Override with COUNCIL_MODELS="vendor/model-a,vendor/model-b,..."
+# Council members - list of OpenRouter model identifiers.
+# These seed the first saved council configuration; after that, the council is
+# managed from the in-app Settings screen (stored in SETTINGS_PATH).
+# Override the seed with COUNCIL_MODELS="vendor/model-a,vendor/model-b,..."
 COUNCIL_MODELS = _env_list("COUNCIL_MODELS", [
-    "openai/gpt-5.1",
-    "google/gemini-3-pro-preview",
-    "anthropic/claude-sonnet-4.5",
-    "x-ai/grok-4",
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-opus-5.5",
+    "google/gemini-4-argon",
 ])
 
 # Chairman model - synthesizes final response
-CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "").strip() or "google/gemini-3-pro-preview"
+CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "").strip() or "openai/gpt-6.3-astra"
+
+# Maximum council size (Stage 2 labels responses A, B, C, ...)
+MAX_COUNCIL_SIZE = 8
 
 # Cheap, fast model used to title conversations
 TITLE_MODEL = os.getenv("TITLE_MODEL", "").strip() or "google/gemini-2.5-flash"
 
-# OpenRouter API endpoint
+# OpenRouter API endpoints
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+# How long the model catalog is cached, in seconds
+MODEL_CATALOG_TTL = int(os.getenv("MODEL_CATALOG_TTL", "900"))
 
 # Data directory for conversation storage (point at a persistent disk in production)
 DATA_DIR = os.getenv("DATA_DIR", "").strip() or "data/conversations"
+
+# Saved council configurations and UI preferences (next to DATA_DIR by default,
+# so it lives on the same persistent disk)
+SETTINGS_PATH = os.getenv("SETTINGS_PATH", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "settings.json"
+)
 
 # --- Access control -------------------------------------------------------
 

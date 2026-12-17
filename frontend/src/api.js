@@ -11,7 +11,7 @@ const API_BASE = import.meta.env.VITE_API_BASE ?? '';
  * page if the session has expired.
  */
 async function apiFetch(url, options = {}) {
-  const response = await apiFetch(url, { credentials: 'include', ...options });
+  const response = await fetch(url, { credentials: 'include', ...options });
   if (response.status === 401) {
     window.location.href = '/login';
     throw new Error('Not authenticated');
@@ -19,7 +19,67 @@ async function apiFetch(url, options = {}) {
   return response;
 }
 
+/**
+ * JSON request helper. Throws an Error whose message is the server's detail
+ * (and whose .detail keeps structured info such as missing model IDs).
+ */
+async function request(path, { method = 'GET', body } = {}) {
+  const response = await apiFetch(`${API_BASE}${path}`, {
+    method,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // empty or non-JSON body
+  }
+  if (!response.ok) {
+    const detail = data?.detail;
+    let message = `Request failed (${response.status})`;
+    if (typeof detail === 'string') message = detail;
+    else if (detail?.message) message = detail.message;
+    else if (Array.isArray(detail) && detail[0]?.msg) message = detail.map((d) => d.msg).join('; ');
+    const error = new Error(message);
+    error.detail = detail;
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
 export const api = {
+  /** Saved council configurations, active configuration, UI preferences. */
+  getSettings() {
+    return request('/api/settings');
+  },
+
+  createConfig(config) {
+    return request('/api/configs', { method: 'POST', body: config });
+  },
+
+  updateConfig(id, config) {
+    return request(`/api/configs/${encodeURIComponent(id)}`, { method: 'PUT', body: config });
+  },
+
+  deleteConfig(id) {
+    return request(`/api/configs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  activateConfig(id) {
+    return request(`/api/configs/${encodeURIComponent(id)}/activate`, { method: 'POST' });
+  },
+
+  updateUiPrefs(prefs) {
+    return request('/api/settings/ui', { method: 'PUT', body: prefs });
+  },
+
+  /** Live OpenRouter catalog (cached server-side); refresh forces a reload. */
+  getModels(refresh = false) {
+    return request(`/api/models${refresh ? '?refresh=true' : ''}`);
+  },
+
   /**
    * List all conversations.
    */

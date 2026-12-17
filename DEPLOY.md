@@ -17,18 +17,30 @@ Everything below can be done in a mobile browser. No terminal or code editing is
 
 ## Day-to-day administration
 
-All of this happens in **Render dashboard → llm-council → Environment**. Saving an environment change triggers a redeploy.
+### In the app (Settings tab)
+
+Open the app and tap **Settings** in the bottom bar. Changes are saved to the persistent disk and take effect for the next question.
+
+- **Council members**: tap **Add member** to search the live OpenRouter catalog (pricing per 1M tokens, context size, reasoning support), or tap **✕** to remove one. Up to 8 members.
+- **Chairman**: tap **Make chairman** on a member, or **Choose from catalog** to pick any other model.
+- **Reasoning**: set Default / Low / Medium / High per model. This is only offered for models whose catalog entry supports it, and it applies to every call to that model.
+- **Saved councils**: **New**, **Duplicate** and **Delete** manage several named councils. **Use this council** switches the active one.
+- **Appearance**: System / Light / Dark theme, and whether stages 1 and 2 start collapsed.
+
+**Model availability is checked, never substituted.** Every model is checked against the live OpenRouter catalog, both when you save and again before each council run. If any configured model is missing, the run is refused and the missing models are named. You choose the replacements. If a model fails mid-run, the answer says which one did not respond. If the catalog itself can't be reached, saving and running still work, but you'll see a warning that availability wasn't verified.
+
+### In the Render dashboard (Environment)
+
+Saving an environment change triggers a redeploy.
 
 | Task | What to change |
 |---|---|
 | Change the password | Edit `COUNCIL_PASSWORD`. Every existing login is signed out. |
 | Sign out every device | Click **Generate** on `SESSION_SECRET`. |
-| Change council members | Add `COUNCIL_MODELS` as comma-separated OpenRouter model IDs, e.g. `openai/gpt-5.1,anthropic/claude-sonnet-4.5` |
-| Change the chairman | Add `CHAIRMAN_MODEL`, e.g. `anthropic/claude-sonnet-4.5` |
 | Change login length | `SESSION_DAYS` (default 30) |
 | Rotate the API key | Edit `OPENROUTER_API_KEY` |
 
-Model IDs are listed at openrouter.ai/models. A model that fails is skipped, and the council carries on with the rest.
+`COUNCIL_MODELS` and `CHAIRMAN_MODEL` only seed the **first** saved council, when no settings file exists yet. After that, use the Settings tab.
 
 Code changes merged to the default branch deploy automatically (`autoDeploy: true`). To roll back, open **Events**, pick an earlier deploy and choose **Rollback**.
 

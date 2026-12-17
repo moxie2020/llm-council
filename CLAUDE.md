@@ -13,7 +13,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`config.py`**
 - Contains `COUNCIL_MODELS` (list of OpenRouter model identifiers)
 - Contains `CHAIRMAN_MODEL` (model that synthesizes final answer)
-- Every setting can be overridden by environment variable (`COUNCIL_MODELS` comma-separated, `CHAIRMAN_MODEL`, `TITLE_MODEL`, `DATA_DIR`, ...) so the owner can reconfigure from the Render dashboard on a phone
+- `COUNCIL_MODELS` / `CHAIRMAN_MODEL` are only the **seed** for the first saved council configuration; at runtime the active configuration comes from `settings_store`
+- Every setting can be overridden by environment variable (`COUNCIL_MODELS` comma-separated, `CHAIRMAN_MODEL`, `TITLE_MODEL`, `DATA_DIR`, `SETTINGS_PATH`, ...)
 - Uses environment variable `OPENROUTER_API_KEY` from `.env`
 - Backend runs on **port 8001** locally (NOT 8000 - user had another app on 8000); `$PORT` overrides it in the container
 
@@ -47,9 +48,21 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Assistant messages contain: `{role, stage1, stage2, stage3}`
 - Note: metadata (label_to_model, aggregate_rankings) is NOT persisted to storage, only returned via API
 
+**`settings_store.py`**
+- Persistent JSON (`SETTINGS_PATH`, default next to `DATA_DIR`): multiple named council configs `{id, name, council_models, chairman_model, reasoning}`, `active_config_id`, and `ui` prefs (theme, stage expansion)
+- `reasoning` maps model ID -> `low|medium|high`, sent as OpenRouter's `reasoning: {effort}` on every call to that model
+
+**`models_catalog.py`**
+- Fetches and caches the OpenRouter `/api/v1/models` catalog (TTL `MODEL_CATALOG_TTL`; failures back off 60s)
+- Prices normalized to USD per 1M tokens; `supports_reasoning` from `supported_parameters`
+- `check_models()` reports missing IDs. **Never substitute models**: callers refuse or report, never swap
+
 **`main.py`**
 - `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
 - Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
+- Admin API: `GET /api/settings`, `POST/PUT/DELETE /api/configs[/{id}]`, `POST /api/configs/{id}/activate`, `PUT /api/settings/ui`, `GET /api/models`, `POST /api/models/validate`
+- Before every council run `_prepare_council()` validates the active config against the catalog; any missing model -> run refused (stream `error` event / HTTP 409), nothing stored. Catalog unreachable -> run proceeds with a `warning`
+- Stream emits a `council` event first; `stage1_complete`/`stage2_complete` include `failed_models`; the assistant message stores a `council` record of the config used
 - FastAPI app with CORS enabled for localhost:5173 and localhost:3000 (`CORS_ORIGINS`)
 - POST `/api/conversations/{id}/message` returns metadata in addition to stages
 - Metadata includes: label_to_model mapping and aggregate_rankings
@@ -57,7 +70,9 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 ### Frontend Structure (`frontend/src/`)
 
 **`App.jsx`**
-- Main orchestration: manages conversations list and current conversation
+- Main orchestration: manages conversations list, current conversation, settings, and the view (`chat` | `history` | `settings`)
+- Mobile (<=768px): top bar + bottom tab nav, one view at a time; desktop: sidebar always visible
+- The question draft lives in App so it survives tab switches and is restored if the council refuses to run
 - Handles message sending and metadata storage
 - Important: metadata is stored in the UI state for display but not persisted to backend JSON
 
@@ -65,6 +80,13 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Multiline textarea (3 rows, resizable)
 - Enter to send, Shift+Enter for new line
 - User messages wrapped in markdown-content class for padding
+
+**`components/CouncilSettings.jsx` / `ModelPicker.jsx`**
+- Mobile-first admin screen: saved councils, members, chairman, per-model reasoning, appearance
+- `ModelPicker` is a full-screen sheet searching the live catalog (sort by price/context/newest, reasoning filter); manual ID entry only when the catalog is unreachable
+
+**`components/Collapsible.jsx`**
+- Stage cards are collapsible; stages 1-2 start collapsed unless UI pref `expand_stages` is `all`
 
 **`components/Stage1.jsx`**
 - Tab view of individual model responses
@@ -82,7 +104,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Green-tinted background (#f0fff0) to highlight conclusion
 
 **Styling (`*.css`)**
-- Light mode theme (not dark mode)
+- Light and dark themes via CSS variables in `index.css` (`:root` / `:root[data-theme='dark']`); `theme.js` resolves system/light/dark and an inline script in `index.html` applies it before first paint
+- Use the CSS variables, never hard-coded colors; touch targets are >= 44px (`--touch` is 48px); inputs are 16px to avoid mobile zoom
 - Primary color: #4a90e2 (blue)
 - Global markdown styling in `index.css` with `.markdown-content` class
 - 12px padding on all markdown content to prevent cluttered appearance
@@ -137,7 +160,7 @@ All backend modules use relative imports (e.g., `from .config import ...`) not a
 All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
 
 ### Model Configuration
-Models are hardcoded in `backend/config.py`. Chairman can be same or different from council members. The current default is Gemini as chairman per user preference.
+Councils are configured in the app (Settings) and stored by `settings_store`. `backend/config.py` holds only the seed: openai/gpt-6.3-astra, anthropic/claude-opus-5.5, google/gemini-4-argon, with GPT-6.3 Astra as chairman per user preference. Chairman can be same or different from council members.
 
 ## Common Gotchas
 
@@ -148,7 +171,6 @@ Models are hardcoded in `backend/config.py`. Chairman can be same or different f
 
 ## Future Enhancement Ideas
 
-- Configurable council/chairman via UI instead of config file
 - Streaming responses instead of batch loading
 - Export conversations to markdown/PDF
 - Model performance analytics over time
@@ -156,6 +178,8 @@ Models are hardcoded in `backend/config.py`. Chairman can be same or different f
 - Support for reasoning models (o1, etc.) with special handling
 
 ## Testing Notes
+
+Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and OpenRouter calls, so it needs no network or API key. Run `npm run lint` and `npm run build` in `frontend/`.
 
 Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 
