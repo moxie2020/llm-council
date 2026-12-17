@@ -13,11 +13,16 @@ import re
 import uuid
 import json
 import asyncio
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from starlette.background import BackgroundTask
 
 from contextlib import asynccontextmanager
+from starlette.concurrency import run_in_threadpool
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export
+from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup
 from .run_context import current_run, current_project_text
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .council import (
@@ -27,6 +32,12 @@ from .council import (
 
 @asynccontextmanager
 async def lifespan(_app):
+    # Before anything opens the data: refuse to run without the persistent
+    # disk (when required), apply a restore the owner queued, and snapshot
+    # the data before a new app version first touches it.
+    global STARTUP_STATUS
+    STARTUP_STATUS = backup.startup_checks()
+    projects.clean_incoming()
     # Runs that were in progress when the server stopped can't be resumed;
     # their in-flight calls stay counted at their upper bound.
     recovered = spending.recover_interrupted()
@@ -40,25 +51,56 @@ async def lifespan(_app):
     yield
 
 
+STARTUP_STATUS: Dict[str, Any] = {}
+
 app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 # Paths reachable without logging in
 PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg"}
 
 
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+/documents/?$")
+UPLOAD_OVERHEAD_BYTES = 64 * 1024  # multipart framing and the form's other fields
+
+
+def _same_origin(request: Request) -> bool:
+    """True unless the browser says the request came from another site."""
+    origin = request.headers.get("origin")
+    if not origin or origin == "null":
+        # No usable Origin. Browsers send "Origin: null" on same-origin form
+        # posts under some referrer policies (and from sandboxed frames), so
+        # decide by Sec-Fetch-Site, which every current browser sends.
+        return request.headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none")
+    if origin in CORS_ORIGINS:
+        return True
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
+    return origin.split("://", 1)[-1].rstrip("/") == host.split(",")[0].strip()
+
+
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     """Gate every route behind the owner's password, except login and health."""
     path = request.url.path
+    if request.method not in SAFE_METHODS and not _same_origin(request):
+        # Cross-site form posts and fetches are refused outright (defence in
+        # depth on top of the SameSite=Lax session cookie), including /login.
+        return JSONResponse({"detail": "Cross-site request refused"}, status_code=403)
     if request.method != "OPTIONS" and path not in PUBLIC_PATHS:
         if not auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
             if path.startswith("/api/"):
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
             return RedirectResponse("/login", status_code=303)
+    if request.method == "POST" and UPLOAD_PATH_RE.match(path):
+        # Refuse an oversized upload before its body is read or spooled
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > config.MAX_DOCUMENT_BYTES + UPLOAD_OVERHEAD_BYTES:
+            return JSONResponse({"detail": f"The file is larger than the "
+                                 f"{config.MAX_DOCUMENT_BYTES // (1024 * 1024):,} MB import limit."}, status_code=413)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Referrer-Policy", "same-origin")  # nothing is sent to other sites
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.url.scheme == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -124,7 +166,7 @@ async def login_form(request: Request):
 
 @app.post("/login")
 async def login(request: Request, password: str = Form(...)):
-    ip = request.client.host if request.client else "unknown"
+    ip = auth.client_ip(request.headers, request.client.host if request.client else None)
     if not auth.auth_configured():
         return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
     if auth.is_locked_out(ip):
@@ -453,8 +495,22 @@ def _failed_models(requested: List[str], results: List[Dict[str, Any]]) -> List[
 
 @app.get("/api/health")
 async def health():
-    """Health check endpoint (unauthenticated, used by Render)."""
+    """
+    Health check (unauthenticated, used by Render). Fails when the data disk
+    can't be written, so a deploy with broken storage never goes live.
+    """
+    try:
+        await run_in_threadpool(_probe_storage)
+    except OSError:
+        return JSONResponse({"status": "storage_unavailable", "service": "LLM Council API"}, status_code=503)
     return {"status": "ok", "service": "LLM Council API"}
+
+
+def _probe_storage() -> None:
+    folder = backup.DATA_ROOT / ".tmp"
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder, prefix="health-"):
+        pass
 
 
 @app.get("/api/conversations", response_model=List[ConversationMetadata])
@@ -1065,20 +1121,28 @@ async def upload_document(
     last_modified: Optional[str] = Form(default=None),
     note: str = Form(default="", max_length=2000),
 ):
-    """Import a Markdown, text or JSON file. The bytes are stored unchanged; same name = new version."""
+    """
+    Import a Markdown, text or JSON file. The bytes are streamed to the data
+    disk unchanged (memory use doesn't grow with file size); same name = new version.
+    """
     _require_project(project_id)
-    data = await file.read(projects.MAX_DOCUMENT_BYTES + 1)
     try:
-        result = projects.import_document(
-            project_id, file.filename or "", data, _parse_client_date(last_modified), note.strip()
+        result = await run_in_threadpool(
+            projects.import_document, project_id, file.filename or "", file.file,
+            _parse_client_date(last_modified), note.strip(), file.size,
         )
+    except projects.StorageFull as e:
+        raise HTTPException(status_code=507, detail=str(e))
     except projects.ProjectError as e:
         raise _project_error(e)
+    finally:
+        await file.close()
     if result["status"] != "unchanged":
         try:
-            knowledge.index_document(project_id, result["document"]["id"])
+            await run_in_threadpool(knowledge.index_document, project_id, result["document"]["id"])
         except Exception as e:
             print(f"Could not index document: {e}")
+            result["warning"] = "Stored, but it could not be added to search yet. It will be indexed on the next restart."
     return result
 
 
@@ -1097,22 +1161,26 @@ async def list_documents(project_id: str):
 
 
 @app.get("/api/projects/{project_id}/documents/{document_id}")
-async def get_document(project_id: str, document_id: str, version: Optional[int] = None):
-    """A document version's metadata and its exact text."""
+async def get_document(
+    project_id: str, document_id: str, version: Optional[int] = None,
+    start_line: int = Query(default=1, ge=1), max_lines: int = Query(default=2000, ge=1, le=20000),
+):
+    """A document version's metadata and the exact text of a window of its lines."""
     meta = _require_document(project_id, document_id)
-    data = projects.read_version(project_id, document_id, version)
-    if data is None:
+    window = await run_in_threadpool(projects.read_lines, project_id, document_id, version, start_line, max_lines)
+    if window is None:
         raise HTTPException(status_code=404, detail="Version not found")
     number = version or meta["versions"][-1]["version"]
-    return {"document": meta, "version": number, "text": data.decode("utf-8-sig")}
+    total = next((v.get("lines") for v in meta["versions"] if v["version"] == number), None)
+    return {"document": meta, "version": number, "total_lines": total, **window}
 
 
 @app.get("/api/projects/{project_id}/documents/{document_id}/download")
 async def download_document(project_id: str, document_id: str, version: Optional[int] = None):
     """The original uploaded bytes of a version, as a file download."""
     meta = _require_document(project_id, document_id)
-    data = projects.read_version(project_id, document_id, version)
-    if data is None:
+    path = projects.version_path(project_id, document_id, version)
+    if path is None:
         raise HTTPException(status_code=404, detail="Version not found")
     number = version or meta["versions"][-1]["version"]
     name = meta["filename"]
@@ -1120,7 +1188,8 @@ async def download_document(project_id: str, document_id: str, version: Optional
         stem, dot, ext = name.rpartition(".")
         name = f"{stem}.v{number}.{ext}" if dot else f"{name}.v{number}"
     media = {"json": "application/json", "markdown": "text/markdown", "text": "text/plain"}[meta["kind"]]
-    return Response(data, media_type=f"{media}; charset=utf-8", headers=_attachment(name))
+    # Streamed from disk, byte for byte
+    return FileResponse(path, media_type=f"{media}; charset=utf-8", headers=_attachment(name))
 
 
 def _attachment(filename: str) -> Dict[str, str]:
@@ -1236,16 +1305,133 @@ async def search_project(
     return [{**r, "reference": knowledge.reference(r)} for r in results]
 
 
+def _spool_file(prefix: str, suffix: str):
+    """A temporary file on the data disk (not the small container filesystem)."""
+    folder = os.path.join(str(backup.DATA_ROOT), ".tmp")
+    os.makedirs(folder, exist_ok=True)
+    fd, path = tempfile.mkstemp(dir=folder, prefix=prefix, suffix=suffix)
+    return os.fdopen(fd, "w", encoding="utf-8", newline=""), path
+
+
+def _remove(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 @app.get("/api/projects/{project_id}/export")
 async def export_project(project_id: str, format: Literal["json", "markdown"] = "json"):
+    """Write the export to a temporary file (memory stays flat for large archives), then send it."""
     project = _require_project(project_id)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", project["name"]).strip("-").lower() or "project"
-    if format == "markdown":
-        return Response(export.project_markdown(project_id), media_type="text/markdown; charset=utf-8",
-                        headers=_attachment(f"{slug}.md"))
-    bundle = export.project_json(project_id, spending.runs_for_conversation)
-    return Response(json.dumps(bundle, indent=2, ensure_ascii=False), media_type="application/json",
-                    headers=_attachment(f"{slug}.json"))
+
+    def build():
+        out, path = _spool_file("export-", ".md" if format == "markdown" else ".json")
+        try:
+            with out:
+                if format == "markdown":
+                    export.write_project_markdown(project_id, out)
+                else:
+                    export.write_project_json(project_id, out, spending.runs_for_conversation)
+            return path
+        except BaseException:
+            _remove(path)
+            raise
+
+    path = await run_in_threadpool(build)
+    media = "text/markdown; charset=utf-8" if format == "markdown" else "application/json"
+    return FileResponse(path, media_type=media, headers=_attachment(f"{slug}.{'md' if format == 'markdown' else 'json'}"),
+                        background=BackgroundTask(_remove, path))
+
+
+# --- Backups ------------------------------------------------------------------
+
+def _backup_error(e: Exception) -> HTTPException:
+    return HTTPException(status_code=507 if "space" in str(e) else 422, detail=str(e))
+
+
+@app.get("/api/backups")
+async def get_backups():
+    """Snapshots on the disk, what happened at the last start, and any queued restore."""
+    return {
+        "snapshots": backup.list_snapshots(),
+        "keep": backup.BACKUP_KEEP,
+        "startup": STARTUP_STATUS,
+        "pending_restore": backup.pending_restore(),
+        "persistent_disk": os.path.ismount(str(backup.DATA_ROOT)),
+        "app_version": backup.APP_VERSION,
+    }
+
+
+@app.post("/api/backups/snapshot")
+async def create_backup_snapshot():
+    try:
+        return await run_in_threadpool(backup.create_snapshot, "manual")
+    except backup.BackupError as e:
+        raise _backup_error(e)
+
+
+@app.get("/api/backups/download")
+async def download_backup():
+    """A complete zip of all stored data with a SHA-256 manifest, to keep somewhere else."""
+    try:
+        path = await run_in_threadpool(backup.build_archive, backup.DATA_ROOT / ".tmp")
+    except backup.BackupError as e:
+        raise _backup_error(e)
+    name = f"llm-council-backup-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M')}.zip"
+    return FileResponse(str(path), media_type="application/zip", headers=_attachment(name),
+                        background=BackgroundTask(_remove, str(path)))
+
+
+class RestoreSnapshotRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+@app.post("/api/backups/restore")
+async def queue_restore_snapshot(body: RestoreSnapshotRequest):
+    """Queue a snapshot restore for the next restart (current data is moved aside, not deleted)."""
+    try:
+        return backup.stage_restore("snapshot", name=body.name)
+    except backup.BackupError as e:
+        raise _backup_error(e)
+
+
+@app.post("/api/backups/restore-upload")
+async def queue_restore_archive(file: UploadFile = File(...)):
+    """Verify an uploaded backup zip now; restore it at the next restart."""
+    def receive():
+        folder = backup.DATA_ROOT / ".tmp"
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=folder, prefix="restore-", suffix=".zip")
+        written = 0
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > backup.MAX_RESTORE_BYTES:
+                    out.close()
+                    _remove(path)
+                    raise backup.BackupError("The archive is larger than the restore limit (MAX_RESTORE_BYTES).")
+                out.write(chunk)
+        try:
+            return backup.stage_restore("archive", upload=Path(path))
+        finally:
+            _remove(path)  # moved into place on success; removed on failure
+
+    try:
+        return await run_in_threadpool(receive)
+    except backup.BackupError as e:
+        raise _backup_error(e)
+    finally:
+        await file.close()
+
+
+@app.delete("/api/backups/restore")
+async def cancel_restore():
+    return {"cancelled": backup.cancel_restore()}
 
 
 @app.patch("/api/conversations/{conversation_id}")

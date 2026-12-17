@@ -5,10 +5,11 @@ attribution around the text but never summarise or rewrite it. JSON
 exports are the stored records themselves, plus document bytes as text.
 """
 
+import io
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, TextIO
 
 from . import projects, storage
 
@@ -93,7 +94,40 @@ def conversation_json(conversation: Dict[str, Any], costs: Optional[List[Dict[st
     }
 
 
+TEXT_CHUNK = 1024 * 1024  # characters per read when streaming a stored document
+
+
+def _read_text_chunks(path) -> Iterator[str]:
+    """A stored document's text, decoded incrementally (BOM removed), in pieces."""
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        while True:
+            chunk = f.read(TEXT_CHUNK)
+            if not chunk:
+                return
+            yield chunk
+
+
+def _longest_backtick_run(path) -> int:
+    """Longest run of backticks in a stored document, read in pieces (runs may span pieces)."""
+    longest = carry = 0
+    for chunk in _read_text_chunks(path):
+        runs = [(m.start(), m.end()) for m in _BACKTICKS.finditer(chunk)]
+        if not runs:
+            carry = 0
+            continue
+        for start, end in runs:
+            length = end - start + (carry if start == 0 else 0)
+            longest = max(longest, length)
+        last_start, last_end = runs[-1]
+        carry = (last_end - last_start + (carry if last_start == 0 else 0)) if last_end == len(chunk) else 0
+    return longest
+
+
+_BACKTICKS = re.compile(r"`+")
+
+
 def _document_export(project_id: str, meta: Dict[str, Any]) -> Dict[str, Any]:
+    """In-memory form, for small projects and tests. Large exports use write_project_json."""
     versions = []
     for v in meta["versions"]:
         data = projects.read_version(project_id, meta["id"], v["version"])
@@ -101,16 +135,20 @@ def _document_export(project_id: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     return {**{k: v for k, v in meta.items() if k != "versions"}, "versions": versions}
 
 
-def project_json(project_id: str, cost_lookup=None) -> Optional[Dict[str, Any]]:
-    project = projects.get_project(project_id)
-    if project is None:
-        return None
+def _project_conversations(project_id: str, cost_lookup=None) -> List[Dict[str, Any]]:
     conversations = []
     for c in storage.list_conversations():
         if c.get("project_id") == project_id:
             full = storage.get_conversation(c["id"])
             if full:
                 conversations.append({**full, "costs": cost_lookup(c["id"]) if cost_lookup else []})
+    return conversations
+
+
+def project_json(project_id: str, cost_lookup=None) -> Optional[Dict[str, Any]]:
+    project = projects.get_project(project_id)
+    if project is None:
+        return None
     return {
         "export_format": EXPORT_FORMAT_VERSION,
         "exported_at": _now(),
@@ -118,14 +156,62 @@ def project_json(project_id: str, cost_lookup=None) -> Optional[Dict[str, Any]]:
         "project": project,
         "entries": projects.list_entries(project_id),
         "documents": [_document_export(project_id, d) for d in projects.list_documents(project_id)],
-        "conversations": conversations,
+        "conversations": _project_conversations(project_id, cost_lookup),
     }
 
 
+def write_project_json(project_id: str, out: TextIO, cost_lookup=None) -> bool:
+    """
+    Write the same bundle as project_json to `out`, streaming each document
+    version from disk so memory use doesn't grow with the size of the archive.
+    """
+    project = projects.get_project(project_id)
+    if project is None:
+        return False
+    dump = lambda value: json.dumps(value, ensure_ascii=False)  # noqa: E731
+    out.write("{\n")
+    for key, value in (("export_format", EXPORT_FORMAT_VERSION), ("exported_at", _now()), ("type", "project"),
+                       ("project", project), ("entries", projects.list_entries(project_id))):
+        out.write(f"{dump(key)}: {dump(value)},\n")
+    out.write('"documents": [')
+    for i, meta in enumerate(projects.list_documents(project_id)):
+        out.write(",\n" if i else "\n")
+        out.write("{")
+        for key, value in meta.items():
+            if key != "versions":
+                out.write(f"{dump(key)}: {dump(value)}, ")
+        out.write('"versions": [')
+        for j, v in enumerate(meta["versions"]):
+            out.write(", " if j else "")
+            out.write("{")
+            for key, value in v.items():
+                out.write(f"{dump(key)}: {dump(value)}, ")
+            path = projects.version_path(project_id, meta["id"], v["version"])
+            if path is None:
+                out.write('"text": null}')
+                continue
+            out.write('"text": "')
+            for chunk in _read_text_chunks(path):
+                out.write(dump(chunk)[1:-1])  # a JSON string's body, escaped
+            out.write('"}')
+        out.write("]}")
+    out.write("\n],\n")
+    out.write(f'"conversations": {dump(_project_conversations(project_id, cost_lookup))}\n}}\n')
+    return True
+
+
 def project_markdown(project_id: str) -> Optional[str]:
-    bundle = project_json(project_id)
-    if bundle is None:
-        return None
+    buffer = io.StringIO()
+    return buffer.getvalue() if write_project_markdown(project_id, buffer) else None
+
+
+def write_project_markdown(project_id: str, out: TextIO) -> bool:
+    project = projects.get_project(project_id)
+    if project is None:
+        return False
+    bundle = {"project": project, "exported_at": _now(), "entries": projects.list_entries(project_id),
+              "documents": projects.list_documents(project_id),
+              "conversations": _project_conversations(project_id)}
     p = bundle["project"]
     lines = [f"# Project: {p['name']}", "", f"- Project ID: `{p['id']}`", f"- Created: {p['created_at']}",
              f"- Exported: {bundle['exported_at']}", ""]
@@ -165,15 +251,27 @@ def project_markdown(project_id: str) -> Optional[str]:
     lines += ["## Original documents", ""]
     if not bundle["documents"]:
         lines += ["_No documents._", ""]
+    out.write("\n".join(lines) + "\n")
+    lines = []
     for d in bundle["documents"]:
         latest = d["versions"][-1]
-        lines += [f"### {d['filename']} (v{latest['version']} of {len(d['versions'])})", "",
-                  f"- Imported: {latest['uploaded_at']}"
-                  + (f"; file dated {latest['source_modified_at']}" if latest.get("source_modified_at") else ""),
-                  f"- SHA-256: `{latest['sha256']}`", ""]
-        lines += [_fence(latest["text"] or ""), ""]
+        out.write("\n".join([f"### {d['filename']} (v{latest['version']} of {len(d['versions'])})", "",
+                             f"- Imported: {latest['uploaded_at']}"
+                             + (f"; file dated {latest['source_modified_at']}" if latest.get("source_modified_at") else ""),
+                             f"- SHA-256: `{latest['sha256']}`", "", ""]))
+        path = projects.version_path(project_id, d["id"], latest["version"])
+        if path is None:
+            out.write("_Stored file missing._\n\n")
+            continue
+        # Same fence rule as _fence, worked out without loading the file
+        fence = "`" * max(3, _longest_backtick_run(path) + 1)
+        out.write(f"{fence}text\n")
+        for chunk in _read_text_chunks(path):
+            out.write(chunk)
+        out.write(f"\n{fence}\n\n")
     lines += ["## Conversations", ""]
     for c in bundle["conversations"]:
         body = conversation_markdown(c)
         lines += ["#" + line if line.startswith("#") else line for line in body.split("\n")]
-    return "\n".join(lines).rstrip() + "\n"
+    out.write("\n".join(lines).rstrip() + "\n")
+    return True

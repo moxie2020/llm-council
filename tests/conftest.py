@@ -11,6 +11,8 @@ os.environ["SPENDING_DB_PATH"] = os.path.join(_tmp, "spending.db")
 os.environ["COUNCIL_PASSWORD"] = "test-password"
 os.environ["SESSION_SECRET"] = "test-secret"
 os.environ["OPENROUTER_API_KEY"] = "test-key"
+# Small free-space reserve so the suite runs on small CI disks
+os.environ["MIN_FREE_DISK_BYTES"] = str(1024 * 1024)
 os.environ.pop("COUNCIL_MODELS", None)
 os.environ.pop("CHAIRMAN_MODEL", None)
 
@@ -74,7 +76,8 @@ class FakeOpenRouter:
     def __init__(self):
         self.requests = []
         self.behaviour = {}
-        self.costs = {}
+        # Title calls are tiny; a realistic cost keeps them within their bound
+        self.costs = {TITLE_MODEL: 0.00001}
         self.delay = 0.0
         self.balance_ok = True
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}

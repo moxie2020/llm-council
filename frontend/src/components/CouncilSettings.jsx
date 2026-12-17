@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import ModelPicker from './ModelPicker';
 import PerspectiveLibrary from './PerspectiveLibrary';
+import BackupsCard from './BackupsCard';
 import { CloseIcon, PlusIcon } from './Icons';
 import { formatPrice, formatContext } from './modelFormat';
 import { api } from '../api';
@@ -519,6 +520,8 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
             onChange={(expand_stages) => onUiChange({ expand_stages })}
           />
         </section>
+
+        <BackupsCard />
 
         <section className="card">
           <h2 className="card-title">Account</h2>

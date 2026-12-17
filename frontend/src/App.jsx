@@ -221,6 +221,33 @@ function App() {
   }, []);
 
   /**
+   * Recovery after the phone drops the stream (screen off, app switch,
+   * network change): the run keeps going on the server, so while it is
+   * active re-read the conversation every few seconds, and immediately when
+   * the page becomes visible again or the network comes back.
+   */
+  const lastMessage = currentConversation?.messages?.at(-1);
+  const needsRecovery = !isLoading && Boolean(
+    currentConversation?.active_run || lastMessage?.streamLost
+  );
+  useEffect(() => {
+    if (!needsRecovery || !currentConversationId) return undefined;
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        reloadConversation(currentConversationId);
+      }
+    };
+    const timer = window.setInterval(refresh, 5000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+    };
+  }, [needsRecovery, currentConversationId, reloadConversation]);
+
+  /**
    * Same question text -> same key until the server accepts it, so a
    * double tap or a retry after a network error can never start a second
    * paid run (the server answers 409 duplicate instead).
@@ -461,7 +488,7 @@ function App() {
         // The run is reserved and keeps going on the server.
         updateLast({
           loading: { stage1: false, stage2: false, stage3: false },
-          error: 'Connection lost. The council keeps running on the server and its cost is recorded; refresh to see the result.',
+          error: 'Connection lost. The council keeps running on the server and its cost is recorded; this page will show the result when it is ready.',
           streamLost: true,
         });
       } else if (code === 'confirmation_required') {

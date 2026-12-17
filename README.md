@@ -103,3 +103,9 @@ Projects keep separate conversations, original documents (Markdown, text and JSO
 ## Spending controls
 
 Every run is estimated before it is sent, with an upper bound covering all stages, reasoning, the chairman and the title. The cost is reserved against server-enforced per-request, daily and monthly limits. Runs above $1 need confirmation. Provider-reported costs are then recorded by model, stage and conversation. The Spending tab shows totals, your OpenRouter balance (read-only) and editable limits. The app never buys credits. See [DEPLOY.md](DEPLOY.md#spending-controls-spending-tab) for how it works and its limitations.
+
+## Backups and verification
+
+Everything is stored on one persistent disk. A snapshot is taken automatically before each new version first runs, and **Settings → Backups** offers a full download (a zip with a SHA-256 manifest) and a restore that never deletes the data it replaces. See [DEPLOY.md](DEPLOY.md#backups-and-recovery-settings--backups).
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the backend tests, frontend lint and build, builds the Docker image and smoke-tests the container. It uses no secrets and makes no paid API calls. The predeployment audit and readiness report are in [docs/READINESS-PART6.md](docs/READINESS-PART6.md).

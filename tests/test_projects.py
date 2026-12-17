@@ -89,11 +89,11 @@ def test_invalid_uploads_are_refused(client, monkeypatch):
     assert upload(client, pid, "data.json", b"{not json").status_code == 422
     assert upload(client, pid, "latin.txt", "café".encode("latin-1")).status_code == 422
     assert upload(client, pid, "empty.md", b"").status_code == 422
-    monkeypatch.setattr(projects, "MAX_DOCUMENT_BYTES", 10)
+    monkeypatch.setattr(projects.config, "MAX_DOCUMENT_BYTES", 10)
     assert upload(client, pid, "big.md", b"x" * 11).status_code == 422
     assert client.get(f"/api/projects/{pid}/documents").json() == []
     # Path components in the name are dropped, never followed
-    monkeypatch.setattr(projects, "MAX_DOCUMENT_BYTES", 1000)
+    monkeypatch.setattr(projects.config, "MAX_DOCUMENT_BYTES", 1000)
     r = upload(client, pid, "../../etc/evil.md", b"# hi")
     assert r.status_code == 200 and r.json()["document"]["filename"] == "evil.md"
 

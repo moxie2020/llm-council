@@ -75,8 +75,18 @@ KNOWLEDGE_DB_PATH = os.getenv("KNOWLEDGE_DB_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(DATA_DIR)), "knowledge.db"
 )
 
-# Largest document accepted for import (bytes)
-MAX_DOCUMENT_BYTES = int(os.getenv("MAX_DOCUMENT_BYTES", str(2 * 1024 * 1024)))
+# Largest document accepted for import (bytes). Uploads are streamed to disk
+# in small chunks, so this bounds disk use, not memory.
+MAX_DOCUMENT_BYTES = int(os.getenv("MAX_DOCUMENT_BYTES", str(100 * 1024 * 1024)))
+
+# An import is refused if it would leave less than this much free space on
+# the data disk (protects the conversation, settings and spending files).
+MIN_FREE_DISK_BYTES = int(os.getenv("MIN_FREE_DISK_BYTES", str(128 * 1024 * 1024)))
+
+# JSON files up to this size are fully parsed to check they are valid JSON
+# and split per message for search. Larger JSON files are still stored
+# verbatim but are searched as plain text and marked as not validated.
+MAX_JSON_PARSE_BYTES = int(os.getenv("MAX_JSON_PARSE_BYTES", str(16 * 1024 * 1024)))
 
 # --- Access control -------------------------------------------------------
 

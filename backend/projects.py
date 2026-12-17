@@ -11,18 +11,23 @@ Originals are never rewritten: a changed upload becomes a new version and
 earlier versions stay readable. Nothing here generates or stores summaries.
 """
 
+import codecs
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional, Union
 
-from .config import MAX_DOCUMENT_BYTES, PROJECTS_DIR
+from . import config
+from .config import PROJECTS_DIR
+from .durable import atomic_write_json, fsync_dir
 
 ALLOWED_EXTENSIONS = {".md": "markdown", ".markdown": "markdown", ".txt": "text", ".json": "json"}
 
@@ -66,11 +71,7 @@ def _dir(project_id: str) -> Path:
 
 
 def _write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    atomic_write_json(str(path), data)
 
 
 def _read_json(path: Path, default: Any = None) -> Any:
@@ -192,74 +193,242 @@ def read_version(project_id: str, document_id: str, version: Optional[int] = Non
         return f.read()
 
 
-def validate_upload(filename: str, data: bytes) -> str:
-    """Return the decoded text, or raise ProjectError. The bytes are stored unchanged."""
-    kind = document_kind(filename)
-    if kind is None:
+class StorageFull(ProjectError):
+    """The data disk is too full to accept this import safely."""
+
+
+CHUNK = 1024 * 1024
+
+
+def _check_name(filename: str) -> str:
+    filename = os.path.basename((filename or "").replace("\\", "/")).strip()[:200]
+    if not filename:
+        raise ProjectError("A file name is required.")
+    if document_kind(filename) is None:
         raise ProjectError("Only Markdown (.md), text (.txt) and JSON (.json) files can be imported.")
-    if not data:
-        raise ProjectError(f"{filename} is empty.")
-    if len(data) > MAX_DOCUMENT_BYTES:
-        raise ProjectError(f"{filename} is larger than the {MAX_DOCUMENT_BYTES // 1024:,} KB import limit.")
+    return filename
+
+
+def _check_space(expected_bytes: int) -> None:
+    root = Path(PROJECTS_DIR)
+    root.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(root).free
+    if free - expected_bytes < config.MIN_FREE_DISK_BYTES:
+        raise StorageFull(
+            f"Not enough free space on the data disk ({free // (1024 * 1024):,} MB free; "
+            f"{config.MIN_FREE_DISK_BYTES // (1024 * 1024):,} MB is kept in reserve). "
+            "Increase the disk size in Render or remove old document versions."
+        )
+
+
+def _receive(filename: str, stream: BinaryIO, expected_bytes: Optional[int]) -> Dict[str, Any]:
+    """
+    Copy an upload to a temporary file on the data disk in 1 MB chunks,
+    hashing it and checking it is UTF-8 on the way. Memory use does not
+    depend on the file size. Returns {'path', 'size', 'sha256', 'lines', 'json_validated'}.
+    """
+    limit = config.MAX_DOCUMENT_BYTES
+    if expected_bytes is not None and expected_bytes > limit:
+        raise ProjectError(f"{filename} is larger than the {limit // (1024 * 1024):,} MB import limit.")
+    _check_space(expected_bytes if expected_bytes is not None else limit)
+    incoming = Path(PROJECTS_DIR) / ".incoming"
+    incoming.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=incoming, prefix="upload-")
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    size = lines = 0
+    last = b""
     try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise ProjectError(f"{filename} is not UTF-8 text.")
-    if kind == "json":
-        try:
-            json.loads(text)
-        except ValueError as e:
-            raise ProjectError(f"{filename} is not valid JSON ({e}).")
-    return text
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = stream.read(CHUNK)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise ProjectError(f"{filename} is larger than the {limit // (1024 * 1024):,} MB import limit.")
+                try:
+                    decoder.decode(chunk)
+                except UnicodeDecodeError:
+                    raise ProjectError(f"{filename} is not UTF-8 text.")
+                digest.update(chunk)
+                lines += chunk.count(b"\n")
+                last = chunk[-1:]
+                out.write(chunk)
+            try:
+                decoder.decode(b"", final=True)
+            except UnicodeDecodeError:
+                raise ProjectError(f"{filename} is not UTF-8 text.")
+            out.flush()
+            os.fsync(out.fileno())
+        if size == 0:
+            raise ProjectError(f"{filename} is empty.")
+        json_validated = None
+        if document_kind(filename) == "json":
+            if size <= config.MAX_JSON_PARSE_BYTES:
+                try:
+                    with open(tmp, encoding="utf-8-sig") as f:
+                        json.load(f)
+                except ValueError as e:
+                    raise ProjectError(f"{filename} is not valid JSON ({e}).")
+                json_validated = True
+            else:
+                json_validated = False  # stored verbatim; searched as text
+        return {"path": tmp, "size": size, "sha256": digest.hexdigest(),
+                "lines": lines + (0 if last == b"\n" else 1), "json_validated": json_validated}
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def validate_upload(filename: str, data: bytes) -> str:
+    """Return the decoded text, or raise ProjectError (small in-memory uploads only)."""
+    filename = _check_name(filename)
+    received = _receive(filename, io.BytesIO(data), len(data))
+    os.unlink(received["path"])
+    return data.decode("utf-8-sig")
 
 
 def import_document(
     project_id: str,
     filename: str,
-    data: bytes,
+    data: Union[bytes, BinaryIO],
     source_modified_at: Optional[str] = None,
     note: str = "",
+    expected_bytes: Optional[int] = None,
+    origin: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Store an upload verbatim. A file whose name matches an existing document
     becomes its next version; an identical re-upload is recognised and not
-    duplicated. Returns {'document', 'version', 'status': created|new_version|unchanged}.
+    duplicated. `data` may be bytes or a binary stream (streamed in chunks).
+    `origin` records where the bytes came from: {'type': 'upload'} today;
+    a future read-only Google Drive sync would pass
+    {'type': 'google_drive', 'file_id', 'revision_id', 'modified_time', 'web_link'}.
+    Returns {'document', 'version', 'status': created|new_version|unchanged}.
     """
     if get_project(project_id) is None:
         raise ProjectError("Project not found")
-    filename = os.path.basename(filename.replace("\\", "/")).strip()[:200]
-    if not filename:
-        raise ProjectError("A file name is required.")
-    validate_upload(filename, data)
-    digest = hashlib.sha256(data).hexdigest()
-    with _lock:
-        existing = next((d for d in list_documents(project_id) if d["filename"] == filename), None)
-        now = _now()
-        if existing and existing["versions"][-1]["sha256"] == digest:
-            return {"document": existing, "version": existing["versions"][-1]["version"], "status": "unchanged"}
-        meta = existing or {
-            "id": str(uuid.uuid4()),
-            "filename": filename,
-            "kind": document_kind(filename),
-            "created_at": now,
-            "versions": [],
-        }
-        number = (meta["versions"][-1]["version"] + 1) if meta["versions"] else 1
-        folder = _doc_dir(project_id, meta["id"])
-        folder.mkdir(parents=True, exist_ok=True)
-        with open(folder / f"v{number}", "wb") as f:
-            f.write(data)
-        meta["versions"].append({
-            "version": number,
-            "sha256": digest,
-            "size": len(data),
-            "uploaded_at": now,
-            "source_modified_at": source_modified_at,
-            "note": note,
-        })
-        meta["updated_at"] = now
-        _write_json(folder / "meta.json", meta)
-        return {"document": meta, "version": number, "status": "new_version" if existing else "created"}
+    filename = _check_name(filename)
+    if isinstance(data, (bytes, bytearray)):
+        expected_bytes, data = len(data), io.BytesIO(bytes(data))
+    received = _receive(filename, data, expected_bytes)
+    try:
+        with _lock:
+            existing = next((d for d in list_documents(project_id) if d["filename"] == filename), None)
+            now = _now()
+            if existing and existing["versions"][-1]["sha256"] == received["sha256"]:
+                return {"document": existing, "version": existing["versions"][-1]["version"], "status": "unchanged"}
+            meta = existing or {
+                "id": str(uuid.uuid4()),
+                "filename": filename,
+                "kind": document_kind(filename),
+                "created_at": now,
+                "versions": [],
+            }
+            number = (meta["versions"][-1]["version"] + 1) if meta["versions"] else 1
+            folder = _doc_dir(project_id, meta["id"])
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"v{number}"
+            if target.exists():  # never overwrite an original
+                raise ProjectError("A version with that number already exists; nothing was changed.")
+            os.replace(received["path"], target)
+            os.chmod(target, 0o444)  # originals are read-only once stored
+            fsync_dir(str(folder))
+            version = {
+                "version": number,
+                "sha256": received["sha256"],
+                "size": received["size"],
+                "lines": received["lines"],
+                "uploaded_at": now,
+                "source_modified_at": source_modified_at,
+                "note": note,
+                "origin": origin or {"type": "upload"},
+            }
+            if received["json_validated"] is not None:
+                version["json_validated"] = received["json_validated"]
+            meta["versions"].append(version)
+            meta["updated_at"] = now
+            _write_json(folder / "meta.json", meta)
+            return {"document": meta, "version": number, "status": "new_version" if existing else "created"}
+    finally:
+        if os.path.exists(received["path"]):
+            os.unlink(received["path"])
+
+
+def clean_incoming() -> None:
+    """Remove partial uploads left by an interrupted request or restart."""
+    shutil.rmtree(Path(PROJECTS_DIR) / ".incoming", ignore_errors=True)
+
+
+def version_path(project_id: str, document_id: str, version: Optional[int] = None) -> Optional[Path]:
+    meta = get_document(project_id, document_id)
+    if meta is None:
+        return None
+    number = version or meta["versions"][-1]["version"]
+    if not any(v["version"] == number for v in meta["versions"]):
+        return None
+    return _doc_dir(project_id, document_id) / f"v{number}"
+
+
+def iter_lines(path: Path, max_piece: int = 256 * 1024):
+    """
+    Yield (line_number, text) for a stored version without loading it whole.
+    Line endings are kept exactly. A very long line is yielded in pieces
+    that share its line number.
+    """
+    line_no = 1
+    first = True
+    with open(path, "rb") as f:
+        while True:
+            raw = f.readline(max_piece)
+            if not raw:
+                break
+            if first:
+                raw = raw[3:] if raw.startswith(codecs.BOM_UTF8) else raw
+                first = False
+            # A piece may end inside a multi-byte character; complete it
+            while True:
+                try:
+                    text = raw.decode("utf-8")
+                    break
+                except UnicodeDecodeError as e:
+                    if e.start < len(raw) - 3:
+                        raise
+                    more = f.read(1)
+                    if not more:
+                        raise
+                    raw += more
+            yield line_no, text
+            if text.endswith("\n"):
+                line_no += 1
+
+
+def read_lines(project_id: str, document_id: str, version: Optional[int], start_line: int, max_lines: int,
+               max_chars: int = 2_000_000) -> Optional[Dict[str, Any]]:
+    """A window of a stored version's exact text, by line number."""
+    path = version_path(project_id, document_id, version)
+    if path is None:
+        return None
+    parts, end_line, chars, more, truncated = [], start_line - 1, 0, False, []
+    for line_no, text in iter_lines(path):
+        if line_no < start_line:
+            continue
+        if line_no != end_line:  # a new line starts here: the only place a window may end
+            if line_no >= start_line + max_lines or (chars >= max_chars and parts):
+                more = True
+                break
+            end_line = line_no
+        elif chars >= max_chars:
+            # One line longer than the window: show its start, say so, skip the rest
+            if not truncated or truncated[-1] != line_no:
+                truncated.append(line_no)
+            continue
+        parts.append(text)
+        chars += len(text)
+    return {"text": "".join(parts), "start_line": start_line, "end_line": end_line, "more": more,
+            "truncated_lines": truncated}
 
 
 def delete_document(project_id: str, document_id: str) -> bool:

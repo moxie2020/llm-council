@@ -257,7 +257,7 @@ export default function ChatInterface({
 
         {conversation.active_run && !isLoading && (
           <div className="notice notice-warning stage-notice" role="status">
-            A council run for this conversation is still in progress on the server.{' '}
+            A council run for this conversation is still in progress on the server. This page checks for the result automatically.{' '}
             <button className="link-btn" onClick={onRefresh}>Refresh</button>
           </div>
         )}

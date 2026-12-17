@@ -95,13 +95,20 @@ def estimate_tokens(text: str) -> int:
     """
     Conservative token estimate without a tokenizer.
 
-    English averages ~4 characters per token; we assume 3, and count every
-    non-ASCII character as at least one extra token (CJK, emoji, accents).
+    English averages ~4 characters per token; we assume 3. Non-ASCII text
+    (CJK, emoji, accents) is counted at one token per UTF-8 byte, which no
+    byte-level tokenizer can exceed: an emoji is up to 4 tokens, not 1.
     """
     if not text:
         return 0
-    non_ascii = sum(1 for ch in text if ord(ch) > 127)
-    return math.ceil(len(text) / 3) + non_ascii
+    ascii_chars = non_ascii_bytes = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 128:
+            ascii_chars += 1
+        else:
+            non_ascii_bytes += 2 if code < 0x800 else 3 if code < 0x10000 else 4
+    return math.ceil(ascii_chars / 3) + non_ascii_bytes
 
 
 def price_for(model_id: str) -> Dict[str, float]:
@@ -646,11 +653,13 @@ class RunTracker:
             finally:
                 conn.close()
 
-        # Return unused budget so later stages can use it
+        # Return unused budget so later stages can use it. A call that cost
+        # more than its bound uses up the excess too, so the run as a whole
+        # stays within its reservation (later calls are refused instead).
         if status == "rejected":
             counted = 0.0
         elif status == "ok" and cost is not None:
-            counted = min(cost, call.bound)
+            counted = cost
         else:
             counted = call.bound
         with self._lock:

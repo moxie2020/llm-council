@@ -72,15 +72,28 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
 
 **`projects.py`** / **`knowledge.py`** / **`export.py`** - Project workspaces (Part 5)
-- `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes). Same filename -> new version; identical sha256 -> `unchanged`. Only .md/.markdown/.txt/.json, UTF-8, <= `MAX_DOCUMENT_BYTES`
+- `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes, read-only). Same filename -> new version; identical sha256 -> `unchanged`. Only .md/.markdown/.txt/.json, UTF-8, <= `MAX_DOCUMENT_BYTES` (100 MB)
+- Uploads stream in 1 MB chunks into `PROJECTS_DIR/.incoming` (hash, incremental UTF-8 check, line count; never whole in memory), refused if free space would drop below `MIN_FREE_DISK_BYTES` (`StorageFull` -> 507). JSON is parsed only up to `MAX_JSON_PARSE_BYTES`; larger JSON is stored with `json_validated: false` and indexed as text. Version meta has `lines` and `origin` (`{"type": "upload"}`; reserved for a future read-only Google Drive sync: `google_drive`, file_id, revision_id, modified_time, web_link)
+- `iter_lines`/`read_lines`: windows of exact text by line number (the viewer pages 1,000 lines; an over-long line is cut and listed in `truncated_lines`)
+- Exports (`export.write_project_json/markdown`) stream documents from disk into a temp file under the data root, then `FileResponse`
 - Entry kinds: decision, recommendation, hypothesis, rejected, question. `add_entry` enforces: AI author only recommendation/hypothesis/question; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
 - `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25. `build_context()` = instructions + labelled `[S#]` excerpts + rules
 - Context injection: `run_context.current_project_text` set in `_tracked`; `openrouter.query_model` merges it into the system message via `with_project_context` BEFORE `begin_call` (so per-call bounds include it), for every stage except `title`. `_Plan(project_text)` adds the same tokens to every non-title estimate item. Context is computed once per run (`_project_context`) for estimate + run, stored as `context` (sources, not text) on the message / round
 - Rounds exclude the current conversation from retrieval; question runs don't
 - `export.py`: conversation markdown/json, project json bundle (all document versions verbatim) and markdown; text reproduced exactly (fences sized to content)
 
+**`durable.py`** / **`backup.py`** - Data safety (Part 6)
+- `durable.atomic_write_json/bytes`: unique temp file in the same dir, fsync, `os.replace`, fsync dir. All JSON stores use it; `storage` serialises read-modify-write with an RLock
+- `backup.startup_checks()` (first thing in `lifespan`): `REQUIRE_PERSISTENT_DISK` -> refuse to start unless the data root is a mount point; apply a queued restore; snapshot all data into `BACKUP_DIR` when `APP_VERSION` (`RENDER_GIT_COMMIT`, else a hash of `backend/*.py`) differs from the `.council-data.json` marker
+- Snapshots hard-link original document versions (mode 0444, detected by mode bits not `os.access`, which is always true for root), copy JSON, use the SQLite backup API for `spending.db`; newest `BACKUP_KEEP` automatic ones kept, `before-restore-*` never pruned
+- `build_archive()`: zip + `manifest.json` of SHA-256s (no knowledge.db: derived). `verify_archive()` checks paths (allow-list, no traversal), hashes, size (`MAX_RESTORE_BYTES`), data format. Restores are queued (`stage_restore`) and applied at the next start; `_swap_in` moves current data into `backups/*-before-restore-*` (nothing deleted) and drops the search index
+- CLI: `python -m backend.backup list|snapshot|archive|restore-snapshot NAME|restore-archive PATH`
+
 **`main.py`**
-- `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`
+- `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
+- Login lockout keys on `auth.client_ip()` (the rightmost `TRUSTED_PROXY_HOPS` entry of X-Forwarded-For: uvicorn with `--forwarded-allow-ips='*'` would give the client-forgeable leftmost one) plus a global failure limit
+- `/api/health` also probes that the data disk is writable (503 otherwise)
+- Backups API: `GET /api/backups`, `POST /api/backups/snapshot`, `GET /api/backups/download`, `POST /api/backups/restore {name}`, `POST /api/backups/restore-upload` (zip, verified now, applied at restart), `DELETE /api/backups/restore`
 - Health check is `/api/health` (not `/`); `/` serves the built SPA from `frontend/dist` when it exists
 - Admin API: `GET /api/settings`, `POST/PUT/DELETE /api/configs[/{id}]`, `POST /api/configs/{id}/activate`, `PUT /api/settings/ui`, `GET /api/models`, `POST /api/models/validate`
 - Before every council run `_prepare_council()` validates the active config against the catalog; any missing model -> HTTP 409 `model_unavailable`, nothing stored. Catalog unreachable -> no cost bound -> HTTP 503 `no_cost_bound`
@@ -205,7 +218,9 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 1. **Module Import Errors**: Always run backend as `python -m backend.main` from project root, not from backend directory
 2. **CORS Issues**: Frontend must match allowed origins in `main.py` CORS middleware
 3. **Ranking Parse Failures**: If models don't follow format, fallback regex extracts any "Response X" patterns in order
-4. **Missing Metadata**: Metadata is ephemeral (not persisted), only available in API responses
+4. **Missing Metadata**: Messages saved before metadata was persisted lack it
+5. **Restore while running**: never swap data under a running server; queue it (`stage_restore`) and restart
+6. **Tests and root**: tests run as root in CI containers, so permission checks must use mode bits
 
 ## Future Enhancement Ideas
 
@@ -216,6 +231,8 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 - Support for reasoning models (o1, etc.) with special handling
 
 ## Testing Notes
+
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups).
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 

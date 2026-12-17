@@ -232,20 +232,42 @@ function Overview({ project, onChanged, onNewConversation, onOpenConversation, o
   );
 }
 
+const PAGE_LINES = 1000;
+
 function DocumentViewer({ projectId, doc, onClose }) {
   const [version, setVersion] = useState(doc.versions.at(-1).version);
+  const [start, setStart] = useState(1);
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
     let live = true;
-    api.getDocument(projectId, doc.id, version)
+    // Large archives are read a window of lines at a time, never whole
+    api.getDocument(projectId, doc.id, version, start, PAGE_LINES)
       .then((d) => live && setData(d))
       .catch((e) => live && setError(e.message));
     return () => { live = false; };
-  }, [projectId, doc.id, version]);
+  }, [projectId, doc.id, version, start]);
 
+  const go = (nextVersion, nextStart) => {
+    setData(null);
+    setError(null);
+    setVersion(nextVersion);
+    setStart(nextStart);
+  };
   const meta = doc.versions.find((v) => v.version === version);
+  const lines = data ? data.text.replace(/\n$/, '').split('\n') : [];
+  const total = data?.total_lines;
+  const pager = data && (start > 1 || data.more) && (
+    <div className="doc-pager">
+      <button className="btn" disabled={start <= 1} onClick={() => go(version, Math.max(1, start - PAGE_LINES))}>Previous</button>
+      <span className="settings-hint">
+        Lines {data.start_line.toLocaleString()}–{data.end_line.toLocaleString()}
+        {total ? ` of ${total.toLocaleString()}` : ''}
+      </span>
+      <button className="btn" disabled={!data.more} onClick={() => go(version, data.end_line + 1)}>Next</button>
+    </div>
+  );
   return (
     <div className="doc-viewer">
       <div className="button-row">
@@ -256,7 +278,7 @@ function DocumentViewer({ projectId, doc, onClose }) {
       {doc.versions.length > 1 && (
         <label className="form-field">
           <span className="form-label">Version</span>
-          <select className="field" value={version} onChange={(e) => { setData(null); setVersion(Number(e.target.value)); }}>
+          <select className="field" value={version} onChange={(e) => go(Number(e.target.value), 1)}>
             {[...doc.versions].reverse().map((v) => (
               <option key={v.version} value={v.version}>v{v.version} · imported {formatDate(v.uploaded_at, true)}</option>
             ))}
@@ -271,11 +293,18 @@ function DocumentViewer({ projectId, doc, onClose }) {
       </p>
       <p className="settings-hint">Shown exactly as imported, with line numbers for reference.</p>
       {error && <div className="notice notice-error">{error}</div>}
+      {data?.truncated_lines?.length > 0 && (
+        <div className="notice notice-warning">
+          Line {data.truncated_lines.join(', ')} is too long to show in full here. Download the original to see all of it.
+        </div>
+      )}
+      {pager}
       {data ? (
-        <ol className="verbatim verbatim-lines">
-          {data.text.split('\n').map((line, i) => <li key={i}>{line || '\u00a0'}</li>)}
+        <ol className="verbatim verbatim-lines" start={data.start_line}>
+          {lines.map((line, i) => <li key={data.start_line + i}>{line || '\u00a0'}</li>)}
         </ol>
       ) : !error && <p className="settings-muted">Loading…</p>}
+      {pager}
     </div>
   );
 }

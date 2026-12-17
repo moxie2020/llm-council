@@ -7,6 +7,7 @@ is active and is used for every new council run.
 
 import json
 import os
+import shutil
 import threading
 import uuid
 from datetime import datetime
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import SETTINGS_PATH, COUNCIL_MODELS, CHAIRMAN_MODEL
+from .durable import atomic_write_json
 
 REASONING_EFFORTS = ("low", "medium", "high")
 THEMES = ("system", "light", "dark")
@@ -113,11 +115,7 @@ def _seed() -> Dict[str, Any]:
 
 
 def _write(settings: Dict[str, Any]) -> None:
-    Path(SETTINGS_PATH).parent.mkdir(parents=True, exist_ok=True)
-    tmp = f"{SETTINGS_PATH}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(settings, f, indent=2)
-    os.replace(tmp, SETTINGS_PATH)
+    atomic_write_json(SETTINGS_PATH, settings)
 
 
 def load() -> Dict[str, Any]:
@@ -136,7 +134,12 @@ def load() -> Dict[str, Any]:
         for config in settings.get("configs") or []:
             config.setdefault("perspectives", {})
         if not settings.get("configs"):
-            settings = _seed()
+            # Repair without discarding anything: keep a copy of the file as it
+            # was, then add the seed council alongside the existing settings.
+            shutil.copy2(SETTINGS_PATH, f"{SETTINGS_PATH}.{datetime.utcnow().strftime('%Y%m%dT%H%M%S')}.bak")
+            seed = _seed()
+            settings["configs"] = seed["configs"]
+            settings["active_config_id"] = seed["active_config_id"]
             _write(settings)
         return settings
 

@@ -242,8 +242,47 @@ export const api = {
     return data;
   },
 
-  getDocument(projectId, documentId, version) {
-    return request(`/api/projects/${projectId}/documents/${documentId}${version ? `?version=${version}` : ''}`);
+  getBackups() {
+    return request('/api/backups');
+  },
+
+  createSnapshot() {
+    return request('/api/backups/snapshot', { method: 'POST' });
+  },
+
+  backupDownloadUrl() {
+    return `${API_BASE}/api/backups/download`;
+  },
+
+  queueSnapshotRestore(name) {
+    return request('/api/backups/restore', { method: 'POST', body: { name } });
+  },
+
+  cancelRestore() {
+    return request('/api/backups/restore', { method: 'DELETE' });
+  },
+
+  async queueArchiveRestore(file) {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    const response = await apiFetch(`${API_BASE}/api/backups/restore-upload`, { method: 'POST', body: form });
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // non-JSON body
+    }
+    if (!response.ok) {
+      const detail = data?.detail;
+      throw new Error(typeof detail === 'string' ? detail : `Upload failed (${response.status})`);
+    }
+    return data;
+  },
+
+  getDocument(projectId, documentId, version, startLine = 1, maxLines = 1000) {
+    const params = new URLSearchParams({ start_line: String(startLine), max_lines: String(maxLines) });
+    if (version) params.set('version', String(version));
+    return request(`/api/projects/${projectId}/documents/${documentId}?${params}`);
   },
 
   documentDownloadUrl(projectId, documentId, version) {

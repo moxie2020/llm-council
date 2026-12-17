@@ -352,3 +352,20 @@
   font-size: 14px;
   box-shadow: var(--shadow);
 }
+
+.doc-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.doc-pager .btn {
+  flex-shrink: 0;
+  min-width: 96px;
+}
+
+.doc-pager .settings-hint {
+  text-align: center;
+  margin: 0;
+}

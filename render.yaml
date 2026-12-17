@@ -26,12 +26,28 @@ services:
         value: "30"
       - key: DATA_DIR
         value: /var/data/conversations
+      # Refuse to start if /var/data is not the mounted disk, so data is
+      # never written to temporary storage that a redeploy would erase.
+      - key: REQUIRE_PERSISTENT_DISK
+        value: "true"
+      # Largest document that can be imported (bytes). 100 MB.
+      - key: MAX_DOCUMENT_BYTES
+        value: "104857600"
+      # Imports and snapshots are refused if they would leave less free space.
+      - key: MIN_FREE_DISK_BYTES
+        value: "134217728"
+      # Automatic snapshots kept on the disk (one is taken before each new version runs).
+      - key: BACKUP_KEEP
+        value: "5"
       # The council is managed in the app's Settings tab. These optional
       # variables only seed the first saved council (comma-separated IDs).
       # - key: COUNCIL_MODELS
       #   value: openai/gpt-6.3-astra,anthropic/claude-opus-5.5,google/gemini-4-argon
       # - key: CHAIRMAN_MODEL
       #   value: openai/gpt-6.3-astra
+    # Holds conversations, settings, spending records, original documents
+    # and snapshots. A disk can be enlarged later in the dashboard (never
+    # shrunk); enlarge it before importing large archives.
     disk:
       name: council-data
       mountPath: /var/data
