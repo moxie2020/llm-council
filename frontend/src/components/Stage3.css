@@ -115,3 +115,23 @@
 .final-text h3:first-child {
   margin-top: 4px;
 }
+
+.identity-key {
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.identity-key-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.identity-key ul {
+  margin: 0;
+  padding-left: 18px;
+}

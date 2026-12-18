@@ -84,6 +84,7 @@ export function Rounds({ message, costs, onRequestRound, busy, error, canRequest
             finalResponse={round.synthesis}
             title="Updated chairman synthesis"
             defaultOpen
+            labelToModel={message.metadata?.label_to_model}
             onSave={onSave && ((r) => onSave({ type: 'round_synthesis', round: round.number }, r, `Round ${round.number} synthesis`))}
           />
           <CostSummary cost={costOf(round.run_id)} />

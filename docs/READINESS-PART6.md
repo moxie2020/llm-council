@@ -61,7 +61,7 @@ Status: **Fixed** (with a regression test), **Mitigated** (risk reduced, some re
 | M7 | On Android, a dropped stream (screen off, app switch, network change) needed a manual refresh. | Fixed: the page polls while a run is active and refreshes on return to the tab or reconnect. The run itself already continued on the server. |
 | M8 | The health check did not cover storage. | Fixed: `/api/health` returns 503 if the data disk is not writable. |
 | M9 | No automated verification. | Fixed: GitHub Actions workflow (below). |
-| M10 | **Chairman neutrality.** The chairman sees which model wrote each response and each evaluation (inherited from the original design). When the chairman is also a member (the current default), it can recognise its own answer, a known self-preference risk. | **Open: owner decision.** This changes the council method, so it was not changed. Recommended: hide model names from the chairman (labels only). It is a small change. |
+| M10 | **Chairman neutrality.** The chairman saw which model wrote each response and each evaluation (inherited from the original design). When the chairman is also a member (the current default), it could recognise its own answer, a known self-preference risk. | **Fixed (owner decision).** No deliberation prompt names a model: evaluations are numbered, and the chairman is told identities are withheld and that it may be a member. Members are asked not to state their identity. Identities stay stored, and an identity key is shown to the owner after deliberation. Residual: a model may still recognise its own writing style. |
 
 ### Low
 
@@ -70,10 +70,10 @@ Status: **Fixed** (with a regression test), **Mitigated** (risk reduced, some re
 | L1 | One corrupt conversation file hid the whole history list. | Fixed: it is skipped and logged. |
 | L2 | Sign-out deletes the cookie but cannot revoke a copied token (stateless sessions). | Open. Rotate `SESSION_SECRET` to sign out everywhere. |
 | L3 | SQLite calls in the spending and search code run on the event loop. | Open. Fine for one owner; revisit only if latency is seen. |
-| L4 | Earlier AI answers in a project are retrieved with their model names, including into stage 2 prompts. | Open, documented. |
+| L4 | Earlier AI answers in a project were retrieved with their model names, including into stage 2 prompts. | Fixed with M10: excerpts sent to models say "a council member" or "the chairman"; the owner's source list keeps the model names. |
 | L5 | The reasoning-token bound relies on providers honouring `max_tokens`. | Mitigated: overruns are now deducted (M2), and real costs come from the provider. |
 | L6 | Snapshots live on the same disk as the data. | Open, documented: download a full backup regularly and keep it off Render. |
-| L7 | The 1 GB disk is small for archives. | Open, owner decision: enlarge in the dashboard (costs money). |
+| L7 | The 1 GB disk was small for archives. | Fixed (owner decision): the Blueprint now creates a 10 GB disk (about $2.50 a month). |
 | L8 | `TRUSTED_PROXY_HOPS=1` assumes Render adds exactly one `X-Forwarded-For` hop. | Unverified. If wrong, it fails safe: more lockout, not less, plus the global limit. |
 | L9 | A search-index schema change rebuilds the index at startup; this deploy bumps the schema. With a near-full disk of archives, startup could take minutes. | Open. Empty on first deploy; measured at ~20 s per 90 MB. |
 
@@ -91,6 +91,7 @@ Status: **Fixed** (with a regression test), **Mitigated** (risk reduced, some re
 - `docker-entrypoint.sh`: temp files on the data disk.
 - `render.yaml`: `REQUIRE_PERSISTENT_DISK`, size and space limits, `BACKUP_KEEP`.
 - New: `.github/workflows/ci.yml`, `scripts/container-smoke.sh`, `tests/test_audit.py` (26 regression tests).
+- Finalisation (owner decisions): anonymous deliberation in `backend/council.py` and `backend/knowledge.py`, identity key in `Stage3.jsx`, 10 GB disk in `render.yaml`, `tests/test_anonymity.py` (8 tests).
 
 ## Areas reviewed with no new defect found
 
@@ -150,10 +151,10 @@ Prices are as last known and **not verified live**; check render.com/pricing and
 | Item | Estimate | Notes |
 |---|---|---|
 | Render Starter web service | ~US$7 / month | Smallest instance that supports a disk |
-| Render persistent disk | ~US$0.25 / GB / month | 1 GB in the Blueprint ≈ $0.25. 10 GB ≈ $2.50. Disks can grow, not shrink. |
+| Render persistent disk | ~US$0.25 / GB / month | 10 GB in the Blueprint ≈ $2.50. Disks can grow, not shrink. |
 | OpenRouter usage | Pay per use | Capped by the app: defaults $5/day, $25/month; confirmation above $1 per run |
 | GitHub Actions | $0 | Public repository: standard runners are free |
-| **Baseline total** | **~US$7.25 / month + model usage** | |
+| **Baseline total** | **~US$9.50 / month + model usage** | |
 
 ## Exact environment variables
 
@@ -202,7 +203,7 @@ All steps work in Chrome on the Galaxy S24+.
 4. **Render.**
    1. dashboard.render.com → **New → Blueprint** → connect GitHub → choose `moxie2020/llm-council` (branch `master`).
    2. Enter `OPENROUTER_API_KEY` and `COUNCIL_PASSWORD` when asked.
-   3. Check that the plan shows **Starter** and the disk shows **1 GB** (or enlarge it now if you will import large archives).
+   3. Check that the plan shows **Starter** and the disk shows **10 GB**.
    4. Tap **Apply**.
 5. **Wait for "Live"** (first build takes a few minutes). If it fails with "not a mounted disk", the disk is missing: check the service's **Disks** page.
 6. **Sign in** at the `…onrender.com` URL. Chrome menu **⋮ → Add to Home screen**.
@@ -232,12 +233,29 @@ All steps work in Chrome on the Galaxy S24+.
 - Long-run behaviour: many months of data, an index rebuild over a full disk, many snapshots.
 - Pricing figures.
 
+## Finalisation (owner decisions, 2026-12-18)
+
+1. **Anonymous deliberation throughout.**
+   - No prompt to an evaluator, the chairman (stage 3 and round syntheses) or a round member names a model.
+   - Evaluations are numbered. The chairman is told identities are withheld and that it may be one of the members.
+   - Members are asked not to state their own identity.
+   - Earlier AI output retrieved from a project is attributed to "a council member" or "the chairman".
+   - Identities remain in the stored results and `metadata.label_to_model`. After deliberation the owner sees them in the Stage 2 tabs, the dissent record and a new identity key under each synthesis.
+   - Residual risk: a model may recognise its own writing style, and an answer could still name its author despite the instruction. Stored answers are never edited.
+2. **10 GB persistent disk** in `render.yaml` (about $2.50 a month).
+3. **Regression tests** in `tests/test_anonymity.py`. They check every chairman, evaluator and round prompt of mocked council and extended runs for model IDs, model names and provider names, as well as the prompt builders, the member rule and anonymous project context. They also check that identities are preserved for the owner. Seven of the eight fail against the previous code; the eighth checks owner-side identities, which did not change.
+4. **Checks rerun:**
+   - Simulated: `uv run pytest` 129 passed.
+   - Local: frontend lint and build; the container smoke test passed 12/12 on a fresh local build; a phone-sized Chromium check of the identity key.
+   - GitHub Actions on the pushed commit: recorded in the PR description.
+5. **Monitoring stopped:** the PR activity subscription was removed and the scheduled check-in deleted.
+
 ## Recommendation
 
 **GO**, for an owner-only first deployment on Render, on these conditions:
 
 1. The GitHub Actions run on this branch is green.
 2. The owner performs the first-day live checks and the backup/restore drill (steps 7–8) before importing real Joyride material.
-3. The owner decides on M10 (hide model names from the chairman) and on the disk size (L7).
+3. The two owner decisions (anonymous deliberation, 10 GB disk) are implemented; see the finalisation section above.
 
 It becomes **NO-GO** if CI fails, if the live checks show estimates exceeded by real costs, or if the backup drill does not restore the test conversation.

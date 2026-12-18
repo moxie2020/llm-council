@@ -3,7 +3,7 @@ import Collapsible from './Collapsible';
 import './Stage3.css';
 
 /** The chairman's structured synthesis. Advice only: the owner decides. */
-export default function Stage3({ finalResponse, defaultOpen = true, title = 'Stage 3: Chairman Synthesis', onSave }) {
+export default function Stage3({ finalResponse, defaultOpen = true, title = 'Stage 3: Chairman Synthesis', onSave, labelToModel }) {
   if (!finalResponse) {
     return null;
   }
@@ -23,6 +23,16 @@ export default function Stage3({ finalResponse, defaultOpen = true, title = 'Sta
         <div className="final-text markdown-content">
           <ReactMarkdown>{finalResponse.response}</ReactMarkdown>
         </div>
+        {labelToModel && Object.keys(labelToModel).length > 0 && (
+          <div className="identity-key">
+            <div className="identity-key-title">Identity key (withheld from the council during deliberation)</div>
+            <ul>
+              {Object.entries(labelToModel).map(([label, model]) => (
+                <li key={label}><strong>{label}</strong>: {model}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <p className="decision-note">
           This is the council’s advice, not a decision. Agreement among models is not proof, and evidence they
           cite may be unverified. You make the final call.

@@ -94,7 +94,7 @@ For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app no
 
 ## Modes and perspectives
 
-Each question can run as **Single** (one model), **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis) or **Extended** (council plus rebuttal and reconsideration rounds, each with its own approved estimate). Members can be given editable perspectives such as Financial analyst or Devil's advocate. Peer review stays anonymous and neutral. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
+Each question can run as **Single** (one model), **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis) or **Extended** (council plus rebuttal and reconsideration rounds, each with its own approved estimate). Members can be given editable perspectives such as Financial analyst or Devil's advocate. Deliberation is anonymous throughout: evaluators, the chairman and round members never see which model wrote what; you see the identities afterwards. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
 
 ## Projects
 

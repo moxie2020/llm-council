@@ -39,10 +39,11 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
   - Prompts models to evaluate and rank (with strict format requirements)
   - Returns tuple: (rankings_list, label_to_model_dict)
   - Each ranking includes both raw text and `parsed_ranking` list
+- **Anonymous deliberation (owner decision, Part 6)**: no prompt in stage 2, stage 3, rounds or round syntheses names a model. `_label_heading` has no model option; `_evaluations_block` numbers evaluations; the chairman prompt says identities are withheld and it may be a member; `MEMBER_RULES` asks members not to state their identity; `knowledge.reference(..., anonymous=True)` names roles in excerpts sent to models. Identities stay in stored results and `metadata.label_to_model`; the UI shows an identity key under each synthesis. Tests: `tests/test_anonymity.py`
 - `stage3_synthesize_final()`: Chairman writes the 8 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
 - `dissent_record()`: rank spread / first- and last-place votes per response, computed from the raw rankings so the chairman cannot smooth dissent away
 - `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4
-- Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model
+- Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model (nor does any later deliberation prompt)
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
 
@@ -204,7 +205,7 @@ All backend modules use relative imports (e.g., `from .config import ...`) not a
 
 ### Deployment
 - `Dockerfile` (multi-stage: Node builds the frontend, Python serves API + static files) and `render.yaml` Blueprint; see `DEPLOY.md`
-- Conversations persist on a Render disk at `/var/data` (`DATA_DIR=/var/data/conversations`)
+- Conversations persist on a 10 GB Render disk at `/var/data` (`DATA_DIR=/var/data/conversations`)
 - `storage.py` only accepts canonical UUID conversation IDs (prevents path traversal) and writes atomically
 
 ### Markdown Rendering
@@ -232,7 +233,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups).
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 

@@ -50,7 +50,8 @@ CHAIRMAN_SECTIONS = [
 MEMBER_RULES = """You are one member of an advisory council. Answer the question independently and on its merits.
 - Do not fabricate facts, figures, quotes, sources or citations. Only name a source if you are confident it exists, and say when a claim needs verification.
 - State the key assumptions your answer depends on.
-- The final decision belongs to the human owner; give advice, not orders."""
+- The final decision belongs to the human owner; give advice, not orders.
+- Do not say which AI model, product or company you are: the council's deliberation is anonymous."""
 
 
 def perspective_text(perspective: Optional[Dict[str, Any]]) -> str:
@@ -74,10 +75,9 @@ def response_labels(stage1_results: List[Dict[str, Any]]) -> Dict[str, str]:
     return {r["model"]: f"Response {chr(65 + i)}" for i, r in enumerate(stage1_results)}
 
 
-def _label_heading(label: str, result: Dict[str, Any], with_model: bool = False) -> str:
+def _label_heading(label: str, result: Dict[str, Any]) -> str:
+    """Anonymous heading: the label and, if assigned, the perspective. Never the model."""
     parts = []
-    if with_model:
-        parts.append(f"model {result['model']}")
     if result.get("perspective"):
         parts.append(f"perspective: {result['perspective']['name']}")
     return f"{label} ({', '.join(parts)})" if parts else label
@@ -137,16 +137,20 @@ Now provide your evaluation and ranking:"""
     return ranking_prompt, label_to_model
 
 
+# Model identities are withheld from every deliberation prompt (stage 2, the
+# chairman, rounds). They stay in the stored results and in metadata
+# (label_to_model) for the owner to inspect after deliberation.
+
 def _responses_block(stage1_results: List[Dict[str, Any]]) -> str:
     labels = response_labels(stage1_results)
     return "\n\n".join(
-        f"{_label_heading(labels[r['model']], r, with_model=True)}:\n{r['response']}" for r in stage1_results
+        f"{_label_heading(labels[r['model']], r)}:\n{r['response']}" for r in stage1_results
     )
 
 
 def _evaluations_block(stage2_results: List[Dict[str, Any]]) -> str:
     return "\n\n".join(
-        f"Evaluation by {r['model']}:\n{r['ranking']}" for r in stage2_results
+        f"Evaluation {i}:\n{r['ranking']}" for i, r in enumerate(stage2_results, start=1)
     ) or "(No peer evaluations were received.)"
 
 
@@ -155,7 +159,7 @@ def _rounds_block(stage1_results: List[Dict[str, Any]], rounds: List[Dict[str, A
     blocks = []
     for i, rnd in enumerate(rounds, start=1):
         entries = "\n\n".join(
-            f"Author of {labels.get(r['model'], r['model'])}:\n{r['response']}" for r in rnd["responses"]
+            f"Author of {labels.get(r['model'], 'an unlabelled response')}:\n{r['response']}" for r in rnd["responses"]
         ) or "(No responses.)"
         blocks.append(f"ROUND {i} ({rnd['kind'].upper()}):\n{entries}")
     return "\n\n".join(blocks)
@@ -195,6 +199,8 @@ YOUR PREVIOUS SYNTHESIS (before the latest round):
 Update the synthesis in light of the latest round. Say what changed and why. A member changing position is only meaningful if it was persuaded by an argument or evidence, not by the majority. Keep every disagreement that still stands."""
 
     return f"""You are the Chairman of an LLM Council. Several AI models answered the owner's question independently, then evaluated each other's anonymized answers. Give the owner an honest synthesis to support their decision. Do not decide for them and do not manufacture consensus.
+
+The deliberation is anonymous: you are not told which model wrote any answer or evaluation, and you may be one of the members. Judge every answer on its content alone. Do not guess at authorship or favour an answer because it resembles your own style.
 
 Original Question: {user_query}
 

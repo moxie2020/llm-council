@@ -46,9 +46,9 @@ services:
       # - key: CHAIRMAN_MODEL
       #   value: openai/gpt-6.3-astra
     # Holds conversations, settings, spending records, original documents
-    # and snapshots. A disk can be enlarged later in the dashboard (never
-    # shrunk); enlarge it before importing large archives.
+    # and snapshots. 10 GB (owner decision) leaves room for large archives.
+    # A disk can be enlarged later in the dashboard but never shrunk.
     disk:
       name: council-data
       mountPath: /var/data
-      sizeGB: 1
+      sizeGB: 10

@@ -112,7 +112,7 @@ export default function AssistantMessage({
       {/* Stage 3: chairman synthesis */}
       {msg.loading?.stage3 && <Loading text="Stage 3: chairman synthesis…" />}
       {deliberative && msg.stage3 && (
-        <Stage3 finalResponse={msg.stage3} defaultOpen onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
+        <Stage3 finalResponse={msg.stage3} defaultOpen labelToModel={msg.metadata?.label_to_model} onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
       )}
 
       {msg.error && (

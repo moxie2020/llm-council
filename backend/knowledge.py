@@ -443,8 +443,12 @@ def search(
     return results[:limit]
 
 
-def reference(result: Dict[str, Any]) -> str:
-    """Human-readable, traceable description of where a passage came from."""
+def reference(result: Dict[str, Any], anonymous: bool = False) -> str:
+    """
+    Human-readable, traceable description of where a passage came from.
+    anonymous=True (used in prompts sent to models) names roles instead of
+    models, so earlier AI output can't reveal council members' identities.
+    """
     ref = result["ref"]
     if result["source_type"] == "document":
         where = (f"lines {ref['line_start']}–{ref['line_end']}" if ref.get("line_start")
@@ -462,13 +466,19 @@ def reference(result: Dict[str, Any]) -> str:
     if result["source_type"] == "entry":
         who = "recorded by the owner" if ref["author"] == "owner" else "captured from AI output"
         src = ref.get("source") or {}
-        origin = f" ({src.get('label')} by {src.get('model')} in “{src.get('conversation_title')}”)" if src.get("model") else ""
+        if anonymous:
+            origin = f" ({src.get('label')} in “{src.get('conversation_title')}”)" if src.get("model") else ""
+        else:
+            origin = f" ({src.get('label')} by {src.get('model')} in “{src.get('conversation_title')}”)" if src.get("model") else ""
         status = f", status: {ref['status']}" if ref.get("kind") == "recommendation" and ref.get("status") else ""
         return f"{who} {ref['created_at'][:10]}{origin}{status}"
     part = ref["part"]
     what = {"question": "question", "stage1": "answer", "stage3": "chairman synthesis",
             "round_synthesis": f"round {part.get('round')} synthesis"}.get(part["type"], part["type"])
-    return f"“{ref['conversation_title']}” {ref['created_at'][:10]}, {what} by {ref['speaker']}"
+    speaker = ref["speaker"]
+    if anonymous and part["type"] != "question":
+        speaker = "the chairman" if part["type"] in ("stage3", "round_synthesis") else "a council member"
+    return f"“{ref['conversation_title']}” {ref['created_at'][:10]}, {what} by {speaker}"
 
 
 CONTEXT_RULES = """How to use the project material:
@@ -504,7 +514,7 @@ def build_context(
                     break
                 text = text[: budget - used].rsplit("\n", 1)[0] + "\n[…excerpt truncated]"
             label = f"S{len(sources) + 1}"
-            blocks.append(f"<<<[{label}] {r['label']} — {reference(r)} ({nonce})\n{text}\n>>>END {label} ({nonce})")
+            blocks.append(f"<<<[{label}] {r['label']} — {reference(r, anonymous=True)} ({nonce})\n{text}\n>>>END {label} ({nonce})")
             sources.append({"label": label, "class": r["label"], "source_type": r["source_type"],
                             "source_id": r["source_id"], "title": r["title"], "reference": reference(r), "ref": r["ref"]})
             used += len(text)
