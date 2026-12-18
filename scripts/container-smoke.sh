@@ -110,12 +110,17 @@ pass "full backup download contains conversations, settings, spending and docume
 
 # Without the disk, REQUIRE_PERSISTENT_DISK must stop the service starting
 docker run -d --name "$NAME-nodisk" -e COUNCIL_PASSWORD=x -e REQUIRE_PERSISTENT_DISK=true "$IMAGE" >/dev/null
-for _ in $(seq 1 30); do
-  [ "$(docker inspect -f '{{.State.Running}}' "$NAME-nodisk")" = false ] && break
-  sleep 1
-done
-[ "$(docker inspect -f '{{.State.Running}}' "$NAME-nodisk")" = false ] || fail "started without a persistent disk"
-docker logs "$NAME-nodisk" 2>&1 | grep -q "not a mounted disk" || fail "no clear refusal message"
+# Wait for the container to exit by itself (it must not keep serving)
+code="$(timeout 60 docker wait "$NAME-nodisk" || echo running)"
+nodisk_logs="$(docker logs "$NAME-nodisk" 2>&1 || true)"
+if [ "$code" = running ] || [ "$code" = 0 ]; then
+  echo "$nodisk_logs" | tail -20 >&2
+  fail "started without a persistent disk (exit: $code)"
+fi
+if ! echo "$nodisk_logs" | grep -q "not a mounted disk"; then
+  echo "$nodisk_logs" | tail -20 >&2
+  fail "no clear refusal message (exit code $code)"
+fi
 pass "refuses to start without the persistent disk"
 
 echo "All container checks passed."
