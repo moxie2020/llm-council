@@ -1,0 +1,471 @@
+"""Operating modes, perspectives, structured chairman, dissent record and extended rounds."""
+
+import json
+
+from backend import council, settings_store, spending
+from backend.config import TITLE_MODEL
+
+from conftest import PREFERRED, events_of, new_conversation, new_key, set_limits
+
+CHAIR = PREFERRED[0]
+SECTIONS = [title for title, _ in council.CHAIRMAN_SECTIONS]
+FULL_SYNTHESIS = "\n\n".join(f"## {t}\nText for {t}." for t in SECTIONS)
+
+
+def kind_of(body):
+    """Which step a mocked request belongs to, from its prompt."""
+    text = body["messages"][-1]["content"]
+    if "Title:" in text:
+        return "title"
+    if text.startswith("You are the Chairman"):
+        return "round_synthesis" if "DELIBERATION ROUNDS" in text else "stage3"
+    if text.startswith("You are evaluating"):
+        return "stage2"
+    if "REBUTTAL round" in text:
+        return "rebuttal"
+    if "RECONSIDERATION round" in text:
+        return "reconsideration"
+    return "stage1"
+
+
+def by_kind(provider, kind):
+    return [r for r in provider.requests if kind_of(r) == kind]
+
+
+def structured_chair(provider, chair_text=FULL_SYNTHESIS):
+    """Chairman returns the given text; evaluators rank A > B > C; members answer plainly."""
+    def respond(body):
+        k = kind_of(body)
+        if k in ("stage3", "round_synthesis"):
+            return chair_text
+        if k == "stage2":
+            return "Evaluation.\n\nFINAL RANKING:\n1. Response A\n2. Response B\n3. Response C"
+        if k == "reconsideration":
+            return "POSITION: CHANGED\nResponse B's cost argument persuaded me."
+        if k == "rebuttal":
+            return "I concede the pricing point but maintain the rest."
+        if k == "stage1":
+            return "An independent answer."  # no model names, so anonymity can be checked
+        return None
+    provider.responder = respond
+
+
+def send(client, conv_id, mode, content="Should we expand to a second city?", approve=None, single_model=None, key=None):
+    body = {"content": content, "idempotency_key": key or new_key(), "mode": mode}
+    if approve is not None:
+        body["approved_max_usd"] = approve
+    if single_model:
+        body["single_model"] = single_model
+    return client.post(f"/api/conversations/{conv_id}/message/stream", json=body)
+
+
+def estimate(client, conv_id, mode, single_model=None, content="Should we expand to a second city?"):
+    body = {"content": content, "mode": mode}
+    if single_model:
+        body["single_model"] = single_model
+    r = client.post(f"/api/conversations/{conv_id}/estimate", json=body)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def conversation(client, conv_id):
+    return client.get(f"/api/conversations/{conv_id}").json()
+
+
+def assistant(client, conv_id):
+    return conversation(client, conv_id)["messages"][-1]
+
+
+def stages(estimate_json):
+    return {i["stage"] for i in estimate_json["estimate"]["items"]}
+
+
+# --- Modes ------------------------------------------------------------------
+
+def test_single_mode_calls_only_the_selected_model(client, provider):
+    conv = new_conversation(client)
+    est = estimate(client, conv, "single", PREFERRED[1])
+    assert stages(est) == {"stage1", "title"}
+    assert {i["model"] for i in est["estimate"]["items"]} == {PREFERRED[1], TITLE_MODEL}
+
+    events = events_of(send(client, conv, "single", single_model=PREFERRED[1]))
+    types = [e["type"] for e in events]
+    assert "stage2_start" not in types and "stage3_start" not in types
+    assert types[-1] == "complete"
+    assert sorted(r["model"] for r in provider.requests) == sorted([PREFERRED[1], TITLE_MODEL])
+
+    msg = assistant(client, conv)
+    assert msg["mode"] == "single"
+    assert [r["model"] for r in msg["stage1"]] == [PREFERRED[1]]
+    assert msg["stage2"] == [] and msg["stage3"] is None
+    run = conversation(client, conv)["costs"][0]
+    assert run["kind"] == "single"
+    assert {c["stage"] for c in run["calls"]} == {"stage1", "title"}
+
+
+def test_single_mode_defaults_to_the_chairman(client, provider):
+    conv = new_conversation(client)
+    events_of(send(client, conv, "single"))
+    assert [r["model"] for r in by_kind(provider, "stage1")] == [CHAIR]
+
+
+def test_single_mode_unknown_model_is_refused_without_substitution(client, provider):
+    conv = new_conversation(client)
+    est = estimate(client, conv, "single", "nobody/missing-model")
+    assert est["blocked"]["code"] == "model_unavailable"
+    r = send(client, conv, "single", single_model="nobody/missing-model")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "model_unavailable"
+    assert provider.requests == []
+    assert conversation(client, conv)["messages"] == []
+
+
+def test_comparison_mode_has_no_peer_review_or_synthesis(client, provider):
+    conv = new_conversation(client)
+    est = estimate(client, conv, "comparison")
+    assert stages(est) == {"stage1", "title"}
+
+    events = events_of(send(client, conv, "comparison"))
+    assert not any(e["type"] in ("stage2_start", "stage3_start") for e in events)
+    assert by_kind(provider, "stage2") == [] and by_kind(provider, "stage3") == []
+    assert sorted(r["model"] for r in by_kind(provider, "stage1")) == sorted(PREFERRED)
+    msg = assistant(client, conv)
+    assert msg["mode"] == "comparison" and len(msg["stage1"]) == 3 and msg["stage3"] is None
+
+
+def test_modes_are_estimated_in_increasing_cost(client):
+    conv = new_conversation(client)
+    totals = {m: estimate(client, conv, m)["estimate"]["total_usd"] for m in ("single", "comparison", "council")}
+    assert totals["single"] < totals["comparison"] < totals["council"]
+    assert estimate(client, conv, "extended")["estimate"]["total_usd"] == totals["council"]
+
+
+def test_stage1_answers_are_independent(client, provider):
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council", content="Q?"))
+    stage1 = by_kind(provider, "stage1")
+    assert len(stage1) == 3
+    for body in stage1:
+        # Only the rules and the question: no other model's answer
+        assert [m["role"] for m in body["messages"]] == ["system", "user"]
+        assert body["messages"][1]["content"] == "Q?"
+        assert "answer from" not in json.dumps(body["messages"])
+
+
+def test_full_council_requires_structured_chairman_synthesis(client, provider):
+    structured_chair(provider)
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+
+    prompt = by_kind(provider, "stage3")[0]["messages"][-1]["content"]
+    for title in SECTIONS:
+        assert f"## {title}" in prompt
+    assert "Consensus is not proof" in prompt
+    assert "Never fabricate evidence" in prompt
+    assert "Preserve dissent" in prompt
+    assert "final decision authority" in prompt
+
+    msg = assistant(client, conv)
+    assert msg["mode"] == "council"
+    assert msg["stage3"]["missing_sections"] == []
+    assert msg["stage3"]["model"] == CHAIR
+
+
+def test_missing_chairman_sections_are_flagged_not_retried(client, provider):
+    structured_chair(provider, chair_text="## Executive recommendation\nDo it.")
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+    assert len(by_kind(provider, "stage3")) == 1
+    missing = assistant(client, conv)["stage3"]["missing_sections"]
+    assert "Strongest dissenting argument" in missing and "Executive recommendation" not in missing
+
+
+def test_original_answers_and_evaluations_are_persisted_with_dissent_record(client, provider):
+    def respond(body):
+        if kind_of(body) == "stage2":
+            # Evaluators disagree on the best answer
+            first = "Response C" if body["model"] == PREFERRED[2] else "Response A"
+            others = [l for l in ("Response A", "Response B", "Response C") if l != first]
+            return f"Eval.\n\nFINAL RANKING:\n1. {first}\n2. {others[0]}\n3. {others[1]}"
+        return None
+    provider.responder = respond
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+    msg = assistant(client, conv)
+    assert [r["response"] for r in msg["stage1"]] == [f"answer from {m}" for m in PREFERRED]
+    assert len(msg["stage2"]) == 3 and all("FINAL RANKING" in r["ranking"] for r in msg["stage2"])
+    dissent = msg["metadata"]["dissent"]
+    assert dissent["top_choice_split"] is True and dissent["unanimous_top"] is None
+    c = next(r for r in dissent["responses"] if r["label"] == "Response C")
+    assert c["first_place_votes"] == 1 and c["model"] == PREFERRED[2]
+    assert msg["metadata"]["label_to_model"]["Response A"] == PREFERRED[0]
+
+
+def test_dissent_record_reports_unanimity():
+    s1 = [{"model": m, "response": "x"} for m in PREFERRED]
+    s2 = [{"model": m, "ranking": "FINAL RANKING:\n1. Response B\n2. Response A\n3. Response C"} for m in PREFERRED]
+    labels = {f"Response {chr(65 + i)}": m for i, m in enumerate(PREFERRED)}
+    record = council.dissent_record(s1, s2, labels)
+    assert record["unanimous_top"] == "Response B" and not record["top_choice_split"]
+    c = next(r for r in record["responses"] if r["label"] == "Response C")
+    assert c["last_place_votes"] == 3 and c["average_rank"] == 3.0
+
+
+# --- Perspectives -----------------------------------------------------------
+
+def assign(client, mapping):
+    settings = client.get("/api/settings").json()
+    cfg = next(c for c in settings["configs"] if c["id"] == settings["active_config_id"])
+    body = {k: cfg[k] for k in ("name", "council_models", "chairman_model", "reasoning")}
+    body["perspectives"] = mapping
+    return client.put(f"/api/configs/{cfg['id']}", json=body)
+
+
+def test_default_perspectives_are_seeded(client):
+    names = [p["name"] for p in client.get("/api/perspectives").json()]
+    assert names == [
+        "Corporate strategist", "Financial analyst", "Technical architect", "Legal and regulatory analyst",
+        "Customer advocate", "Driver advocate", "Devil's advocate", "Security and abuse auditor",
+    ]
+
+
+def test_perspectives_can_be_created_edited_and_deleted(client):
+    created = client.post("/api/perspectives", json={"name": "Ops lead", "instructions": "Think about operations."}).json()
+    assert created["builtin"] is False
+    edited = client.put(f"/api/perspectives/{created['id']}", json={"name": "Operations lead", "instructions": "Ops."}).json()
+    assert edited["name"] == "Operations lead"
+    assert assign(client, {PREFERRED[1]: created["id"]}).status_code == 200
+
+    r = client.delete(f"/api/perspectives/{created['id']}").json()
+    assert r["unassigned_from"] == ["Preferred council"]
+    assert all(not c["perspectives"] for c in r["settings"]["configs"])
+    assert client.delete(f"/api/perspectives/{created['id']}").status_code == 404
+
+    # Edited / deleted built-ins can be restored
+    client.put("/api/perspectives/devils-advocate", json={"name": "Contrarian", "instructions": "x"})
+    client.delete("/api/perspectives/driver-advocate")
+    restored = {p["id"]: p for p in client.post("/api/perspectives/restore-defaults").json()["perspectives"]}
+    assert restored["devils-advocate"]["name"] == "Devil's advocate" and "driver-advocate" in restored
+
+
+def test_perspective_assignment_is_validated(client):
+    assert assign(client, {"x-ai/grok-9": "financial-analyst"}).status_code == 422  # not a member
+    assert assign(client, {PREFERRED[0]: "no-such-perspective"}).status_code == 422
+    assert assign(client, {PREFERRED[0]: "financial-analyst"}).status_code == 200
+
+
+def test_perspectives_shape_answers_but_not_evaluations(client, provider):
+    assert assign(client, {PREFERRED[1]: "devils-advocate"}).status_code == 200
+    structured_chair(provider)
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+
+    stage1 = {r["model"]: r for r in by_kind(provider, "stage1")}
+    assert "Devil's advocate" in stage1[PREFERRED[1]]["messages"][0]["content"]
+    assert "perspective" not in stage1[PREFERRED[0]]["messages"][0]["content"].lower()
+    # Evaluators judge neutrally: no system message, no perspective of their own
+    for body in by_kind(provider, "stage2"):
+        assert [m["role"] for m in body["messages"]] == ["user"]
+        text = body["messages"][0]["content"]
+        assert "Response B (perspective: Devil's advocate)" in text
+        assert PREFERRED[1] not in text  # still anonymous
+
+    msg = assistant(client, conv)
+    assert msg["stage1"][1]["perspective"]["name"] == "Devil's advocate"
+    assert msg["council"]["perspectives"][PREFERRED[1]]["id"] == "devils-advocate"
+
+    # Editing the library later does not rewrite the stored answer
+    client.put("/api/perspectives/devils-advocate", json={"name": "Renamed", "instructions": "y"})
+    assert assistant(client, conv)["council"]["perspectives"][PREFERRED[1]]["name"] == "Devil's advocate"
+
+
+def test_perspective_prompts_are_included_in_the_estimate(client):
+    conv = new_conversation(client)
+    before = estimate(client, conv, "comparison")["estimate"]["items"]
+    assign(client, {PREFERRED[0]: "legal-regulatory"})
+    after = estimate(client, conv, "comparison")["estimate"]["items"]
+    tokens = lambda items, m: next(i["input_tokens"] for i in items if i["model"] == m and i["stage"] == "stage1")
+    assert tokens(after, PREFERRED[0]) > tokens(before, PREFERRED[0])
+    assert tokens(after, PREFERRED[1]) == tokens(before, PREFERRED[1])
+
+
+def test_default_mode_preference_persists(client):
+    assert client.put("/api/settings/ui", json={"default_mode": "comparison"}).json()["default_mode"] == "comparison"
+    assert client.get("/api/settings").json()["ui"]["default_mode"] == "comparison"
+    assert client.put("/api/settings/ui", json={"default_mode": "bogus"}).status_code == 422
+
+
+# --- Extended council rounds ------------------------------------------------
+
+def round_estimate(client, conv, kind="rebuttal"):
+    return client.post(f"/api/conversations/{conv}/rounds/estimate", json={"kind": kind})
+
+
+def run_round(client, conv, kind="rebuttal", approve=None, key=None):
+    body = {"kind": kind, "idempotency_key": key or new_key()}
+    if approve is not None:
+        body["approved_max_usd"] = approve
+    return client.post(f"/api/conversations/{conv}/rounds/stream", json=body)
+
+
+def extended_conversation(client, provider):
+    structured_chair(provider)
+    conv = new_conversation(client)
+    events_of(send(client, conv, "extended"))
+    return conv
+
+
+def test_extended_mode_runs_the_full_council_first(client, provider):
+    conv = extended_conversation(client, provider)
+    msg = assistant(client, conv)
+    assert msg["mode"] == "extended" and msg["stage3"]["missing_sections"] == []
+    assert len(by_kind(provider, "stage2")) == 3 and by_kind(provider, "rebuttal") == []
+    assert conversation(client, conv)["costs"][0]["kind"] == "extended"
+
+
+def test_rounds_always_need_their_own_approval(client, provider):
+    conv = extended_conversation(client, provider)
+    est = round_estimate(client, conv).json()
+    assert est["requires_confirmation"] is True  # even far below the $1 threshold
+    assert est["estimate"]["total_usd"] < 1
+    assert {i["stage"] for i in est["estimate"]["items"]} == {"rebuttal", "round_synthesis"}
+    sent = len(provider.requests)
+
+    r = run_round(client, conv)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "confirmation_required"
+    r = run_round(client, conv, approve=est["estimate"]["total_usd"] / 2)
+    assert r.status_code == 409
+    assert len(provider.requests) == sent  # nothing was sent
+    assert len(conversation(client, conv)["costs"]) == 1
+
+
+def test_rebuttal_round_preserves_originals_and_is_recorded(client, provider):
+    conv = extended_conversation(client, provider)
+    original = assistant(client, conv)
+    est = round_estimate(client, conv).json()["estimate"]
+
+    events = events_of(run_round(client, conv, approve=est["total_usd"]))
+    types = [e["type"] for e in events]
+    assert types[0] == "round_start" and "round_responses" in types and types[-1] == "complete"
+
+    rebuttals = by_kind(provider, "rebuttal")
+    assert sorted(r["model"] for r in rebuttals) == sorted(PREFERRED)
+    own = next(r for r in rebuttals if r["model"] == PREFERRED[1])["messages"][-1]["content"]
+    assert "yours is Response B" in own and "(YOUR ORIGINAL ANSWER)" in own
+    assert PREFERRED[0] not in own  # evaluations stay anonymous to members
+    assert len(by_kind(provider, "round_synthesis")) == 1
+
+    msg = assistant(client, conv)
+    for key in ("stage1", "stage2", "stage3", "metadata"):
+        assert msg[key] == original[key]
+    rnd = msg["rounds"][0]
+    assert rnd["kind"] == "rebuttal" and rnd["number"] == 1 and len(rnd["responses"]) == 3
+    assert rnd["synthesis"]["missing_sections"] == []
+
+    runs = conversation(client, conv)["costs"]
+    round_run = next(r for r in runs if r["kind"] == "rebuttal")
+    assert round_run["status"] == "completed"
+    assert {c["stage"] for c in round_run["calls"]} == {"rebuttal", "round_synthesis"}
+    assert sum(c["bound_usd"] for c in round_run["calls"]) <= round_run["reserved_usd"] + 1e-9
+    stage_totals = {s["stage"] for s in client.get("/api/spending").json()["by_stage"]}
+    assert {"rebuttal", "round_synthesis"} <= stage_totals
+
+
+def test_reconsideration_round_sees_rebuttals_and_reports_position(client, provider):
+    conv = extended_conversation(client, provider)
+    for kind in ("rebuttal", "reconsideration"):
+        est = round_estimate(client, conv, kind).json()["estimate"]
+        events_of(run_round(client, conv, kind, approve=est["total_usd"]))
+    prompt = by_kind(provider, "reconsideration")[0]["messages"][-1]["content"]
+    assert "ROUND 1 (REBUTTAL)" in prompt and "I concede the pricing point" in prompt
+    rounds = assistant(client, conv)["rounds"]
+    assert [r["kind"] for r in rounds] == ["rebuttal", "reconsideration"]
+    assert all(e["position"] == "changed" for e in rounds[1]["responses"])
+    chair = by_kind(provider, "round_synthesis")[-1]["messages"][-1]["content"]
+    assert "YOUR PREVIOUS SYNTHESIS" in chair and "ROUND 2 (RECONSIDERATION)" in chair
+
+
+def test_round_estimate_grows_with_earlier_rounds(client, provider):
+    conv = extended_conversation(client, provider)
+    first = round_estimate(client, conv).json()["estimate"]
+    events_of(run_round(client, conv, approve=first["total_usd"]))
+    second = round_estimate(client, conv).json()["estimate"]
+    assert second["total_usd"] > first["total_usd"]
+
+
+def test_rounds_are_limited_and_only_for_extended_mode(client, provider):
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+    r = round_estimate(client, conv)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "round_unavailable"
+
+    conv = extended_conversation(client, provider)
+    for _ in range(council.MAX_ROUNDS):
+        est = round_estimate(client, conv).json()["estimate"]
+        events_of(run_round(client, conv, approve=est["total_usd"]))
+    r = round_estimate(client, conv)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "round_limit"
+
+
+def test_round_respects_spending_limits(client, provider):
+    conv = extended_conversation(client, provider)
+    spent = client.get("/api/spending").json()["periods"]["day"]["total"]
+    est = round_estimate(client, conv).json()["estimate"]
+    set_limits(client, daily_limit_usd=spent + est["total_usd"] / 2)
+    assert round_estimate(client, conv).json()["blocked"]["code"] == "daily_limit"
+    sent = len(provider.requests)
+    r = run_round(client, conv, approve=est["total_usd"])
+    assert r.status_code == 402 and r.json()["detail"]["code"] == "daily_limit"
+    assert len(provider.requests) == sent
+
+
+def test_round_duplicate_submission_is_rejected(client, provider):
+    conv = extended_conversation(client, provider)
+    est = round_estimate(client, conv).json()["estimate"]
+    key = new_key()
+    events_of(run_round(client, conv, approve=est["total_usd"], key=key))
+    sent = len(provider.requests)
+    est2 = round_estimate(client, conv).json()["estimate"]
+    r = run_round(client, conv, approve=est2["total_usd"], key=key)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "duplicate"
+    assert len(provider.requests) == sent
+
+
+def test_round_member_failure_is_reported_not_retried(client, provider):
+    conv = extended_conversation(client, provider)
+    provider.behaviour[PREFERRED[2]] = "http500"
+    est = round_estimate(client, conv).json()["estimate"]
+    events_of(run_round(client, conv, approve=est["total_usd"]))
+    assert len([r for r in by_kind(provider, "rebuttal") if r["model"] == PREFERRED[2]]) == 1
+    rnd = assistant(client, conv)["rounds"][0]
+    assert rnd["failed_models"] == [PREFERRED[2]]
+    assert len(rnd["responses"]) == 2 and not rnd["synthesis"].get("error")
+    run = next(r for r in conversation(client, conv)["costs"] if r["kind"] == "rebuttal")
+    failed = next(c for c in run["calls"] if c["model"] == PREFERRED[2] and c["stage"] == "rebuttal")
+    assert failed["category"] == "unconfirmed"
+
+
+def test_round_without_catalog_is_blocked(client, provider):
+    from conftest import set_catalog_down
+    conv = extended_conversation(client, provider)
+    set_catalog_down()
+    est = round_estimate(client, conv).json()
+    assert est["blocked"]["code"] == "no_cost_bound"
+    sent = len(provider.requests)
+    r = run_round(client, conv, approve=5)
+    assert r.status_code == 503 and len(provider.requests) == sent
+
+
+def test_round_output_cap_is_sent_and_configurable(client, provider):
+    conv = extended_conversation(client, provider)
+    set_limits(client, round_max_tokens=1000)
+    est = round_estimate(client, conv).json()["estimate"]
+    events_of(run_round(client, conv, approve=est["total_usd"]))
+    assert {r["max_tokens"] for r in by_kind(provider, "rebuttal")} == {1000}
+    assert by_kind(provider, "round_synthesis")[0]["max_tokens"] == settings_store.DEFAULT_SPENDING["stage3_max_tokens"]
+
+
+def test_missing_section_check():
+    assert council.missing_sections(FULL_SYNTHESIS) == []
+    assert council.missing_sections("") == SECTIONS
+    assert council.missing_sections("### executive recommendation:\nx") == SECTIONS[1:]
+    assert spending.STAGES.index("rebuttal") < spending.STAGES.index("title")

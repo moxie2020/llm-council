@@ -1,25 +1,137 @@
 .stage3 {
-  background: #f0fff0;
-  border-color: #c8e6c8;
+  background: var(--success-soft);
+  border-color: var(--success-border);
 }
 
 .final-response {
-  background: #ffffff;
-  padding: 20px;
-  border-radius: 6px;
-  border: 1px solid #c8e6c8;
+  background: var(--surface);
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--success-border);
 }
 
 .chairman-label {
-  color: #2d8a2d;
+  color: var(--success);
   font-size: 12px;
-  font-family: monospace;
-  margin-bottom: 12px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  padding: 4px 12px 0;
   font-weight: 600;
 }
 
 .final-text {
-  color: #333;
+  color: var(--text);
   line-height: 1.7;
-  font-size: 15px;
+  font-size: 16px;
+}
+
+.decision-note {
+  margin: 8px 12px 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.dissent {
+  background: var(--surface-2);
+}
+
+.dissent-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.dissent-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  justify-content: space-between;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dissent-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dissent-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rounds {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.round {
+  border-left: 3px solid var(--primary-border);
+  padding-left: 10px;
+}
+
+.round-heading {
+  font-weight: 650;
+  margin: 4px 0 8px;
+}
+
+.round-sub {
+  font-weight: 400;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.round-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.round-actions-title {
+  font-weight: 650;
+}
+
+.round-actions .button-row .btn {
+  flex: 1;
+}
+
+/* The chairman's required sections: compact headings on phones */
+.final-text h2,
+.final-text h3 {
+  font-size: 18px;
+  line-height: 1.3;
+  margin: 18px 0 6px;
+}
+
+.final-text h2:first-child,
+.final-text h3:first-child {
+  margin-top: 4px;
+}
+
+.identity-key {
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.identity-key-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.identity-key ul {
+  margin: 0;
+  padding-left: 18px;
 }

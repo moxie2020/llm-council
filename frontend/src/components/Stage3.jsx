@@ -1,22 +1,48 @@
 import ReactMarkdown from 'react-markdown';
+import Collapsible from './Collapsible';
 import './Stage3.css';
 
-export default function Stage3({ finalResponse }) {
+/** The chairman's structured synthesis. Advice only: the owner decides. */
+export default function Stage3({ finalResponse, defaultOpen = true, title = 'Stage 3: Chairman Synthesis', onSave, labelToModel }) {
   if (!finalResponse) {
     return null;
   }
+  const chairman = finalResponse.model.split('/')[1] || finalResponse.model;
+  const missing = finalResponse.missing_sections || [];
 
   return (
-    <div className="stage stage3">
-      <h3 className="stage-title">Stage 3: Final Council Answer</h3>
+    <Collapsible className="stage3" title={title} subtitle={`Chairman: ${chairman}`} defaultOpen={defaultOpen}>
       <div className="final-response">
-        <div className="chairman-label">
-          Chairman: {finalResponse.model.split('/')[1] || finalResponse.model}
-        </div>
+        <div className="chairman-label">Chairman: {chairman}</div>
+        {missing.length > 0 && !finalResponse.error && (
+          <div className="notice notice-warning stage-notice">
+            The chairman left out required sections: {missing.join(', ')}. Read the original responses and
+            evaluations above for anything that may be missing. It was not asked again.
+          </div>
+        )}
         <div className="final-text markdown-content">
           <ReactMarkdown>{finalResponse.response}</ReactMarkdown>
         </div>
+        {labelToModel && Object.keys(labelToModel).length > 0 && (
+          <div className="identity-key">
+            <div className="identity-key-title">Identity key (withheld from the council during deliberation)</div>
+            <ul>
+              {Object.entries(labelToModel).map(([label, model]) => (
+                <li key={label}><strong>{label}</strong>: {model}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <p className="decision-note">
+          This is the council’s advice, not a decision. Agreement among models is not proof, and evidence they
+          cite may be unverified. You make the final call.
+        </p>
+        {onSave && !finalResponse.error && (
+          <button type="button" className="btn btn-ghost save-link" onClick={() => onSave(finalResponse)}>
+            Save to project…
+          </button>
+        )}
       </div>
-    </div>
+    </Collapsible>
   );
 }

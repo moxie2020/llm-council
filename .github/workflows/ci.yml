@@ -1,0 +1,78 @@
+# Verification only: tests, lint, frontend build, Docker image build and a
+# container smoke test. Uses no repository secrets, makes no paid API calls
+# (the model provider is mocked in tests; the container gets dummy values)
+# and deploys nothing.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]   # .python-version and the production image
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Run tests
+        run: uv run pytest -q
+
+  frontend:
+    name: Frontend lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    name: Docker image and container checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image (same Dockerfile Render uses)
+        run: docker build -t llm-council:ci .
+      - name: Container smoke test (dummy settings, no secrets, no model calls)
+        run: scripts/container-smoke.sh llm-council:ci
+      - name: Docker HEALTHCHECK reports healthy
+        run: |
+          docker run -d --name hc -v hc-data:/var/data \
+            -e COUNCIL_PASSWORD=dummy -e OPENROUTER_API_KEY=dummy llm-council:ci
+          for i in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' hc)"
+            echo "health: $status"
+            [ "$status" = healthy ] && exit 0
+            sleep 3
+          done
+          docker logs hc
+          exit 1

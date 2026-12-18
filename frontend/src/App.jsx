@@ -1,53 +1,167 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatInterface from './components/ChatInterface';
+import CouncilSettings from './components/CouncilSettings';
+import SpendingDashboard from './components/SpendingDashboard';
+import CostSheet from './components/CostSheet';
+import ProjectWorkspace from './components/ProjectWorkspace';
+import SaveToProjectSheet from './components/SaveToProjectSheet';
+import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './components/Icons';
 import { api } from './api';
+import { applyTheme } from './theme';
 import './App.css';
+
+const VIEW_TITLES = { chat: 'Council', history: 'History', projects: 'Projects', spending: 'Spending', settings: 'Settings' };
+const SCOPE_KEY = 'council.conversationScope';
+
+function storedScope() {
+  try {
+    return window.localStorage.getItem(SCOPE_KEY) || 'all';
+  } catch {
+    return 'all';
+  }
+}
+
+function newIdempotencyKey() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 function App() {
   const [conversations, setConversations] = useState([]);
   const [currentConversationId, setCurrentConversationId] = useState(null);
   const [currentConversation, setCurrentConversation] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [sendError, setSendError] = useState(null);
+  // The question being typed lives here so it survives switching tabs
+  const [draft, setDraft] = useState('');
+  // 'chat' | 'history' | 'spending' | 'settings'. On wide screens history is always visible.
+  const [view, setView] = useState('chat');
+  const [settings, setSettings] = useState(null);
+  const [settingsError, setSettingsError] = useState(null);
+  const [estimating, setEstimating] = useState(false);
+  // { data, mode: 'confirm' | 'details', content } while the cost sheet is open
+  const [costSheet, setCostSheet] = useState(null);
+  // Live upper-bound estimate for the draft: { content, data }
+  const [preview, setPreview] = useState(null);
+  // Operating mode for the next question, and the model for single mode ('' = chairman)
+  const [runMode, setRunMode] = useState('council');
+  const [singleModel, setSingleModel] = useState('');
+  // Extended council rounds: busy flag and last error
+  const [roundBusy, setRoundBusy] = useState(false);
+  const [roundError, setRoundError] = useState(null);
+  const idempotency = useRef(null);
+  // Project workspaces: list, which conversations the history shows ('all' | 'none' | project id),
+  // the project open in the Projects tab, and the "save to project" sheet
+  const [projects, setProjects] = useState([]);
+  const [scope, setScope] = useState(storedScope);
+  const [openProjectId, setOpenProjectId] = useState(null);
+  const [saveTarget, setSaveTarget] = useState(null);
+  const [notice, setNotice] = useState(null);
 
-  // Load conversations on mount
-  useEffect(() => {
-    loadConversations();
+  const loadProjects = useCallback(async () => {
+    try {
+      const list = await api.listProjects();
+      setProjects(list);
+      // A deleted project can't stay selected
+      setScope((s) => (s === 'all' || s === 'none' || list.some((p) => p.id === s) ? s : 'all'));
+    } catch (error) {
+      console.error('Failed to load projects:', error);
+    }
   }, []);
 
-  // Load conversation details when selected
   useEffect(() => {
-    if (currentConversationId) {
-      loadConversation(currentConversationId);
+    try {
+      window.localStorage.setItem(SCOPE_KEY, scope);
+    } catch {
+      // storage unavailable: the choice lasts for this visit
     }
-  }, [currentConversationId]);
+  }, [scope]);
 
-  const loadConversations = async () => {
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  const loadConversations = useCallback(async () => {
     try {
       const convs = await api.listConversations();
       setConversations(convs);
     } catch (error) {
       console.error('Failed to load conversations:', error);
     }
-  };
+  }, []);
 
-  const loadConversation = async (id) => {
+  const loadSettings = useCallback(async () => {
     try {
-      const conv = await api.getConversation(id);
-      setCurrentConversation(conv);
+      const data = await api.getSettings();
+      setSettings(data);
+      setSettingsError(null);
+      applyTheme(data.ui?.theme);
     } catch (error) {
-      console.error('Failed to load conversation:', error);
+      console.error('Failed to load settings:', error);
+      setSettingsError(error.message);
     }
-  };
+  }, []);
 
-  const handleNewConversation = async () => {
+  // Load conversations and settings on mount
+  useEffect(() => {
+    api.listConversations()
+      .then(setConversations)
+      .catch((error) => console.error('Failed to load conversations:', error));
+    api.listProjects()
+      .then(setProjects)
+      .catch((error) => console.error('Failed to load projects:', error));
+    api.getSettings()
+      .then((data) => {
+        setSettings(data);
+        applyTheme(data.ui?.theme);
+        setRunMode(data.ui?.default_mode || 'council');
+      })
+      .catch((error) => {
+        console.error('Failed to load settings:', error);
+        setSettingsError(error.message);
+      });
+  }, []);
+
+  // Load conversation details when selected
+  useEffect(() => {
+    if (!currentConversationId) return;
+    api.getConversation(currentConversationId)
+      .then(setCurrentConversation)
+      .catch((error) => console.error('Failed to load conversation:', error));
+  }, [currentConversationId]);
+
+  // Debounced live estimate of the draft (free: no model is called)
+  useEffect(() => {
+    const content = draft.trim();
+    if (!content || !currentConversationId || view !== 'chat') return;
+    const timer = setTimeout(() => {
+      api.estimate(currentConversationId, draft, { mode: runMode, singleModel })
+        .then((data) => setPreview({
+          content: draft, conversationId: currentConversationId, mode: runMode, singleModel, data,
+        }))
+        .catch(() => setPreview(null));
+    }, 700);
+    return () => clearTimeout(timer);
+  }, [draft, currentConversationId, view, runMode, singleModel]);
+
+  /** New conversation: in the given project, else in the project the history is showing. */
+  const handleNewConversation = async (projectId) => {
+    const target = typeof projectId === 'string' ? projectId : (scope !== 'all' && scope !== 'none' ? scope : null);
     try {
-      const newConv = await api.createConversation();
+      const newConv = await api.createConversation(target);
       setConversations([
-        { id: newConv.id, created_at: newConv.created_at, message_count: 0 },
+        { id: newConv.id, created_at: newConv.created_at, message_count: 0, project_id: newConv.project_id },
         ...conversations,
       ]);
+      if (target) loadProjects();
       setCurrentConversationId(newConv.id);
+      setSendError(null);
+      setView('chat');
     } catch (error) {
       console.error('Failed to create conversation:', error);
     }
@@ -55,145 +169,470 @@ function App() {
 
   const handleSelectConversation = (id) => {
     setCurrentConversationId(id);
+    setSendError(null);
+    setRoundError(null);
+    setView('chat');
   };
 
-  const handleSendMessage = async (content) => {
-    if (!currentConversationId) return;
-
-    setIsLoading(true);
+  const handleMoveConversation = async (conversationId, projectId) => {
     try {
-      // Optimistically add user message to UI
-      const userMessage = { role: 'user', content };
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, userMessage],
-      }));
-
-      // Create a partial assistant message that will be updated progressively
-      const assistantMessage = {
-        role: 'assistant',
-        stage1: null,
-        stage2: null,
-        stage3: null,
-        metadata: null,
-        loading: {
-          stage1: false,
-          stage2: false,
-          stage3: false,
-        },
-      };
-
-      // Add the partial assistant message
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, assistantMessage],
-      }));
-
-      // Send message with streaming
-      await api.sendMessageStream(currentConversationId, content, (eventType, event) => {
-        switch (eventType) {
-          case 'stage1_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage1 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage1_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage1 = event.data;
-              lastMsg.loading.stage1 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage2 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage2 = event.data;
-              lastMsg.metadata = event.metadata;
-              lastMsg.loading.stage2 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage3 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage3 = event.data;
-              lastMsg.loading.stage3 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'title_complete':
-            // Reload conversations to get updated title
-            loadConversations();
-            break;
-
-          case 'complete':
-            // Stream complete, reload conversations list
-            loadConversations();
-            setIsLoading(false);
-            break;
-
-          case 'error':
-            console.error('Stream error:', event.message);
-            setIsLoading(false);
-            break;
-
-          default:
-            console.log('Unknown event type:', eventType);
-        }
-      });
+      await api.moveConversation(conversationId, projectId);
+      await Promise.all([reloadConversation(conversationId), loadConversations(), loadProjects()]);
+      setNotice(projectId ? 'Moved into the project.' : 'Removed from the project.');
     } catch (error) {
-      console.error('Failed to send message:', error);
-      // Remove optimistic messages on error
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: prev.messages.slice(0, -2),
-      }));
-      setIsLoading(false);
+      setNotice(error.message || 'Could not move the conversation.');
     }
   };
 
+  const handleUiChange = async (prefs) => {
+    if (prefs.theme) applyTheme(prefs.theme);
+    setSettings((prev) => (prev ? { ...prev, ui: { ...prev.ui, ...prefs } } : prev));
+    try {
+      const ui = await api.updateUiPrefs(prefs);
+      setSettings((prev) => (prev ? { ...prev, ui } : prev));
+    } catch (error) {
+      console.error('Failed to save preferences:', error);
+    }
+  };
+
+  /** Apply a patch to the in-progress assistant message (last message). */
+  const updateLast = (patch) => {
+    setCurrentConversation((prev) => {
+      if (!prev) return prev;
+      const messages = [...prev.messages];
+      const last = messages[messages.length - 1];
+      const next = typeof patch === 'function' ? patch(last) : patch;
+      messages[messages.length - 1] = { ...last, ...next };
+      return { ...prev, messages };
+    });
+  };
+
+  const setStageLoading = (stage, value) =>
+    updateLast((last) => ({ loading: { ...last.loading, [stage]: value } }));
+
+  /** Re-read the open conversation from the server (e.g. after a lost stream). */
+  const reloadConversation = useCallback(async (id) => {
+    if (!id) return;
+    try {
+      setCurrentConversation(await api.getConversation(id));
+    } catch (error) {
+      console.error('Failed to reload conversation:', error);
+    }
+  }, []);
+
+  /**
+   * Recovery after the phone drops the stream (screen off, app switch,
+   * network change): the run keeps going on the server, so while it is
+   * active re-read the conversation every few seconds, and immediately when
+   * the page becomes visible again or the network comes back.
+   */
+  const lastMessage = currentConversation?.messages?.at(-1);
+  const needsRecovery = !isLoading && Boolean(
+    currentConversation?.active_run || lastMessage?.streamLost
+  );
+  useEffect(() => {
+    if (!needsRecovery || !currentConversationId) return undefined;
+    const refresh = () => {
+      if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+        reloadConversation(currentConversationId);
+      }
+    };
+    const timer = window.setInterval(refresh, 5000);
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('online', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
+    };
+  }, [needsRecovery, currentConversationId, reloadConversation]);
+
+  /**
+   * Same question text -> same key until the server accepts it, so a
+   * double tap or a retry after a network error can never start a second
+   * paid run (the server answers 409 duplicate instead).
+   */
+  const keyFor = (content) => {
+    const signature = `${runMode}|${singleModel}|${content}`;
+    if (idempotency.current?.signature !== signature) {
+      idempotency.current = { signature, key: newIdempotencyKey() };
+    }
+    return idempotency.current.key;
+  };
+
+  const handleModeChange = (mode) => {
+    setRunMode(mode);
+    // Remembered as the default for the next question
+    handleUiChange({ default_mode: mode });
+  };
+
+  const showEstimateSheet = async (content, mode) => {
+    setEstimating(true);
+    try {
+      const data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
+      setCostSheet({ data, mode, content });
+    } catch (error) {
+      setSendError({ message: error.message || 'Could not estimate the cost.' });
+    } finally {
+      setEstimating(false);
+    }
+  };
+
+  /** Step 1: estimate. Runs immediately only when no confirmation is needed. */
+  const handleSendMessage = async (content) => {
+    if (!currentConversationId || isLoading || estimating) return;
+    setSendError(null);
+    setEstimating(true);
+    let data;
+    try {
+      data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
+    } catch (error) {
+      setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
+      setEstimating(false);
+      return;
+    }
+    setEstimating(false);
+    if (data.blocked) {
+      setSendError({ message: data.blocked.message, code: data.blocked.code });
+      return;
+    }
+    if (data.requires_confirmation) {
+      setCostSheet({ data, mode: 'confirm', content });
+      return;
+    }
+    runCouncil(content, null);
+  };
+
+  const handleConfirmRun = () => {
+    const { content, data, mode, kind } = costSheet;
+    setCostSheet(null);
+    if (mode === 'round') runRound(kind, data.estimate.total_usd);
+    else runCouncil(content, data.estimate.total_usd);
+  };
+
+  /** Extended council: estimate one more round and always ask for approval. */
+  const handleRequestRound = async (kind) => {
+    if (!currentConversationId || roundBusy || isLoading) return;
+    setRoundError(null);
+    setRoundBusy(true);
+    try {
+      const data = await api.estimateRound(currentConversationId, kind);
+      if (data.blocked) setRoundError(data.blocked.message);
+      else setCostSheet({ data, mode: 'round', kind });
+    } catch (error) {
+      setRoundError(error.message || 'Could not estimate the round.');
+    } finally {
+      setRoundBusy(false);
+    }
+  };
+
+  const runRound = async (kind, approvedMaxUsd) => {
+    const conversationId = currentConversationId;
+    const roundsSoFar = currentConversation?.messages?.at(-1)?.rounds?.length || 0;
+    const signature = `round|${conversationId}|${roundsSoFar}|${kind}`;
+    if (idempotency.current?.signature !== signature) {
+      idempotency.current = { signature, key: newIdempotencyKey() };
+    }
+    setRoundBusy(true);
+    setRoundError(null);
+    const onEvent = (eventType, event) => {
+      switch (eventType) {
+        case 'accepted':
+          idempotency.current = null;
+          updateLast({ pendingRound: { kind, responses: null } });
+          break;
+        case 'round_start':
+          updateLast((last) => ({ pendingRound: { ...last.pendingRound, number: event.round_number, warning: event.warning } }));
+          break;
+        case 'round_responses':
+          updateLast((last) => ({ pendingRound: { ...last.pendingRound, responses: event.data.responses } }));
+          break;
+        case 'round_complete':
+          updateLast((last) => ({ rounds: [...(last.rounds || []), event.data], pendingRound: null }));
+          break;
+        case 'error':
+          setRoundError(event.message);
+          break;
+        default:
+          break;
+      }
+    };
+    try {
+      await api.runRoundStream(conversationId, kind, onEvent, { idempotencyKey: idempotency.current.key, approvedMaxUsd });
+    } catch (error) {
+      if (error.streamLost) {
+        setRoundError('Connection lost. The round keeps running on the server; refresh to see it.');
+      } else if (error.detail?.code === 'confirmation_required') {
+        await handleRequestRound(kind);
+      } else {
+        setRoundError(error.message || 'The round could not start.');
+      }
+    } finally {
+      updateLast({ pendingRound: null });
+      setRoundBusy(false);
+      // Pick up the stored round and its recorded cost
+      await reloadConversation(conversationId);
+    }
+  };
+
+  /** Step 2: start the paid run. */
+  const runCouncil = async (content, approvedMaxUsd) => {
+    const conversationId = currentConversationId;
+    const idempotencyKey = keyFor(content);
+    setIsLoading(true);
+    setSendError(null);
+
+    const onEvent = (eventType, event) => {
+      switch (eventType) {
+        case 'accepted':
+          // The server reserved the cost and owns the run now.
+          idempotency.current = null;
+          setDraft('');
+          setCurrentConversation((prev) => ({
+            ...prev,
+            messages: [
+              ...prev.messages,
+              { role: 'user', content },
+              {
+                role: 'assistant',
+                stage1: null,
+                stage2: null,
+                stage3: null,
+                metadata: null,
+                mode: runMode,
+                loading: { stage1: false, stage2: false, stage3: false },
+              },
+            ],
+          }));
+          break;
+
+        case 'council':
+          updateLast({
+            mode: event.mode,
+            council: { ...event.data, run_id: event.run_id },
+            context: event.context,
+            warning: event.warning,
+            costEstimate: event.estimate,
+          });
+          break;
+
+        case 'stage1_start':
+          setStageLoading('stage1', true);
+          break;
+
+        case 'stage1_complete':
+          updateLast((last) => ({
+            stage1: event.data,
+            failedModels: event.failed_models || [],
+            loading: { ...last.loading, stage1: false },
+          }));
+          break;
+
+        case 'stage2_start':
+          setStageLoading('stage2', true);
+          break;
+
+        case 'stage2_complete':
+          updateLast((last) => ({
+            stage2: event.data,
+            metadata: event.metadata,
+            failedRankers: event.failed_models || [],
+            loading: { ...last.loading, stage2: false },
+          }));
+          break;
+
+        case 'stage3_start':
+          setStageLoading('stage3', true);
+          break;
+
+        case 'stage3_complete':
+          updateLast((last) => ({
+            stage3: event.data,
+            loading: { ...last.loading, stage3: false },
+          }));
+          break;
+
+        case 'title_complete':
+          loadConversations();
+          break;
+
+        case 'cost':
+          updateLast({ cost: event.data, skippedCalls: event.skipped_calls || [] });
+          break;
+
+        case 'complete':
+          loadConversations();
+          break;
+
+        case 'error':
+          console.error('Stream error:', event.message);
+          updateLast({
+            error: event.message,
+            loading: { stage1: false, stage2: false, stage3: false },
+          });
+          break;
+
+        default:
+          console.log('Unknown event type:', eventType);
+      }
+    };
+
+    try {
+      await api.sendMessageStream(conversationId, content, onEvent, {
+        idempotencyKey, approvedMaxUsd, mode: runMode, singleModel,
+      });
+    } catch (error) {
+      console.error('Failed to send message:', error);
+      const code = error.detail?.code;
+      if (error.streamLost) {
+        // The run is reserved and keeps going on the server.
+        updateLast({
+          loading: { stage1: false, stage2: false, stage3: false },
+          error: 'Connection lost. The council keeps running on the server and its cost is recorded; this page will show the result when it is ready.',
+          streamLost: true,
+        });
+      } else if (code === 'confirmation_required') {
+        // Prices or limits changed since the estimate: review again.
+        setIsLoading(false);
+        await showEstimateSheet(content, 'confirm');
+      } else if (code === 'duplicate') {
+        idempotency.current = null;
+        setDraft('');
+        setSendError({ message: 'This question was already submitted; showing its run instead of starting another.' });
+        await reloadConversation(conversationId);
+      } else {
+        // Nothing was reserved or sent: keep the draft (and its key) for a retry.
+        setSendError({ message: error.message || 'Failed to send message.', code });
+      }
+    } finally {
+      setIsLoading(false);
+      loadConversations();
+    }
+  };
+
+  const activeConfig = settings?.configs?.find((c) => c.id === settings.active_config_id) || null;
+
   return (
-    <div className="app">
+    <div className={`app view-${view}`}>
+      <header className="mobile-topbar">
+        <h1>{VIEW_TITLES[view]}</h1>
+        {(view === 'chat' || view === 'history') && (
+          <button className="icon-btn" onClick={handleNewConversation} aria-label="New conversation">
+            <PlusIcon />
+          </button>
+        )}
+      </header>
+
       <Sidebar
         conversations={conversations}
         currentConversationId={currentConversationId}
         onSelectConversation={handleSelectConversation}
         onNewConversation={handleNewConversation}
+        onOpenSettings={() => setView(view === 'settings' ? 'chat' : 'settings')}
+        settingsOpen={view === 'settings'}
+        onOpenSpending={() => setView(view === 'spending' ? 'chat' : 'spending')}
+        spendingOpen={view === 'spending'}
+        projects={projects}
+        scope={scope}
+        onScopeChange={setScope}
+        onOpenProjects={() => setView(view === 'projects' ? 'chat' : 'projects')}
+        projectsOpen={view === 'projects'}
       />
-      <ChatInterface
-        conversation={currentConversation}
-        onSendMessage={handleSendMessage}
-        isLoading={isLoading}
-      />
+
+      <main className="main-pane">
+        {view === 'projects' ? (
+          <ProjectWorkspace
+            projectId={openProjectId}
+            onSelectProject={setOpenProjectId}
+            onProjectsChanged={() => { loadProjects(); loadConversations(); }}
+            onNewConversation={(pid) => { setScope(pid); handleNewConversation(pid); }}
+            onOpenConversation={handleSelectConversation}
+          />
+        ) : view === 'spending' ? (
+          <SpendingDashboard onOpenConversation={handleSelectConversation} />
+        ) : view === 'settings' ? (
+          <CouncilSettings
+            settings={settings}
+            settingsError={settingsError}
+            onSettingsChange={setSettings}
+            onReload={loadSettings}
+            onUiChange={handleUiChange}
+          />
+        ) : (
+          <ChatInterface
+            conversation={currentConversation}
+            onSendMessage={handleSendMessage}
+            onNewConversation={handleNewConversation}
+            isLoading={isLoading}
+            sendError={sendError}
+            draft={draft}
+            onDraftChange={setDraft}
+            activeConfig={activeConfig}
+            uiPrefs={settings?.ui}
+            onOpenSettings={() => setView('settings')}
+            estimating={estimating}
+            preview={
+              preview && preview.content === draft && preview.conversationId === currentConversationId
+                && preview.mode === runMode && preview.singleModel === singleModel
+                ? preview.data
+                : null
+            }
+            runMode={runMode}
+            onModeChange={handleModeChange}
+            singleModel={singleModel}
+            onSingleModelChange={setSingleModel}
+            onRequestRound={handleRequestRound}
+            roundBusy={roundBusy}
+            roundError={roundError}
+            onShowEstimate={() => showEstimateSheet(draft, 'details')}
+            onRefresh={() => reloadConversation(currentConversationId)}
+            projects={projects}
+            onMoveConversation={handleMoveConversation}
+            onSaveToProject={setSaveTarget}
+          />
+        )}
+      </main>
+
+      <nav className="bottom-nav" aria-label="Main">
+        {[
+          ['history', 'History', <HistoryIcon key="h" />],
+          ['chat', 'Council', <ChatIcon key="c" />],
+          ['projects', 'Projects', <FolderIcon key="p" />],
+          ['spending', 'Spending', <SpendIcon key="m" />],
+          ['settings', 'Settings', <SettingsIcon key="s" />],
+        ].map(([key, label, icon]) => (
+          <button
+            key={key}
+            className={`bottom-nav-item ${view === key ? 'active' : ''}`}
+            aria-current={view === key ? 'page' : undefined}
+            onClick={() => setView(key)}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        ))}
+      </nav>
+
+      {saveTarget && currentConversation?.project_id && (
+        <SaveToProjectSheet
+          target={saveTarget}
+          projectId={currentConversation.project_id}
+          onClose={() => setSaveTarget(null)}
+          onSaved={(message) => { setSaveTarget(null); setNotice(message); loadProjects(); }}
+        />
+      )}
+
+      {notice && <div className="toast" role="status">{notice}</div>}
+
+      {costSheet && (
+        <CostSheet
+          data={costSheet.data}
+          mode={costSheet.mode}
+          busy={isLoading}
+          onConfirm={handleConfirmRun}
+          onCancel={() => setCostSheet(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,0 +1,54 @@
+# Render Blueprint for LLM Council.
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repository.
+# You will be prompted for the values marked `sync: false`.
+services:
+  - type: web
+    name: llm-council
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    # A persistent disk (needed to keep conversations across deploys)
+    # requires a paid instance type; "starter" is the smallest one.
+    plan: starter
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      # Required secrets: entered once in the dashboard, never committed.
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: COUNCIL_PASSWORD
+        sync: false
+      # Signs login cookies. Render generates a strong random value.
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: SESSION_DAYS
+        value: "30"
+      - key: DATA_DIR
+        value: /var/data/conversations
+      # Refuse to start if /var/data is not the mounted disk, so data is
+      # never written to temporary storage that a redeploy would erase.
+      - key: REQUIRE_PERSISTENT_DISK
+        value: "true"
+      # Largest document that can be imported (bytes). 100 MB.
+      - key: MAX_DOCUMENT_BYTES
+        value: "104857600"
+      # Imports and snapshots are refused if they would leave less free space.
+      - key: MIN_FREE_DISK_BYTES
+        value: "134217728"
+      # Automatic snapshots kept on the disk (one is taken before each new version runs).
+      - key: BACKUP_KEEP
+        value: "5"
+      # The council is managed in the app's Settings tab. These optional
+      # variables only seed the first saved council (comma-separated IDs).
+      # - key: COUNCIL_MODELS
+      #   value: openai/gpt-6.3-astra,anthropic/claude-opus-5.5,google/gemini-4-argon
+      # - key: CHAIRMAN_MODEL
+      #   value: openai/gpt-6.3-astra
+    # Holds conversations, settings, spending records, original documents
+    # and snapshots. 10 GB (owner decision) leaves room for large archives.
+    # A disk can be enlarged later in the dashboard but never shrunk.
+    disk:
+      name: council-data
+      mountPath: /var/data
+      sizeGB: 10

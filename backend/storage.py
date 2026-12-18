@@ -2,10 +2,17 @@
 
 import json
 import os
+import uuid
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from .config import DATA_DIR
+from .durable import atomic_write_json
+import threading
+
+# Serialises read-modify-write of conversation files (runs, rounds, title
+# updates and moves can touch the same conversation concurrently).
+_lock = threading.RLock()
 
 
 def ensure_data_dir():
@@ -13,12 +20,22 @@ def ensure_data_dir():
     Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
 
 
+def is_valid_conversation_id(conversation_id: str) -> bool:
+    """Only canonical UUIDs are accepted, so an ID can never escape DATA_DIR."""
+    try:
+        return str(uuid.UUID(conversation_id)) == conversation_id
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
 def get_conversation_path(conversation_id: str) -> str:
     """Get the file path for a conversation."""
+    if not is_valid_conversation_id(conversation_id):
+        raise ValueError("Invalid conversation id")
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
 
 
-def create_conversation(conversation_id: str) -> Dict[str, Any]:
+def create_conversation(conversation_id: str, project_id: Optional[str] = None) -> Dict[str, Any]:
     """
     Create a new conversation.
 
@@ -34,13 +51,11 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
         "id": conversation_id,
         "created_at": datetime.utcnow().isoformat(),
         "title": "New Conversation",
+        "project_id": project_id,
         "messages": []
     }
 
-    # Save to file
-    path = get_conversation_path(conversation_id)
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    save_conversation(conversation)
 
     return conversation
 
@@ -55,6 +70,9 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
     Returns:
         Conversation dict or None if not found
     """
+    if not is_valid_conversation_id(conversation_id):
+        return None
+
     path = get_conversation_path(conversation_id)
 
     if not os.path.exists(path):
@@ -74,8 +92,8 @@ def save_conversation(conversation: Dict[str, Any]):
     ensure_data_dir()
 
     path = get_conversation_path(conversation['id'])
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    with _lock:
+        atomic_write_json(path, conversation)
 
 
 def list_conversations() -> List[Dict[str, Any]]:
@@ -91,15 +109,21 @@ def list_conversations() -> List[Dict[str, Any]]:
     for filename in os.listdir(DATA_DIR):
         if filename.endswith('.json'):
             path = os.path.join(DATA_DIR, filename)
-            with open(path, 'r') as f:
-                data = json.load(f)
-                # Return metadata only
-                conversations.append({
-                    "id": data["id"],
-                    "created_at": data["created_at"],
-                    "title": data.get("title", "New Conversation"),
-                    "message_count": len(data["messages"])
-                })
+            try:
+                with open(path, 'r') as f:
+                    data = json.load(f)
+            except (OSError, ValueError) as e:
+                # One unreadable file must not hide every other conversation
+                print(f"Skipping unreadable conversation file {filename}: {e}")
+                continue
+            # Return metadata only
+            conversations.append({
+                "id": data["id"],
+                "created_at": data["created_at"],
+                "title": data.get("title", "New Conversation"),
+                "message_count": len(data["messages"]),
+                "project_id": data.get("project_id"),
+            })
 
     # Sort by creation time, newest first
     conversations.sort(key=lambda x: x["created_at"], reverse=True)
@@ -115,23 +139,27 @@ def add_user_message(conversation_id: str, content: str):
         conversation_id: Conversation identifier
         content: User message content
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
 
-    conversation["messages"].append({
-        "role": "user",
-        "content": content
-    })
+        conversation["messages"].append({
+            "role": "user",
+            "content": content,
+            "created_at": datetime.utcnow().isoformat(),
+        })
 
-    save_conversation(conversation)
+        save_conversation(conversation)
 
 
 def add_assistant_message(
     conversation_id: str,
     stage1: List[Dict[str, Any]],
     stage2: List[Dict[str, Any]],
-    stage3: Dict[str, Any]
+    stage3: Optional[Dict[str, Any]],
+    council: Optional[Dict[str, Any]] = None,
+    **extra: Any,
 ):
     """
     Add an assistant message with all 3 stages to a conversation.
@@ -141,19 +169,40 @@ def add_assistant_message(
         stage1: List of individual model responses
         stage2: List of model rankings
         stage3: Final synthesized response
+        council: Optional record of the council configuration that produced it
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
 
-    conversation["messages"].append({
-        "role": "assistant",
-        "stage1": stage1,
-        "stage2": stage2,
-        "stage3": stage3
-    })
+        conversation["messages"].append({
+            "role": "assistant",
+            "stage1": stage1,
+            "stage2": stage2,
+            "stage3": stage3,
+            "created_at": datetime.utcnow().isoformat(),
+            **({"council": council} if council else {}),
+            **extra,
+        })
 
-    save_conversation(conversation)
+        save_conversation(conversation)
+
+
+def append_round(conversation_id: str, message_index: int, round_record: Dict[str, Any]):
+    """
+    Append an extended-council round to an assistant message. Earlier
+    stages and rounds are never modified.
+    """
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
+        message = conversation["messages"][message_index]
+        if message.get("role") != "assistant":
+            raise ValueError("Rounds can only be added to an assistant message")
+        message.setdefault("rounds", []).append(round_record)
+        save_conversation(conversation)
 
 
 def update_conversation_title(conversation_id: str, title: str):
@@ -164,9 +213,20 @@ def update_conversation_title(conversation_id: str, title: str):
         conversation_id: Conversation identifier
         title: New title for the conversation
     """
-    conversation = get_conversation(conversation_id)
-    if conversation is None:
-        raise ValueError(f"Conversation {conversation_id} not found")
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
 
-    conversation["title"] = title
-    save_conversation(conversation)
+        conversation["title"] = title
+        save_conversation(conversation)
+
+
+def set_conversation_project(conversation_id: str, project_id: Optional[str]) -> Dict[str, Any]:
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None:
+            raise ValueError(f"Conversation {conversation_id} not found")
+        conversation["project_id"] = project_id
+        save_conversation(conversation)
+    return conversation
