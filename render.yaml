@@ -42,7 +42,7 @@ services:
       # The council is managed in the app's Settings tab. These optional
       # variables only seed the first saved council (comma-separated IDs).
       # - key: COUNCIL_MODELS
-      #   value: openai/gpt-6.3-astra,anthropic/claude-opus-5.5,google/gemini-4-argon
+      #   value: openai/gpt-6.3-astra,anthropic/claude-opus-5.6,google/gemini-4-neon
       # - key: CHAIRMAN_MODEL
       #   value: openai/gpt-6.3-astra
     # Holds conversations, settings, spending records, original documents

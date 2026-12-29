@@ -31,7 +31,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Graceful degradation: returns None on failure, continues with successful responses
 
 **`council.py`** - The Core Logic
-- Modes (`MODES`, chosen per question): `single` (one model, stage 1 only), `comparison` (all members, stage 1 only), `council` (stages 1-3), `extended` (council + optional rounds)
+- Modes (`MODES`, chosen per question): `single`, `comparison` (stage 1 only), `council` (stages 1-3), `extended` (council + optional rounds), `brainstorm` (ideas, then the chairman organises without culling), `research` (web research only). `auto` is resolved to one of these by `router.py` before anything runs
+- Members are identified by **member key**: the model ID, or `model#2`..`model#16` for further seats. Use `config.base_model(key)` for catalog lookups and API calls
 - `stage1_collect_responses()`: Parallel queries to all council models; each gets only `MEMBER_RULES` (no fabricated evidence, state assumptions, owner decides) + its assigned perspective + the question, never another answer
 - `stage2_collect_rankings()`:
   - Anonymizes responses as "Response A, B, C, etc."
@@ -42,7 +43,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - **Anonymous deliberation (owner decision, Part 6)**: no prompt in stage 2, stage 3, rounds or round syntheses names a model. `_label_heading` has no model option; `_evaluations_block` numbers evaluations; the chairman prompt says identities are withheld and it may be a member; `MEMBER_RULES` asks members not to state their identity; `knowledge.reference(..., anonymous=True)` names roles in excerpts sent to models. Identities stay in stored results and `metadata.label_to_model`; the UI shows an identity key under each synthesis. Tests: `tests/test_anonymity.py`
 - `stage3_synthesize_final()`: Chairman writes the 8 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
 - `dissent_record()`: rank spread / first- and last-place votes per response, computed from the raw rankings so the chairman cannot smooth dissent away
-- `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4
+- `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4. Kinds per mode are in `ROUND_MODES` (rebuttal, cross-examination, reconsideration, minority; `develop` for brainstorms)
 - Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model (nor does any later deliberation prompt)
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
@@ -56,7 +57,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`settings_store.py`**
 - Persistent JSON (`SETTINGS_PATH`, default next to `DATA_DIR`): multiple named council configs `{id, name, council_models, chairman_model, reasoning}`, `active_config_id`, and `ui` prefs (theme, stage expansion)
-- `reasoning` maps model ID -> `low|medium|high`, sent as OpenRouter's `reasoning: {effort}` on every call to that model
+- `reasoning` maps member key (or `chairman`) -> effort; `profile` is the council's intelligence level. Efforts a model doesn't support are refused on save
+- Settings version 2: the migration ADDS an "Updated council" (current models) and an `offer`; it never edits or switches a saved council. `specialists` = preferred model per area
 
 **`models_catalog.py`**
 - Fetches and caches the OpenRouter `/api/v1/models` catalog (TTL `MODEL_CATALOG_TTL`; failures back off 60s)
@@ -69,7 +71,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `RunTracker` (set in the `current_run` ContextVar from `run_context.py`, separate to avoid a circular import): every paid call goes through `begin_call` (bound from the real messages, refused if over the remaining reservation) and `finish_call` (provider `usage.cost` -> confirmed, tokens only -> computed, unknown outcome -> counted at the bound)
 - SQLite at `SPENDING_DB_PATH` (default `spending.db` next to `DATA_DIR`), tables `runs` and `calls`; `recover_interrupted()` on startup marks leftover active runs interrupted (single-worker assumption)
 - `summary()` / `limit_status()` / `get_balance()` (read-only `/credits` + `/key`; never purchases)
-- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40, rounds 2048)
+- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40, rounds 2048, research 4096 and 3 searches, research $5/day, external assistants $0 = off). Never raise a default without the owner's approval
 - `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
 
 **`projects.py`** / **`knowledge.py`** / **`export.py`** - Project workspaces (Part 5)
@@ -77,8 +79,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Uploads stream in 1 MB chunks into `PROJECTS_DIR/.incoming` (hash, incremental UTF-8 check, line count; never whole in memory), refused if free space would drop below `MIN_FREE_DISK_BYTES` (`StorageFull` -> 507). JSON is parsed only up to `MAX_JSON_PARSE_BYTES`; larger JSON is stored with `json_validated: false` and indexed as text. Version meta has `lines` and `origin` (`{"type": "upload"}`; reserved for a future read-only Google Drive sync: `google_drive`, file_id, revision_id, modified_time, web_link)
 - `iter_lines`/`read_lines`: windows of exact text by line number (the viewer pages 1,000 lines; an over-long line is cut and listed in `truncated_lines`)
 - Exports (`export.write_project_json/markdown`) stream documents from disk into a temp file under the data root, then `FileResponse`
-- Entry kinds: decision, recommendation, hypothesis, rejected, question. `add_entry` enforces: AI author only recommendation/hypothesis/question; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
-- `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25. `build_context()` = instructions + labelled `[S#]` excerpts + rules
+- Entry kinds: decision, recommendation, hypothesis, rejected, question, founder_statement, assumption, parked, conflict, risk, priority. Decisions have `decision_type` (final/conditional/delegated) and may `supersedes` another (kept, derived status `superseded`). `add_entry` enforces: AI author only recommendation/hypothesis/question/assumption/conflict/risk; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
+- `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25, fused with vector similarity (`matched`: words/meaning). Also `chronology()`, `possible_conflicts()`, collections and `linked_projects` (one-way, owner-set). `build_context()` = instructions + labelled `[S#]` excerpts + rules
 - Context injection: `run_context.current_project_text` set in `_tracked`; `openrouter.query_model` merges it into the system message via `with_project_context` BEFORE `begin_call` (so per-call bounds include it), for every stage except `title`. `_Plan(project_text)` adds the same tokens to every non-title estimate item. Context is computed once per run (`_project_context`) for estimate + run, stored as `context` (sources, not text) on the message / round
 - Rounds exclude the current conversation from retrieval; question runs don't
 - `export.py`: conversation markdown/json, project json bundle (all document versions verbatim) and markdown; text reproduced exactly (fences sized to content)
@@ -90,8 +92,29 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `build_archive()`: zip + `manifest.json` of SHA-256s (no knowledge.db: derived). `verify_archive()` checks paths (allow-list, no traversal), hashes, size (`MAX_RESTORE_BYTES`), data format. Restores are queued (`stage_restore`) and applied at the next start; `_swap_in` moves current data into `backups/*-before-restore-*` (nothing deleted) and drops the search index
 - CLI: `python -m backend.backup list|snapshot|archive|restore-snapshot NAME|restore-archive PATH`
 
+**`intelligence.py`** / **`router.py`** / **`runs.py`** - Orchestration
+- `runs.plan_question()` is the single path from a question to a priced plan; the UI, the estimate endpoint and MCP all use it. `start_run()` reserves and launches
+- Effort precedence: question > project > council; within a layer an explicit effort beats a profile. `fit()` maps an unsupported level to the nearest supported one and returns a note that is always shown. Levels come from the catalog, else `KNOWN_EFFORTS`, else generic
+- Only the `auto` profile may step down to fit limits (with a warning). Anything the owner chose explicitly runs as asked or is refused
+- `router.route()` is deterministic (regex), makes no paid call, and always returns a `reason`
+
+**`research.py`**
+- Researcher (web search server tool, engine named in `WEB_SEARCH_ENGINE`) -> `check_sources()` opens cited pages (public addresses only, SSRF-safe, no model) -> a different model checks and looks for contrary evidence
+- `claim_status()` never shows a "verified fact" whose quote wasn't found. Records live in `RESEARCH_DIR`, scoped to a project; `find_similar()` offers reuse
+- All web text is untrusted: it reaches models only inside the nonce fence
+
+**`semantic.py`**
+- Static word vectors from the bundled `wordllama` weights read directly (no torch, no network). `available()` False -> keyword search only. Vectors are stored in the derived knowledge.db
+
+**`chief_of_staff.py`**: project brief assembled from the register, no model
+
+**`agents.py`** / **`mcp_server.py`** - External assistants (`docs/EXTERNAL-ASSISTANTS.md`)
+- `/mcp`: stateless, tools-only MCP (2026-07-28 plus the older initialize handshake). Tokens stored as hashes in `AGENTS_PATH`, left out of backups and exports
+- Scopes, project list and three budgets per token, plus the global `autonomous_*` allowance (default 0 = off) enforced inside `spending.reserve`. Runs carry `source = agent:<id>`; identical requests within 24 h return the earlier result
+- Never add a tool that changes settings, limits or the decision register
+
 **`main.py`**
-- `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
+- `require_login` middleware gates every route except `PUBLIC_PATHS` (`/login`, `/api/health`, two static icons) and `/mcp` (its own bearer tokens); `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
 - Login lockout keys on `auth.client_ip()` (the rightmost `TRUSTED_PROXY_HOPS` entry of X-Forwarded-For: uvicorn with `--forwarded-allow-ips='*'` would give the client-forgeable leftmost one) plus a global failure limit
 - `/api/health` also probes that the data disk is writable (503 otherwise)
 - Backups API: `GET /api/backups`, `POST /api/backups/snapshot`, `GET /api/backups/download`, `POST /api/backups/restore {name}`, `POST /api/backups/restore-upload` (zip, verified now, applied at restart), `DELETE /api/backups/restore`
@@ -117,12 +140,13 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - The question draft lives in App so it survives tab switches and is restored if the council refuses to run
 - Handles message sending and metadata storage
 - Mode selector in the composer (remembered as `ui.default_mode`); rounds are requested from the answer, each opens the cost sheet in `round` mode (always requires approval)
-- Projects tab: `ProjectWorkspace.jsx` (Overview, Documents, Knowledge, Search); `SaveToProjectSheet.jsx` saves verbatim AI quotes; `ProjectSources.jsx` shows what was sent; history scope (all / none / project) is kept in localStorage
+- Composer: `QuestionOptions.jsx` (mode, intelligence, one-off options) with data in `questionOptions.js`; `ResearchReport.jsx`, `RunDetails.jsx` (why this route, efforts), `ExternalAssistants.jsx`, `IntelligenceSettings.jsx`
+- Projects tab: `ProjectWorkspace.jsx` (Overview with `ProjectBrief`, Documents, Knowledge, Research, Explore, Settings with `ProjectIntelligence`); `SaveToProjectSheet.jsx` saves verbatim AI quotes; `ProjectSources.jsx` shows what was sent; history scope (all / none / project) is kept in localStorage
 - `AssistantMessage.jsx` renders by mode; `Deliberation.jsx` holds the dissent record and rounds; `PerspectiveLibrary.jsx` edits the library
 
 **`components/ChatInterface.jsx`**
 - Multiline textarea (3 rows, resizable)
-- Enter to send, Shift+Enter for new line
+- Enter to send, Shift+Enter for new line; on touch devices Enter inserts a new line and only the Send button submits
 - User messages wrapped in markdown-content class for padding
 
 **`components/CouncilSettings.jsx` / `ModelPicker.jsx`**
@@ -149,7 +173,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`components/Stage3.jsx`**
 - Final synthesized answer from chairman
-- Green-tinted background (#f0fff0) to highlight conclusion
+- Green-tinted background (`--success-soft`) to highlight conclusion
 
 **Styling (`*.css`)**
 - Light and dark themes via CSS variables in `index.css` (`:root` / `:root[data-theme='dark']`); `theme.js` resolves system/light/dark and an inline script in `index.html` applies it before first paint
@@ -161,7 +185,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 ## Key Design Decisions
 
 ### Perspectives
-- Library in settings (`perspectives`: id, name, instructions, builtin), seeded with 8 roles; editable/deletable/restorable; independent of models
+- Library in settings (`perspectives`: id, name, instructions, builtin), seeded with 15 roles; editable/deletable/restorable; independent of models
 - Each config maps member model -> perspective id (`perspectives`); a snapshot is stored in the message's `council` record so later library edits don't rewrite history
 
 ### Stage 2 Prompt Format
@@ -173,7 +197,7 @@ The Stage 2 prompt is very specific to ensure parseable output:
 4. No additional text after ranking section
 ```
 
-This strict format allows reliable parsing while still getting thoughtful evaluations. Part 4 added one sentence to step 1 (flag unsupported or fabricated claims; agreement is not evidence) and perspective labels on responses; the ranking format and parser are unchanged.
+This strict format allows reliable parsing while still getting thoughtful evaluations. Step 1 also asks evaluators to flag unsupported or fabricated claims and says that agreement is not evidence. Each response is labelled with its perspective, if it has one.
 
 ### De-anonymization Strategy
 - Models receive: "Response A", "Response B", etc.
@@ -185,7 +209,7 @@ This strict format allows reliable parsing while still getting thoughtful evalua
 ### Error Handling Philosophy
 - Continue with successful responses if some models fail (graceful degradation)
 - Never fail the entire request due to single model failure
-- Log errors but don't expose to user unless all models fail
+- Log errors; the UI names the models that did not respond and why (e.g. HTTP 403 for a model the account may not use)
 
 ### UI/UX Transparency
 - All raw outputs are inspectable via tabs
@@ -212,7 +236,7 @@ All backend modules use relative imports (e.g., `from .config import ...`) not a
 All ReactMarkdown components must be wrapped in `<div className="markdown-content">` for proper spacing. This class is defined globally in `index.css`.
 
 ### Model Configuration
-Councils are configured in the app (Settings) and stored by `settings_store`. `backend/config.py` holds only the seed: openai/gpt-6.3-astra, anthropic/claude-opus-5.5, google/gemini-4-argon, with GPT-6.3 Astra as chairman per user preference. Chairman can be same or different from council members.
+Councils are configured in the app (Settings) and stored by `settings_store`. `backend/config.py` holds only the seed: openai/gpt-6.3-astra, anthropic/claude-opus-5.6, google/gemini-4-neon, with GPT-6.3 Astra as chairman per user preference. Chairman can be same or different from council members.
 
 ## Common Gotchas
 
@@ -225,19 +249,16 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Future Enhancement Ideas
 
-- Streaming responses instead of batch loading
-- Export conversations to markdown/PDF
+- Token-level streaming of model answers (stages already stream as server-sent events)
+- Export conversations to PDF (Markdown and JSON exist)
 - Model performance analytics over time
 - Custom ranking criteria (not just accuracy/insight)
-- Support for reasoning models (o1, etc.) with special handling
 
 ## Testing Notes
 
-CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity.
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP (the official SDK client tests need Python >= 3.11). `uv run pytest -n 4` runs in parallel.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
-
-Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 
 ## Data Flow Summary
 

@@ -70,6 +70,13 @@ owner="$(docker exec "$NAME" stat -c %u /var/data/conversations)"
 [ "$owner" = 10001 ] || fail "data dir owned by $owner"
 pass "persistent data directory owned by the runtime user"
 
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/mcp" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')" = 401 ] || fail "/mcp should need an access token"
+pass "external assistant endpoint refuses callers without a token (401)"
+docker exec "$NAME" python -c 'from backend import semantic; assert semantic.available()' \
+  || fail "bundled word vectors missing: search by meaning would be off"
+pass "search by meaning works offline in the image"
+
 api GET /api/settings >/dev/null   # creates the saved settings, as opening Settings does
 cid="$(api POST /api/conversations -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 pid="$(api POST /api/projects -H 'Content-Type: application/json' -d '{"name":"Smoke"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"

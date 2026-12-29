@@ -578,7 +578,7 @@ def _scoped_problem(conn, starts: Dict[str, str], estimate: Dict[str, Any], limi
         if any(cap <= 0 for _, cap in caps.values()):
             return SpendingBlocked(
                 "autonomous_disabled", "Paid consultations by external assistants are off. The owner turns them on by "
-                "setting a daily and a monthly allowance in the app (Settings, External assistants).", status=403)
+                "setting a daily and a monthly allowance in the app (Spending, Edit limits).", status=403)
         if amount > (agent_budget.get("per_request_usd") or 0.0):
             return SpendingBlocked(
                 "agent_request_limit", f"This consultation could cost up to ${amount:.2f}; this assistant may spend at "
