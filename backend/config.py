@@ -33,7 +33,6 @@ COUNCIL_MODELS = _env_list("COUNCIL_MODELS", [
 
 # The council this app shipped with before; used only to recognise an
 # installation that could be offered the updated council (never auto-switched).
-PREVIOUS_COUNCIL_MODELS = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.5", "google/gemini-4-argon"]
 
 # Chairman model - synthesizes final response
 CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "").strip() or "openai/gpt-6.3-astra"

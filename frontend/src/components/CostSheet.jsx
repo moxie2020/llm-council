@@ -1,12 +1,37 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CloseIcon, ChevronIcon } from './Icons';
-import { formatUsd, shortModel, STAGE_LABELS, MODE_LABELS, ROUND_LABELS } from './money';
+import { baseModel, formatUsd, shortModel, STAGE_LABELS, MODE_LABELS, ROUND_LABELS } from './money';
+import { EFFORT_LABELS } from './questionOptions';
 import './Spending.css';
+
+/** Reasoning level per call group, with a note wherever it differs from what was asked. */
+function EffortList({ council }) {
+  const rows = Object.entries(council?.effort_detail || {});
+  if (!rows.length) return null;
+  return (
+    <section>
+      <h3 className="cost-section-title">Reasoning effort</h3>
+      <ul className="cost-rows">
+        {rows.map(([key, d]) => (
+          <li key={key} className="cost-row">
+            <span className="cost-row-main">
+              <span className="cost-row-name">{key === 'chairman' ? `Chairman · ${shortModel(d.model)}` : shortModel(key)}</span>
+              <span className="cost-row-sub">{d.note || d.source}</span>
+            </span>
+            <span className="cost-row-amount">{EFFORT_LABELS[d.effort] || 'Model default'}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 function roleOf(model, council) {
   const roles = [];
-  if (council?.council_models?.includes(model)) roles.push('Member');
+  if (council?.council_models?.some((m) => baseModel(m) === model)) roles.push('Member');
   if (council?.chairman_model === model) roles.push('Chairman');
+  if (council?.research?.researcher === model) roles.push('Researcher');
+  if (council?.research?.checker === model) roles.push('Research check');
   if (!roles.length) roles.push('Title');
   return roles.join(' · ');
 }
@@ -43,7 +68,7 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
   const roundKind = estimate?.round_kind;
   const heading = mode === 'round'
     ? `Approve ${ROUND_LABELS[roundKind]?.toLowerCase() || 'extra'} round`
-    : mode === 'confirm' ? 'Confirm council run' : 'Cost estimate';
+    : mode === 'confirm' ? 'Confirm this run' : 'Cost estimate';
 
   return (
     <div className="sheet-backdrop" onClick={onCancel}>
@@ -69,11 +94,15 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
               </span>
               <span className="cost-total-value">{formatUsd(total)}</span>
               <span className="cost-total-note">
-                Upper bound covering every call in this {mode === 'round' ? 'round (each member, then the chairman’s updated synthesis)' : 'mode'}, reasoning
-                {estimate.title_enabled ? ' and the title' : ''}, with a {Math.round((estimate.safety_margin - 1) * 100)}% safety
-                margin. This amount is reserved against your limits until the run finishes; actual
-                cost is usually much lower.
+                Upper bound for every call{estimate.title_enabled ? ' and the title' : ''}, reserved until the run finishes.
+                Actual cost is usually much lower.
               </span>
+              {(estimate.reasoning_usd > 0 || estimate.research_usd > 0) && (
+                <span className="cost-total-note">
+                  Includes up to {formatUsd(estimate.reasoning_usd)} for reasoning
+                  {estimate.research_usd > 0 && ` and ${formatUsd(estimate.research_usd)} for web research`}.
+                </span>
+              )}
             </div>
           )}
 
@@ -145,6 +174,8 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
               </ul>
             </section>
           )}
+
+          <EffortList council={data?.council} />
 
           {limits && (
             <section>

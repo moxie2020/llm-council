@@ -4,7 +4,9 @@ import Stage3 from './Stage3';
 import CostSummary from './CostSummary';
 import { DissentRecord, Rounds } from './Deliberation';
 import ProjectSources from './ProjectSources';
-import { MODE_LABELS } from './money';
+import ResearchReport from './ResearchReport';
+import RunDetails from './RunDetails';
+import { MODE_LABELS, baseModel, shortModel } from './money';
 
 /** Models that did not answer, from live events or the saved record. */
 function failedMembers(msg) {
@@ -40,6 +42,7 @@ function Loading({ text }) {
 const STAGE1_TITLE = {
   single: 'Answer',
   comparison: 'Independent responses',
+  brainstorm: 'Ideas, one list per member',
   council: 'Stage 1: Independent Responses',
   extended: 'Stage 1: Independent Responses',
 };
@@ -49,16 +52,19 @@ export default function AssistantMessage({
 }) {
   // onSave(part, response, label): offered only for project conversations, once the answer is stored
   const save = onSave && !msg.loading?.stage1 && !msg.loading?.stage3 && !isLoadingLast(isLast, isLoading) ? onSave : null;
-  const mode = msg.mode || msg.council?.mode || 'council';
+  const mode = msg.mode || msg.council?.mode || (msg.loading ? null : 'council');
   const deliberative = mode === 'council' || mode === 'extended';
+  const chaired = deliberative || mode === 'brainstorm';
+  const reasons = msg.failureReasons || msg.metadata?.failure_reasons || {};
+  const unknown = msg.unknownCitations || msg.metadata?.unknown_citations || [];
   const failed = failedMembers(msg);
   const answerOnly = mode === 'single' || mode === 'comparison';
 
   return (
     <div className="assistant-message">
       <div className="message-label">
-        {MODE_LABELS[mode] || 'LLM Council'}
-        {msg.council && <span className="message-council"> · {msg.council.config_name}</span>}
+        {MODE_LABELS[mode] || 'Choosing the approach…'}
+        {msg.council && msg.council.config_name !== MODE_LABELS[mode] && <span className="message-council"> · {msg.council.config_name}</span>}
       </div>
 
       <ProjectSources context={msg.context} />
@@ -67,7 +73,25 @@ export default function AssistantMessage({
 
       {failed.length > 0 && (
         <div className="notice notice-warning stage-notice">
-          Did not respond (no substitute used): {failed.join(', ')}
+          Did not respond (no substitute used):
+          {failed.map((m) => (
+            <div key={m}><strong>{shortModel(m)}</strong>{reasons[baseModel(m)] && `: ${reasons[baseModel(m)]}`}</div>
+          ))}
+        </div>
+      )}
+
+      <RunDetails council={msg.council} />
+
+      {msg.loading?.research && <Loading text="Searching the web…" />}
+      {msg.research && (
+        <ResearchReport record={msg.research} reused={!!msg.council?.research?.reused} defaultOpen={mode === 'research'}
+          onSave={save && ((part, r, label) => save(part, r, label))} />
+      )}
+      {msg.loading?.check && <Loading text="Checking the sources and findings…" />}
+      {unknown.length > 0 && (
+        <div className="notice notice-error stage-notice">
+          The answer cites source labels that were never given to it: {unknown.map((u) => `[${u}]`).join(', ')}. Treat
+          those statements as unsupported.
         </div>
       )}
 
@@ -110,9 +134,9 @@ export default function AssistantMessage({
       )}
 
       {/* Stage 3: chairman synthesis */}
-      {msg.loading?.stage3 && <Loading text="Stage 3: chairman synthesis…" />}
-      {deliberative && msg.stage3 && (
-        <Stage3 finalResponse={msg.stage3} defaultOpen labelToModel={msg.metadata?.label_to_model} onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
+      {msg.loading?.stage3 && <Loading text={mode === 'brainstorm' ? 'Collecting the ideas…' : 'Stage 3: chairman synthesis…'} />}
+      {chaired && msg.stage3 && (
+        <Stage3 title={mode === 'brainstorm' ? 'All ideas together' : undefined} finalResponse={msg.stage3} defaultOpen labelToModel={msg.metadata?.label_to_model} onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
       )}
 
       {msg.error && (
@@ -136,9 +160,10 @@ export default function AssistantMessage({
 
       <CostSummary cost={costFor(msg, conversation)} />
 
-      {mode === 'extended' && (
+      {(mode === 'extended' || mode === 'brainstorm') && (
         <Rounds
           message={msg}
+          mode={mode}
           costs={conversation.costs}
           onRequestRound={onRequestRound}
           busy={roundBusy || isLoading}

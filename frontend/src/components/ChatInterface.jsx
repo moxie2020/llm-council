@@ -2,12 +2,13 @@ import { useEffect, useRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import AssistantMessage from './AssistantMessage';
 import CostSummary from './CostSummary';
-import { formatUsd, MODE_LABELS, MODE_HELP } from './money';
+import QuestionOptions from './QuestionOptions';
+import { formatUsd, MODE_LABELS, shortModel } from './money';
 import { api } from '../api';
 import './Projects.css';
 import './ChatInterface.css';
 
-const short = (model) => model?.split('/')[1] || model;
+const short = shortModel;
 
 function CouncilBanner({ activeConfig, onOpenSettings }) {
   if (!activeConfig) return null;
@@ -65,69 +66,33 @@ function ConversationTools({ conversation, projects, onMoveConversation, disable
   );
 }
 
-function EstimateLine({ preview, estimating, onShowEstimate }) {
+/** What would run, why, and its maximum cost. */
+function EstimateLine({ preview, estimating, onShowEstimate, onReuseResearch }) {
   if (estimating) return <div className="cost-preview">Estimating cost…</div>;
   if (!preview) return null;
-  if (preview.blocked) {
-    return (
-      <div className="cost-preview cost-preview-blocked" role="status">
-        {preview.blocked.message}
-      </div>
-    );
-  }
-  const l = preview.limits;
+  const { council, limits: l, similar_research: similar } = preview;
   return (
-    <div className="cost-preview">
-      <span>Up to <strong>{formatUsd(preview.estimate.total_usd)}</strong></span>
-      {l && <span>· Today {formatUsd(l.day_spent_usd)} of {formatUsd(l.daily_limit_usd)}</span>}
-      {preview.requires_confirmation && <span>· needs confirmation</span>}
-      <button type="button" className="link-btn" onClick={onShowEstimate}>Details</button>
-    </div>
-  );
-}
-
-const MODE_ORDER = ['single', 'comparison', 'council', 'extended'];
-const MODE_SHORT = { single: 'Single', comparison: 'Compare', council: 'Council', extended: 'Extended' };
-
-function ModeSelector({ mode, onChange, singleModel, onSingleModelChange, activeConfig, disabled }) {
-  const candidates = activeConfig
-    ? [...new Set([activeConfig.chairman_model, ...activeConfig.council_models])]
-    : [];
-  return (
-    <div className="mode-selector">
-      <div className="segmented mode-segmented" role="radiogroup" aria-label="Mode">
-        {MODE_ORDER.map((m) => (
-          <button
-            key={m}
-            type="button"
-            role="radio"
-            aria-checked={mode === m}
-            className={mode === m ? 'active' : ''}
-            onClick={() => onChange(m)}
-            disabled={disabled}
-          >
-            {MODE_SHORT[m]}
-          </button>
-        ))}
-      </div>
-      <p className="mode-help">
-        <strong>{MODE_LABELS[mode]}:</strong> {MODE_HELP[mode]}
-      </p>
-      {mode === 'single' && candidates.length > 0 && (
-        <label className="single-model">
-          <span>Model</span>
-          <select
-            className="field"
-            value={singleModel || ''}
-            onChange={(e) => onSingleModelChange(e.target.value)}
-            disabled={disabled}
-          >
-            <option value="">{short(activeConfig.chairman_model)} (chairman)</option>
-            {candidates.filter((m) => m !== activeConfig.chairman_model).map((m) => (
-              <option key={m} value={m}>{short(m)}</option>
-            ))}
-          </select>
-        </label>
+    <div className={`cost-preview ${preview.blocked ? 'cost-preview-blocked' : ''}`} role="status">
+      {council?.routing && (
+        <span className="cost-preview-route">
+          <strong>{MODE_LABELS[council.mode]}</strong>
+          {council.mode === 'single' && ` · ${shortModel(council.council_models[0])}`}: {council.routing.reason}
+        </span>
+      )}
+      {preview.blocked ? <span>{preview.blocked.message}</span> : (
+        <>
+          <span>Up to <strong>{formatUsd(preview.estimate.total_usd)}</strong></span>
+          {l && <span>· Today {formatUsd(l.day_spent_usd)} of {formatUsd(l.daily_limit_usd)}</span>}
+          {preview.requires_confirmation && <span>· needs confirmation</span>}
+        </>
+      )}
+      {preview.estimate && <button type="button" className="link-btn" onClick={onShowEstimate}>Details</button>}
+      {similar && (
+        <span className="cost-preview-route">
+          You already have research on this from {similar.age_days === 0 ? 'today' : `${similar.age_days} day(s) ago`}
+          {similar.stale ? ' (may be out of date)' : ''}.{' '}
+          <button type="button" className="link-btn" onClick={() => onReuseResearch(similar)}>Use it instead</button>
+        </span>
       )}
     </div>
   );
@@ -150,8 +115,11 @@ export default function ChatInterface({
   onRefresh,
   runMode,
   onModeChange,
-  singleModel,
-  onSingleModelChange,
+  profile,
+  onProfileChange,
+  options,
+  onOptionsChange,
+  settings,
   onRequestRound,
   roundBusy,
   roundError,
@@ -203,6 +171,7 @@ export default function ChatInterface({
     );
   }
 
+  const busy = isLoading || estimating || roundBusy || Boolean(conversation.active_run);
   const saveFor = (index) => conversation.project_id && onSaveToProject
     ? (part, response, label) => onSaveToProject({
       conversationId: conversation.id, messageIndex: index, part, text: response.response, model: response.model, label,
@@ -223,7 +192,7 @@ export default function ChatInterface({
         {conversation.messages.length === 0 ? (
           <div className="empty-state">
             <h2>Start a conversation</h2>
-            <p>Ask a question to consult the LLM Council</p>
+            <p>Try “Research this thoroughly”, “Ask Opus whether…”, “Give me the strongest opposing argument” or “Convene the full council”.</p>
           </div>
         ) : (
           conversation.messages.map((msg, index) => (
@@ -255,6 +224,13 @@ export default function ChatInterface({
           ))
         )}
 
+        {conversation.consultation && (
+          <div className="notice stage-notice">
+            Asked by an external assistant: <strong>{conversation.consultation.agent_name}</strong>. Its cost came from
+            that assistant’s allowance.
+          </div>
+        )}
+
         {conversation.active_run && !isLoading && (
           <div className="notice notice-warning stage-notice" role="status">
             A council run for this conversation is still in progress on the server. This page checks for the result automatically.{' '}
@@ -282,48 +258,54 @@ export default function ChatInterface({
         <div ref={messagesEndRef} />
       </div>
 
-      {conversation.messages.length === 0 && (
-        <div className="composer">
-          {sendError && (
-            <div className="notice notice-error composer-error" role="alert">
-              {sendError.message}
-              {' '}
-              {sendError.code === 'model_unavailable' && (
-                <button className="link-btn" onClick={onOpenSettings}>Open settings</button>
-              )}
-            </div>
-          )}
-          <ModeSelector
-            mode={runMode}
-            onChange={onModeChange}
-            singleModel={singleModel}
-            onSingleModelChange={onSingleModelChange}
-            activeConfig={activeConfig}
-            disabled={isLoading || estimating}
+      <div className="composer">
+        {sendError && (
+          <div className="notice notice-error composer-error" role="alert">
+            {sendError.message}{' '}
+            {sendError.code === 'model_unavailable' && (
+              <button className="link-btn" onClick={onOpenSettings}>Open settings</button>
+            )}
+          </div>
+        )}
+        <form className="input-form" onSubmit={handleSubmit}>
+          <textarea
+            className="message-input"
+            placeholder={conversation.messages.length ? 'Ask a follow-up…' : 'Ask anything, in your own words…'}
+            aria-label="Your question"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={busy}
+            rows={conversation.messages.length ? 1 : 3}
+            enterKeyHint="enter"
           />
-          <form className="input-form" onSubmit={handleSubmit}>
-            <textarea
-              className="message-input"
-              placeholder="Ask your question..."
-              aria-label="Your question"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              disabled={isLoading || estimating}
-              rows={3}
-              enterKeyHint="enter"
-            />
-            <button
-              type="submit"
-              className="send-button btn btn-primary"
-              disabled={!input.trim() || isLoading || estimating}
-            >
-              {estimating ? 'Checking…' : 'Send'}
-            </button>
-          </form>
-          <EstimateLine preview={preview} estimating={estimating} onShowEstimate={onShowEstimate} />
-        </div>
-      )}
+          <button type="submit" className="send-button btn btn-primary" disabled={!input.trim() || busy}>
+            {estimating ? 'Checking…' : 'Send'}
+          </button>
+        </form>
+        <QuestionOptions
+          mode={runMode}
+          onModeChange={onModeChange}
+          profile={profile}
+          onProfileChange={onProfileChange}
+          options={options}
+          onChange={onOptionsChange}
+          settings={settings}
+          activeConfig={activeConfig}
+          projectId={conversation.project_id}
+          hasHistory={conversation.messages.length > 0}
+          disabled={busy}
+        />
+        <EstimateLine
+          preview={preview}
+          estimating={estimating}
+          onShowEstimate={onShowEstimate}
+          onReuseResearch={(r) => {
+            onOptionsChange({ researchId: r.id, researchTitle: r.question, research: 'none' });
+            if (runMode === 'research' || runMode === 'auto') onModeChange('single');
+          }}
+        />
+      </div>
     </div>
   );
 }

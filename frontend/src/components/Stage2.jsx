@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
+import { shortModel } from './money';
 import './Stage2.css';
 
 function deAnonymizeText(text, labelToModel) {
@@ -9,7 +10,7 @@ function deAnonymizeText(text, labelToModel) {
   let result = text;
   // Replace each "Response X" with the actual model name
   Object.entries(labelToModel).forEach(([label, model]) => {
-    const modelShortName = model.split('/')[1] || model;
+    const modelShortName = shortModel(model);
     result = result.replace(new RegExp(label, 'g'), `**${modelShortName}**`);
   });
   return result;
@@ -29,7 +30,7 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings, defa
     <Collapsible
       className="stage2"
       title="Stage 2: Peer Rankings"
-      subtitle={leader ? `Top ranked: ${leader.model.split('/')[1] || leader.model}` : `${rankings.length} evaluations`}
+      subtitle={leader ? `Top ranked: ${shortModel(leader.model)}` : `${rankings.length} evaluations`}
       defaultOpen={defaultOpen}
     >
       <h4>Raw Evaluations</h4>
@@ -47,7 +48,7 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings, defa
             className={`tab ${activeTab === index ? 'active' : ''}`}
             onClick={() => setActiveTab(index)}
           >
-            {rank.model.split('/')[1] || rank.model}
+            {shortModel(rank.model)}
           </button>
         ))}
       </div>
@@ -90,7 +91,7 @@ export default function Stage2({ rankings, labelToModel, aggregateRankings, defa
               <div key={index} className="aggregate-item">
                 <span className="rank-position">#{index + 1}</span>
                 <span className="rank-model">
-                  {agg.model.split('/')[1] || agg.model}
+                  {shortModel(agg.model)}
                 </span>
                 <span className="rank-score">
                   Avg: {agg.average_rank.toFixed(2)}

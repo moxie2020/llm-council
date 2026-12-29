@@ -1,5 +1,6 @@
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
+import { shortModel } from './money';
 import './Stage3.css';
 
 /** The chairman's structured synthesis. Advice only: the owner decides. */
@@ -7,7 +8,7 @@ export default function Stage3({ finalResponse, defaultOpen = true, title = 'Sta
   if (!finalResponse) {
     return null;
   }
-  const chairman = finalResponse.model.split('/')[1] || finalResponse.model;
+  const chairman = shortModel(finalResponse.model);
   const missing = finalResponse.missing_sections || [];
 
   return (
@@ -19,6 +20,9 @@ export default function Stage3({ finalResponse, defaultOpen = true, title = 'Sta
             The chairman left out required sections: {missing.join(', ')}. Read the original responses and
             evaluations above for anything that may be missing. It was not asked again.
           </div>
+        )}
+        {finalResponse.truncated && (
+          <div className="notice notice-warning stage-notice">This synthesis reached its length limit and may be cut off.</div>
         )}
         <div className="final-text markdown-content">
           <ReactMarkdown>{finalResponse.response}</ReactMarkdown>

@@ -9,6 +9,7 @@ import SaveToProjectSheet from './components/SaveToProjectSheet';
 import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './components/Icons';
 import { api } from './api';
 import { applyTheme } from './theme';
+import { BLANK_OPTIONS, requestOptions } from './components/questionOptions';
 import './App.css';
 
 const VIEW_TITLES = { chat: 'Council', history: 'History', projects: 'Projects', spending: 'Spending', settings: 'Settings' };
@@ -46,13 +47,17 @@ function App() {
   const [costSheet, setCostSheet] = useState(null);
   // Live upper-bound estimate for the draft: { content, data }
   const [preview, setPreview] = useState(null);
-  // Operating mode for the next question, and the model for single mode ('' = chairman)
-  const [runMode, setRunMode] = useState('council');
-  const [singleModel, setSingleModel] = useState('');
+  // For the next question: which steps run, how hard the models think, and one-off choices
+  const [runMode, setRunMode] = useState('auto');
+  const [profile, setProfile] = useState('');
+  const [options, setOptions] = useState(BLANK_OPTIONS);
+  // Everything the server needs to know, as text so it can be compared
+  const optionsKey = JSON.stringify(requestOptions(runMode, profile, options));
   // Extended council rounds: busy flag and last error
   const [roundBusy, setRoundBusy] = useState(false);
   const [roundError, setRoundError] = useState(null);
   const idempotency = useRef(null);
+  const started = useRef(false);
   // Project workspaces: list, which conversations the history shows ('all' | 'none' | project id),
   // the project open in the Projects tab, and the "save to project" sheet
   const [projects, setProjects] = useState([]);
@@ -109,8 +114,16 @@ function App() {
 
   // Load conversations and settings on mount
   useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    // Open ready to type: reuse an unused conversation if there is one, else create it
     api.listConversations()
-      .then(setConversations)
+      .then(async (list) => {
+        const unused = list.find((c) => c.message_count === 0 && !c.project_id && !c.consultation);
+        const open = unused || await api.createConversation();
+        setConversations(unused ? list : [{ ...open, message_count: 0 }, ...list]);
+        setCurrentConversationId((id) => id || open.id);
+      })
       .catch((error) => console.error('Failed to load conversations:', error));
     api.listProjects()
       .then(setProjects)
@@ -119,7 +132,8 @@ function App() {
       .then((data) => {
         setSettings(data);
         applyTheme(data.ui?.theme);
-        setRunMode(data.ui?.default_mode || 'council');
+        setRunMode(data.ui?.default_mode || 'auto');
+        setProfile(data.ui?.default_profile === 'default' ? '' : data.ui?.default_profile || '');
       })
       .catch((error) => {
         console.error('Failed to load settings:', error);
@@ -140,14 +154,12 @@ function App() {
     const content = draft.trim();
     if (!content || !currentConversationId || view !== 'chat') return;
     const timer = setTimeout(() => {
-      api.estimate(currentConversationId, draft, { mode: runMode, singleModel })
-        .then((data) => setPreview({
-          content: draft, conversationId: currentConversationId, mode: runMode, singleModel, data,
-        }))
+      api.estimate(currentConversationId, draft, JSON.parse(optionsKey))
+        .then((data) => setPreview({ content: draft, conversationId: currentConversationId, optionsKey, data }))
         .catch(() => setPreview(null));
     }, 700);
     return () => clearTimeout(timer);
-  }, [draft, currentConversationId, view, runMode, singleModel]);
+  }, [draft, currentConversationId, view, optionsKey]);
 
   /** New conversation: in the given project, else in the project the history is showing. */
   const handleNewConversation = async (projectId) => {
@@ -160,6 +172,7 @@ function App() {
       ]);
       if (target) loadProjects();
       setCurrentConversationId(newConv.id);
+      setOptions(BLANK_OPTIONS);
       setSendError(null);
       setView('chat');
     } catch (error) {
@@ -169,6 +182,7 @@ function App() {
 
   const handleSelectConversation = (id) => {
     setCurrentConversationId(id);
+    setOptions(BLANK_OPTIONS);
     setSendError(null);
     setRoundError(null);
     setView('chat');
@@ -253,7 +267,7 @@ function App() {
    * paid run (the server answers 409 duplicate instead).
    */
   const keyFor = (content) => {
-    const signature = `${runMode}|${singleModel}|${content}`;
+    const signature = `${currentConversationId}|${optionsKey}|${content}`;
     if (idempotency.current?.signature !== signature) {
       idempotency.current = { signature, key: newIdempotencyKey() };
     }
@@ -266,10 +280,15 @@ function App() {
     handleUiChange({ default_mode: mode });
   };
 
+  const handleProfileChange = (value) => {
+    setProfile(value);
+    handleUiChange({ default_profile: value || 'default' });
+  };
+
   const showEstimateSheet = async (content, mode) => {
     setEstimating(true);
     try {
-      const data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
+      const data = await api.estimate(currentConversationId, content, JSON.parse(optionsKey));
       setCostSheet({ data, mode, content });
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost.' });
@@ -285,7 +304,7 @@ function App() {
     setEstimating(true);
     let data;
     try {
-      data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
+      data = await api.estimate(currentConversationId, content, JSON.parse(optionsKey));
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
       setEstimating(false);
@@ -388,6 +407,7 @@ function App() {
           // The server reserved the cost and owns the run now.
           idempotency.current = null;
           setDraft('');
+          setOptions(BLANK_OPTIONS);
           setCurrentConversation((prev) => ({
             ...prev,
             messages: [
@@ -399,8 +419,8 @@ function App() {
                 stage2: null,
                 stage3: null,
                 metadata: null,
-                mode: runMode,
-                loading: { stage1: false, stage2: false, stage3: false },
+                mode: runMode === 'auto' ? null : runMode,
+                loading: {},
               },
             ],
           }));
@@ -416,6 +436,27 @@ function App() {
           });
           break;
 
+        case 'research_start':
+          setStageLoading('research', true);
+          break;
+
+        case 'research_report':
+          updateLast((last) => ({ research: event.data, loading: { ...last.loading, research: false, check: true } }));
+          break;
+
+        case 'research_complete':
+          updateLast((last) => ({
+            research: event.data,
+            researchFailed: event.failed,
+            failureReasons: { ...last.failureReasons, ...event.failure_reasons },
+            loading: { ...last.loading, research: false, check: false },
+          }));
+          break;
+
+        case 'citation_check':
+          updateLast({ unknownCitations: event.unknown });
+          break;
+
         case 'stage1_start':
           setStageLoading('stage1', true);
           break;
@@ -424,6 +465,7 @@ function App() {
           updateLast((last) => ({
             stage1: event.data,
             failedModels: event.failed_models || [],
+            failureReasons: { ...last.failureReasons, ...event.failure_reasons },
             loading: { ...last.loading, stage1: false },
           }));
           break;
@@ -468,7 +510,7 @@ function App() {
           console.error('Stream error:', event.message);
           updateLast({
             error: event.message,
-            loading: { stage1: false, stage2: false, stage3: false },
+            loading: {},
           });
           break;
 
@@ -479,7 +521,7 @@ function App() {
 
     try {
       await api.sendMessageStream(conversationId, content, onEvent, {
-        idempotencyKey, approvedMaxUsd, mode: runMode, singleModel,
+        idempotencyKey, approvedMaxUsd, options: JSON.parse(optionsKey),
       });
     } catch (error) {
       console.error('Failed to send message:', error);
@@ -487,7 +529,7 @@ function App() {
       if (error.streamLost) {
         // The run is reserved and keeps going on the server.
         updateLast({
-          loading: { stage1: false, stage2: false, stage3: false },
+          loading: {},
           error: 'Connection lost. The council keeps running on the server and its cost is recorded; this page will show the result when it is ready.',
           streamLost: true,
         });
@@ -547,6 +589,7 @@ function App() {
             onProjectsChanged={() => { loadProjects(); loadConversations(); }}
             onNewConversation={(pid) => { setScope(pid); handleNewConversation(pid); }}
             onOpenConversation={handleSelectConversation}
+            settings={settings}
           />
         ) : view === 'spending' ? (
           <SpendingDashboard onOpenConversation={handleSelectConversation} />
@@ -556,6 +599,8 @@ function App() {
             settingsError={settingsError}
             onSettingsChange={setSettings}
             onReload={loadSettings}
+            projects={projects}
+            onOpenConversation={handleSelectConversation}
             onUiChange={handleUiChange}
           />
         ) : (
@@ -573,14 +618,17 @@ function App() {
             estimating={estimating}
             preview={
               preview && preview.content === draft && preview.conversationId === currentConversationId
-                && preview.mode === runMode && preview.singleModel === singleModel
+                && preview.optionsKey === optionsKey
                 ? preview.data
                 : null
             }
             runMode={runMode}
             onModeChange={handleModeChange}
-            singleModel={singleModel}
-            onSingleModelChange={setSingleModel}
+            profile={profile}
+            onProfileChange={handleProfileChange}
+            options={options}
+            onOptionsChange={(patch) => setOptions((o) => ({ ...o, ...patch }))}
+            settings={settings}
             onRequestRound={handleRequestRound}
             roundBusy={roundBusy}
             roundError={roundError}

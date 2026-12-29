@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PlusIcon } from './Icons';
 import { api } from '../api';
+import ProjectBrief from './ProjectBrief';
+import ProjectExplore from './ProjectExplore';
+import ProjectIntelligence from './ProjectIntelligence';
+import ResearchLibrary from './ResearchLibrary';
 import { ENTRY_LABELS, formatDate, lowerLabel } from './projectLabels';
 import './Projects.css';
 
@@ -8,11 +12,22 @@ const TABS = [
   ['overview', 'Overview'],
   ['documents', 'Documents'],
   ['knowledge', 'Knowledge'],
-  ['search', 'Search'],
+  ['research', 'Research'],
+  ['search', 'Explore'],
+  ['settings', 'Settings'],
 ];
 
-const OWNER_KINDS = ['decision', 'hypothesis', 'rejected', 'question'];
-const KIND_ORDER = ['decision', 'recommendation', 'hypothesis', 'rejected', 'question'];
+const OWNER_KINDS = [
+  'decision', 'priority', 'founder_statement', 'question', 'risk', 'assumption', 'hypothesis', 'parked', 'conflict', 'rejected',
+];
+const RESOLVABLE = ['question', 'conflict', 'risk', 'assumption', 'parked', 'priority', 'hypothesis'];
+const DETAILS = [
+  ['rationale', 'Why'], ['alternatives', 'Alternatives considered'], ['evidence', 'Evidence'], ['reconsider_if', 'Reconsider if'],
+];
+const KIND_ORDER = [
+  'priority', 'decision', 'recommendation', 'conflict', 'question', 'risk', 'founder_statement', 'assumption', 'hypothesis',
+  'parked', 'rejected',
+];
 
 function Status({ status }) {
   if (!status) return null;
@@ -89,7 +104,35 @@ function ProjectList({ projects, onOpen, onCreated }) {
   );
 }
 
-function Overview({ project, onChanged, onNewConversation, onOpenConversation, onDeleted }) {
+function Overview({ project, onNewConversation, onOpenConversation }) {
+  return (
+    <>
+      <ProjectBrief project={project} />
+      <section className="card">
+        <h2 className="card-title">Conversations</h2>
+        {project.conversations.length === 0
+          ? <p className="settings-muted">No conversations in this project yet.</p>
+          : (
+            <ul className="project-list">
+              {project.conversations.map((c) => (
+                <li key={c.id}>
+                  <button className="project-item" onClick={() => onOpenConversation(c.id)}>
+                    <span className="member-name">{c.title || 'New Conversation'}</span>
+                    <span className="settings-hint">{c.message_count} messages · {formatDate(c.created_at)}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        <div className="button-row">
+          <button className="btn btn-primary" onClick={onNewConversation}><PlusIcon /> New conversation here</button>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function ProjectSettings({ project, projects, settings, onChanged, onDeleted }) {
   const [form, setForm] = useState({
     name: project.name, description: project.description || '', instructions: project.instructions || '',
   });
@@ -127,27 +170,6 @@ function Overview({ project, onChanged, onNewConversation, onOpenConversation, o
 
   return (
     <>
-      <section className="card">
-        <h2 className="card-title">Conversations</h2>
-        {project.conversations.length === 0
-          ? <p className="settings-muted">No conversations in this project yet.</p>
-          : (
-            <ul className="project-list">
-              {project.conversations.map((c) => (
-                <li key={c.id}>
-                  <button className="project-item" onClick={() => onOpenConversation(c.id)}>
-                    <span className="member-name">{c.title || 'New Conversation'}</span>
-                    <span className="settings-hint">{c.message_count} messages · {formatDate(c.created_at)}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        <div className="button-row">
-          <button className="btn btn-primary" onClick={onNewConversation}><PlusIcon /> New conversation here</button>
-        </div>
-      </section>
-
       <section className="card">
         <h2 className="card-title">Project instructions</h2>
         <p className="settings-muted">
@@ -191,6 +213,8 @@ function Overview({ project, onChanged, onNewConversation, onOpenConversation, o
         )}
         <Status status={status} />
       </section>
+
+      <ProjectIntelligence project={project} projects={projects} settings={settings} onChanged={onChanged} />
 
       <section className="card">
         <h2 className="card-title">Knowledge retrieval</h2>
@@ -313,6 +337,7 @@ function Documents({ project, onChanged }) {
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
   const [viewing, setViewing] = useState(null);
+  const [filter, setFilter] = useState('');
   const input = useRef(null);
 
   const upload = async (files) => {
@@ -337,6 +362,19 @@ function Documents({ project, onChanged }) {
     await onChanged();
   };
 
+  const collect = async (doc) => {
+    const name = window.prompt('Collection for this document (leave empty for none)', doc.collection || '');
+    if (name === null) return;
+    try {
+      await api.setCollection(project.id, doc.id, name.trim());
+      await onChanged();
+    } catch (error) {
+      setStatus({ type: 'error', text: error.message });
+    }
+  };
+  const collections = [...new Set(project.documents.map((d) => d.collection).filter(Boolean))].sort();
+  const listed = project.documents.filter((d) => !filter || d.collection === filter);
+
   const remove = async (doc) => {
     if (!window.confirm(`Delete ${doc.filename} and all ${doc.versions.length} version(s)? Export the project first if you may need it.`)) return;
     try {
@@ -356,7 +394,7 @@ function Documents({ project, onChanged }) {
     <section className="card">
       <h2 className="card-title">Original documents</h2>
       <p className="settings-muted">
-        Markdown, text and JSON files, stored exactly as uploaded (up to 2 MB each). Uploading a file with the same
+        Markdown, text and JSON files, stored exactly as uploaded (up to 100 MB each). Uploading a file with the same
         name adds a new version; earlier versions are kept. Nothing is summarised or rewritten.
       </p>
       <label className={`btn btn-primary upload-btn ${busy ? 'disabled' : ''}`}>
@@ -365,9 +403,15 @@ function Documents({ project, onChanged }) {
           disabled={busy} onChange={(e) => e.target.files.length && upload([...e.target.files])} />
       </label>
       <Status status={status} />
+      {collections.length > 0 && (
+        <select className="field" aria-label="Collection" value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <option value="">All collections</option>
+          {collections.map((c) => <option key={c} value={c}>{c}</option>)}
+        </select>
+      )}
       {project.documents.length === 0 ? <p className="settings-muted">No documents yet.</p> : (
         <ul className="project-list">
-          {project.documents.map((d) => {
+          {listed.map((d) => {
             const latest = d.versions.at(-1);
             return (
               <li key={d.id} className="doc-row">
@@ -376,8 +420,10 @@ function Documents({ project, onChanged }) {
                   <span className="settings-hint">
                     v{latest.version} · {formatDate(latest.uploaded_at)}
                     {latest.source_modified_at && ` · file dated ${formatDate(latest.source_modified_at)}`}
+                    {d.collection && ` · ${d.collection}`}
                   </span>
                 </button>
+                <button className="btn btn-ghost" onClick={() => collect(d)} aria-label={`Collection for ${d.filename}`}>Folder</button>
                 <button className="btn btn-ghost" onClick={() => remove(d)} aria-label={`Delete ${d.filename}`}>Delete</button>
               </li>
             );
@@ -388,12 +434,22 @@ function Documents({ project, onChanged }) {
   );
 }
 
-const BLANK_ENTRY = { kind: 'decision', text: '', note: '', based_on: null, owner_confirmed: false };
+const BLANK_ENTRY = {
+  kind: 'decision', text: '', note: '', based_on: null, owner_confirmed: false, decision_type: 'final', conditions: '',
+  delegate: '', supersedes: '', rationale: '', alternatives: '', evidence: '', reconsider_if: '',
+};
 
-function EntryForm({ initial, basedOnEntry, onCancel, onSave, busy }) {
+function EntryForm({ initial, basedOnEntry, decisions, onCancel, onSave, busy }) {
   const [form, setForm] = useState(initial);
   const needsConfirm = form.kind === 'decision';
-  const valid = form.text.trim() && (!needsConfirm || form.owner_confirmed);
+  const valid = form.text.trim() && (!needsConfirm || (form.owner_confirmed
+    && (form.decision_type !== 'conditional' || form.conditions.trim())));
+  const text = (key, label, props = {}) => (
+    <label key={key} className="form-field">
+      <span className="form-label">{label}</span>
+      <textarea className="field" rows={2} maxLength={4000} value={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.value })} {...props} />
+    </label>
+  );
   return (
     <div className="perspective-editor entry-form">
       {basedOnEntry && (
@@ -413,10 +469,33 @@ function EntryForm({ initial, basedOnEntry, onCancel, onSave, busy }) {
         <textarea className="field perspective-text" rows={4} maxLength={20000} value={form.text}
           onChange={(e) => setForm({ ...form, text: e.target.value })} />
       </label>
-      <label className="form-field">
-        <span className="form-label">Note (optional)</span>
-        <input className="field" maxLength={4000} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
-      </label>
+      {needsConfirm && (
+        <label className="form-field">
+          <span className="form-label">Kind of decision</span>
+          <select className="field" value={form.decision_type} onChange={(e) => setForm({ ...form, decision_type: e.target.value })}>
+            <option value="final">Final</option>
+            <option value="conditional">Conditional</option>
+            <option value="delegated">Delegated to someone</option>
+          </select>
+        </label>
+      )}
+      {needsConfirm && form.decision_type === 'conditional' && text('conditions', 'Depends on')}
+      {needsConfirm && form.decision_type === 'delegated' && text('delegate', 'Delegated to', { maxLength: 200, rows: 1 })}
+      {needsConfirm && decisions.length > 0 && (
+        <label className="form-field">
+          <span className="form-label">Replaces an earlier decision</span>
+          <select className="field" value={form.supersedes} onChange={(e) => setForm({ ...form, supersedes: e.target.value })}>
+            <option value="">No</option>
+            {decisions.map((d) => <option key={d.id} value={d.id}>{d.text.slice(0, 80)}</option>)}
+          </select>
+          <span className="settings-hint">The earlier decision stays on record, marked as superseded.</span>
+        </label>
+      )}
+      <details className="history-details">
+        <summary>Reasons, alternatives and notes (optional)</summary>
+        {DETAILS.map(([key, label]) => text(key, label))}
+        {text('note', 'Note')}
+      </details>
       {needsConfirm && (
         <label className="toggle confirm-toggle">
           <input type="checkbox" checked={form.owner_confirmed}
@@ -434,14 +513,19 @@ function EntryForm({ initial, basedOnEntry, onCancel, onSave, busy }) {
   );
 }
 
-function EntryCard({ entry, byId, onRespond, onDelete, onNote }) {
+function EntryCard({ entry, byId, onRespond, onDelete, onNote, onResolve, onReplace, projectId }) {
+  const [history, setHistory] = useState(null);
+  const linked = entry.supersedes || entry.superseded_by || entry.based_on || entry.followed_by.length > 0;
   const src = entry.source || {};
   const basis = entry.based_on && byId[entry.based_on];
   return (
     <li className={`entry entry-${entry.kind}`}>
       <div className="entry-head">
         <span className={`badge entry-badge entry-badge-${entry.kind}`}>{ENTRY_LABELS[entry.kind]}</span>
-        {entry.kind === 'recommendation' && <span className={`badge entry-status-${entry.status}`}>{entry.status}</span>}
+        {(entry.kind === 'recommendation' || entry.status !== 'open') && (
+          <span className={`badge entry-status-${entry.status}`}>{entry.status}</span>
+        )}
+        {entry.decision_type && entry.decision_type !== 'final' && <span className="badge badge-warn">{entry.decision_type}</span>}
       </div>
       <blockquote className="entry-quote">{entry.text}</blockquote>
       <p className="settings-hint">
@@ -450,13 +534,38 @@ function EntryCard({ entry, byId, onRespond, onDelete, onNote }) {
         {` · ${formatDate(entry.created_at, true)}`}
         {basis && ` · responds to ${lowerLabel(basis.kind)} “${basis.text.slice(0, 60)}${basis.text.length > 60 ? '…' : ''}”`}
       </p>
+      {entry.conditions && <p className="entry-note">Depends on: {entry.conditions}</p>}
+      {entry.delegate && <p className="entry-note">Delegated to: {entry.delegate}</p>}
+      {DETAILS.filter(([k]) => entry[k]).map(([k, label]) => <p key={k} className="entry-note">{label}: {entry[k]}</p>)}
       {entry.note && <p className="entry-note">Note: {entry.note}</p>}
+      {history && (
+        <ol className="timeline">
+          {history.map((h) => (
+            <li key={h.id}>
+              <strong>{formatDate(h.created_at)}</strong> {ENTRY_LABELS[h.kind]}{h.status !== 'open' && ` (${h.status})`}: {h.text}
+              {h.rationale && <span className="settings-hint">Why: {h.rationale}</span>}
+            </li>
+          ))}
+        </ol>
+      )}
       <div className="button-row">
         {entry.author === 'ai' && entry.status === 'open' && (
           <>
             <button className="btn" onClick={() => onRespond(entry, 'decision')}>Decide…</button>
             <button className="btn" onClick={() => onRespond(entry, 'rejected')}>Reject…</button>
           </>
+        )}
+        {entry.kind === 'decision' && entry.status !== 'superseded' && (
+          <button className="btn" onClick={() => onReplace(entry)}>Change…</button>
+        )}
+        {RESOLVABLE.includes(entry.kind) && (
+          <button className="btn" onClick={() => onResolve(entry)}>{entry.status === 'resolved' ? 'Reopen' : 'Mark resolved'}</button>
+        )}
+        {linked && (
+          <button className="btn btn-ghost" onClick={() => (history ? setHistory(null)
+            : api.getEntryHistory(projectId, entry.id).then(setHistory).catch(() => {}))}>
+            {history ? 'Hide history' : 'How it evolved'}
+          </button>
         )}
         <button className="btn btn-ghost" onClick={() => onNote(entry)}>{entry.note ? 'Edit note' : 'Add note'}</button>
         {entry.followed_by.length === 0 && <button className="btn btn-ghost" onClick={() => onDelete(entry)}>Delete</button>}
@@ -490,6 +599,12 @@ function Knowledge({ project, onChanged }) {
   const save = (f) => act(
     () => api.addOwnerEntry(project.id, {
       kind: f.kind, text: f.text, note: f.note, based_on: f.based_on || undefined,
+      ...Object.fromEntries(DETAILS.filter(([k]) => f[k].trim()).map(([k]) => [k, f[k].trim()])),
+      ...(f.kind === 'decision' ? {
+        decision_type: f.decision_type, supersedes: f.supersedes || undefined,
+        conditions: f.decision_type === 'conditional' ? f.conditions : undefined,
+        delegate: f.decision_type === 'delegated' ? f.delegate : undefined,
+      } : {}),
       owner_confirmed: f.kind === 'decision' ? f.owner_confirmed : false,
     }),
     `${ENTRY_LABELS[f.kind]} recorded.`
@@ -500,6 +615,12 @@ function Knowledge({ project, onChanged }) {
     initial: { ...BLANK_ENTRY, kind, based_on: entry.id },
     basedOnEntry: entry,
   });
+
+  const replace = (entry) => setForm({ initial: { ...BLANK_ENTRY, supersedes: entry.id }, basedOnEntry: null });
+  const resolve = (entry) => act(
+    () => api.updateEntry(project.id, entry.id, { resolved: entry.status !== 'resolved' }),
+    entry.status === 'resolved' ? 'Reopened.' : 'Marked resolved.');
+  const decisions = project.entries.filter((e) => e.kind === 'decision' && e.status !== 'superseded');
 
   const note = (entry) => {
     const value = window.prompt('Note on this entry', entry.note || '');
@@ -525,7 +646,8 @@ function Knowledge({ project, onChanged }) {
         your own words.
       </p>
       {form ? (
-        <EntryForm key={form.basedOnEntry?.id || 'new'} initial={form.initial} basedOnEntry={form.basedOnEntry}
+        <EntryForm key={form.basedOnEntry?.id || form.initial.supersedes || 'new'} initial={form.initial} basedOnEntry={form.basedOnEntry}
+          decisions={decisions}
           busy={busy} onCancel={() => setForm(null)} onSave={save} />
       ) : (
         <div className="button-row">
@@ -538,14 +660,15 @@ function Knowledge({ project, onChanged }) {
         <select className="field" value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="all">All entries ({project.entries.length})</option>
           {KIND_ORDER.map((k) => (
-            <option key={k} value={k}>{ENTRY_LABELS[k]}s ({project.entries.filter((e) => e.kind === k).length})</option>
+            <option key={k} value={k}>{ENTRY_LABELS[k]} ({project.entries.filter((e) => e.kind === k).length})</option>
           ))}
         </select>
       </label>
       {shown.length === 0 ? <p className="settings-muted">Nothing recorded yet. Use “Save to project” on an answer to capture AI output.</p> : (
         <ul className="entry-list">
           {shown.map((e) => (
-            <EntryCard key={e.id} entry={e} byId={byId} onRespond={respond} onDelete={remove} onNote={note} />
+            <EntryCard key={e.id} entry={e} byId={byId} onRespond={respond} onDelete={remove} onNote={note}
+              onResolve={resolve} onReplace={replace} projectId={project.id} />
           ))}
         </ul>
       )}
@@ -562,6 +685,7 @@ function highlight(snippet) {
 function Search({ project, onOpenConversation }) {
   const [q, setQ] = useState('');
   const [types, setTypes] = useState('');
+  const [linked, setLinked] = useState(false);
   const [results, setResults] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -573,7 +697,7 @@ function Search({ project, onOpenConversation }) {
     setBusy(true);
     setError(null);
     try {
-      setResults(await api.searchProject(project.id, q.trim(), types || undefined));
+      setResults(await api.searchProject(project.id, q.trim(), { types, linked }));
       setOpen(null);
     } catch (err) {
       setError(err.message);
@@ -585,6 +709,7 @@ function Search({ project, onOpenConversation }) {
   return (
     <section className="card">
       <h2 className="card-title">Search this project</h2>
+      <p className="settings-muted">Finds exact words and passages with a similar meaning.</p>
       <form className="search-form" onSubmit={run}>
         <input className="field" type="search" enterKeyHint="search" placeholder="Search documents, entries, conversations"
           value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search" />
@@ -596,12 +721,22 @@ function Search({ project, onOpenConversation }) {
             onClick={() => setTypes(v)}>{label}</button>
         ))}
       </div>
+      {project.linked_projects.length > 0 && (
+        <label className="toggle">
+          <input type="checkbox" checked={linked} onChange={(e) => setLinked(e.target.checked)} />
+          Include linked projects
+        </label>
+      )}
       {error && <div className="notice notice-error">{error}</div>}
       {results && (results.length === 0 ? <p className="settings-muted">No matches.</p> : (
         <ul className="search-results">
           {results.map((r, i) => (
             <li key={i} className="search-result">
-              <span className="badge badge-info">{r.label}</span>
+              <span className="entry-head">
+                <span className="badge badge-info">{r.label}</span>
+                {r.project_id !== project.id && <span className="badge">{r.project_name}</span>}
+                {r.matched?.length === 1 && r.matched[0] === 'meaning' && <span className="badge">Similar meaning</span>}
+              </span>
               <span className="member-name">{r.title}</span>
               <span className="settings-hint">{r.reference}</span>
               <p className="search-snippet">{highlight(r.snippet)}</p>
@@ -624,7 +759,7 @@ function Search({ project, onOpenConversation }) {
 
 /** The Projects tab: a list of projects, or one project's workspace. */
 export default function ProjectWorkspace({
-  projectId, onSelectProject, onProjectsChanged, onNewConversation, onOpenConversation,
+  projectId, onSelectProject, onProjectsChanged, onNewConversation, onOpenConversation, settings,
 }) {
   const [projects, setProjects] = useState(null);
   const [project, setProject] = useState(null);
@@ -670,8 +805,11 @@ export default function ProjectWorkspace({
         {error && <div className="notice notice-error">{error}</div>}
         {!projectId ? (
           projects ? (
-            <ProjectList projects={projects} onOpen={onSelectProject}
-              onCreated={(p) => { loadList(); onProjectsChanged?.(); onSelectProject(p.id); }} />
+            <>
+              <ProjectList projects={projects} onOpen={onSelectProject}
+                onCreated={(p) => { loadList(); onProjectsChanged?.(); onSelectProject(p.id); }} />
+              <ResearchLibrary projectId={null} />
+            </>
           ) : <p className="settings-muted">Loading projects…</p>
         ) : !current ? <p className="settings-muted">Loading project…</p> : (
           <>
@@ -687,13 +825,19 @@ export default function ProjectWorkspace({
               ))}
             </div>
             {tab === 'overview' && (
-              <Overview key={current.updated_at} project={current} onChanged={changed}
-                onNewConversation={() => onNewConversation(current.id)} onOpenConversation={onOpenConversation}
+              <Overview project={current} onNewConversation={() => onNewConversation(current.id)}
+                onOpenConversation={onOpenConversation} />
+            )}
+            {tab === 'settings' && (
+              <ProjectSettings key={current.id} project={current} projects={projects || []} settings={settings} onChanged={changed}
                 onDeleted={() => { onSelectProject(null); loadList(); onProjectsChanged?.(); }} />
             )}
             {tab === 'documents' && <Documents project={current} onChanged={changed} />}
             {tab === 'knowledge' && <Knowledge project={current} onChanged={changed} />}
-            {tab === 'search' && <Search project={current} onOpenConversation={onOpenConversation} />}
+            {tab === 'research' && <ResearchLibrary projectId={current.id} />}
+            {tab === 'search' && (
+              <ProjectExplore project={current} search={<Search project={current} onOpenConversation={onOpenConversation} />} />
+            )}
           </>
         )}
       </div>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshIcon } from './Icons';
 import { api } from '../api';
-import { formatUsd, shortModel, STAGE_LABELS, CATEGORY_LABELS, CATEGORY_HELP } from './money';
+import { formatUsd, shortModel, MODE_LABELS, ROUND_LABELS, STAGE_LABELS, CATEGORY_LABELS, CATEGORY_HELP } from './money';
 import './Spending.css';
 import './CouncilSettings.css';
 
@@ -17,22 +17,20 @@ const MONEY_FIELDS = [
   ['per_request_limit_usd', 'Per-request limit', 'A single run that could cost more than this is blocked.'],
   ['daily_limit_usd', 'Daily limit', 'Blocks runs that could push today past this amount.'],
   ['monthly_limit_usd', 'Monthly limit', 'Blocks runs that could push this month past this amount.'],
+  ['research_daily_limit_usd', 'Web research per day', 'Counts research and search calls, within the daily limit.'],
+  ['autonomous_daily_usd', 'External assistants per day', '$0 keeps paid consultations by assistants switched off.'],
+  ['autonomous_monthly_usd', 'External assistants per month', 'For all assistants together, within your overall limits.'],
 ];
 
-const KIND_LABELS = {
-  single: 'Single model',
-  comparison: 'Comparison',
-  council: 'Full council',
-  extended: 'Extended council',
-  rebuttal: 'Rebuttal round',
-  reconsideration: 'Reconsideration round',
-};
+const KIND_LABELS = { ...MODE_LABELS, ...Object.fromEntries(Object.entries(ROUND_LABELS).map(([k, v]) => [k, `${v} round`])) };
 
 const TOKEN_FIELDS = [
   ['stage1_max_tokens', 'Stage 1 answer'],
   ['stage2_max_tokens', 'Stage 2 ranking'],
   ['stage3_max_tokens', 'Stage 3 chairman (also round updates)'],
   ['round_max_tokens', 'Extended rounds (each member)'],
+  ['research_max_tokens', 'Web research report'],
+  ['research_max_searches', 'Searches per research call (1–10)'],
   ['title_max_tokens', 'Title'],
 ];
 
@@ -158,6 +156,10 @@ export default function SpendingDashboard({ onOpenConversation }) {
           <h2 className="card-title">Spending limits</h2>
           <LimitBar label="Today" spent={periods.day.total} limit={limits.daily_limit_usd} />
           <LimitBar label="This month" spent={periods.month.total} limit={limits.monthly_limit_usd} />
+          <LimitBar label="Web research today" spent={data.limit_status.research_day_spent_usd} limit={limits.research_daily_limit_usd} />
+          {limits.autonomous_daily_usd > 0 && (
+            <LimitBar label="External assistants today" spent={data.limit_status.autonomous_day_spent_usd} limit={limits.autonomous_daily_usd} />
+          )}
           <div className="stat-grid">
             <div className="stat"><span className="cost-row-sub">This week</span><strong>{formatUsd(periods.week.total)}</strong></div>
             <div className="stat"><span className="cost-row-sub">All time</span><strong>{formatUsd(periods.lifetime.total)}</strong></div>
@@ -234,6 +236,27 @@ export default function SpendingDashboard({ onOpenConversation }) {
               ))}
             </ul>
           ) : <p className="settings-muted">No spending in this period.</p>}
+
+          {[['By project', data.by_project, 'project_id'], ['By who asked', data.by_source, 'source']].map(([title, rows, key]) => (
+            rows.length > 0 && (
+              <div key={title}>
+                <h3 className="cost-section-title">{title}</h3>
+                <ul className="cost-rows">
+                  {rows.map((x) => (
+                    <li key={x[key]} className="cost-row">
+                      <span className="cost-row-name">{x.name}</span>
+                      <span className="cost-row-amount">{formatUsd(x.total, { precise: true })}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )
+          ))}
+          {data.failed.calls > 0 && (
+            <p className="settings-hint">
+              {data.failed.calls} call(s) failed or returned nothing usable; {formatUsd(data.failed.counted_usd)} is counted for them.
+            </p>
+          )}
         </section>
 
         <section className="card">

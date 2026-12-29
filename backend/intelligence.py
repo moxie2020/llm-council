@@ -103,9 +103,7 @@ def resolve(key: str, model: str, layers: Iterable[Tuple[str, Optional[Dict[str,
             continue
         requested, how = found
         effort, note = fit(model, requested)
-        if how == "maximum" and effort and not note:
-            pass
-        elif how == "maximum" and effort:
+        if how == "maximum" and effort and note:
             note = f"{base_model(model)}: maximum is “{effort}”, the highest level it offers."
         return {"model": base_model(model), "requested": requested, "effort": effort, "note": note,
                 "source": f"{name} setting" if how == "model" else f"{name} profile: {PROFILE_INFO[how][0]}"}

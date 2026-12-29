@@ -369,3 +369,44 @@
   text-align: center;
   margin: 0;
 }
+
+/* Briefs, timelines and comparisons */
+.brief-list,
+.timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding-left: 1.2em;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.brief-list .settings-hint,
+.timeline .settings-hint {
+  display: block;
+}
+
+.diff-add { color: var(--success); }
+.diff-del { color: var(--danger); }
+
+.segmented.project-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.specialist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.form-field .toggle {
+  padding: 10px 12px;
+  white-space: normal;
+}
+
+.toggle input {
+  flex-shrink: 0;
+}

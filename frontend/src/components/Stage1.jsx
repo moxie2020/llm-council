@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
+import Citations from './Citations';
+import { shortModel } from './money';
 import './Stage1.css';
 
 const POSITION_TEXT = { changed: 'Position changed', unchanged: 'Position unchanged' };
@@ -38,7 +40,7 @@ export default function Stage1({
               className={`tab ${activeTab === index ? 'active' : ''}`}
               onClick={() => setActiveTab(index)}
             >
-              {resp.model.split('/')[1] || resp.model}
+              {shortModel(resp.model)}
               {resp.perspective && <span className="tab-perspective"> · {resp.perspective.name}</span>}
             </button>
           ))}
@@ -56,6 +58,12 @@ export default function Stage1({
         <div className="response-text markdown-content">
           <ReactMarkdown>{active.response}</ReactMarkdown>
         </div>
+        {active.truncated && (
+          <div className="notice notice-warning">
+            This answer reached its length limit and may be cut off. You can raise the limit under Spending.
+          </div>
+        )}
+        <Citations items={active.citations} />
         {onSave && (
           <button type="button" className="btn btn-ghost save-link" onClick={() => onSave(active)}>
             Save to project…

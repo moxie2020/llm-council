@@ -1244,6 +1244,7 @@ async def get_spending(period: Literal["day", "week", "month", "lifetime"] = "mo
     agent_names = {f"agent:{a['id']}": a["name"] for a in agents.list_agents()}
     for row in data["by_source"]:
         row["name"] = "You" if row["source"] == "owner" else agent_names.get(row["source"], "Removed assistant")
+    data["limit_status"] = spending.limit_status()
     data["balance"] = await spending.get_balance()
     return data
 

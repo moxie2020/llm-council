@@ -2,19 +2,18 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import ModelPicker from './ModelPicker';
 import PerspectiveLibrary from './PerspectiveLibrary';
 import BackupsCard from './BackupsCard';
+import ExternalAssistants from './ExternalAssistants';
+import { Specialists, UpdatedCouncilOffer } from './IntelligenceSettings';
+import { MODE_LABELS, baseModel } from './money';
+import { EFFORT_LABELS, MODES, PROFILES } from './questionOptions';
 import { CloseIcon, PlusIcon } from './Icons';
 import { formatPrice, formatContext } from './modelFormat';
 import { api } from '../api';
 import './CouncilSettings.css';
 
-const MAX_MEMBERS = 8;
+const MAX_MEMBERS = 16;
 const NEW_ID = '__new__';
-const EFFORTS = [
-  ['', 'Default'],
-  ['low', 'Low'],
-  ['medium', 'Medium'],
-  ['high', 'High'],
-];
+const CHAIRMAN = 'chairman'; // key for the chairman's own calls in the reasoning map
 
 const editable = (config) => ({
   name: config?.name || '',
@@ -22,6 +21,7 @@ const editable = (config) => ({
   chairman_model: config?.chairman_model || '',
   reasoning: { ...(config?.reasoning || {}) },
   perspectives: { ...(config?.perspectives || {}) },
+  profile: config?.profile || null,
 });
 
 function ModelStatus({ status }) {
@@ -51,8 +51,9 @@ function Segmented({ label, value, options, onChange }) {
   );
 }
 
-export default function CouncilSettings({ settings, settingsError, onSettingsChange, onReload, onUiChange }) {
+export default function CouncilSettings({ settings, settingsError, onSettingsChange, onReload, onUiChange, projects, onOpenConversation }) {
   const [catalog, setCatalog] = useState(null);
+  const [levels, setLevels] = useState({}); // reasoning levels per configured model
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [draft, setDraft] = useState(null);
@@ -75,6 +76,10 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
   useEffect(() => {
     loadCatalog();
   }, [loadCatalog]);
+
+  useEffect(() => {
+    api.getIntelligence().then((d) => setLevels(d.models)).catch(() => {});
+  }, [settings]);
 
   const configs = useMemo(() => settings?.configs || [], [settings]);
   const activeId = settings?.active_config_id;
@@ -101,7 +106,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
 
   const statusOf = (id) => {
     if (!catalog?.available) return 'unverified';
-    return byId[id] ? 'ok' : 'missing';
+    return byId[baseModel(id)] ? 'ok' : 'missing';
   };
 
   const dirty = draft && JSON.stringify(draft) !== JSON.stringify(editable(original));
@@ -123,7 +128,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
     setDraft(
       copyFrom
         ? { ...editable(copyFrom), name: `${copyFrom.name} (copy)`.slice(0, 60) }
-        : { name: 'New council', council_models: [], chairman_model: '', reasoning: {}, perspectives: {} }
+        : { name: 'New council', council_models: [], chairman_model: '', reasoning: {}, perspectives: {}, profile: null }
     );
     setStatus(null);
     setServerMissing([]);
@@ -137,12 +142,15 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
 
   const pruneReasoning = (reasoning, members, chairman) =>
     Object.fromEntries(
-      Object.entries(reasoning).filter(([id]) => members.includes(id) || id === chairman)
+      Object.entries(reasoning).filter(([id]) => members.includes(id) || id === chairman || id === CHAIRMAN)
     );
 
-  const addMember = (id) => {
+  /** The same model can sit more than once: further seats are named model#2, model#3… */
+  const addMember = (model) => {
+    let id = model;
+    for (let n = 2; draft.council_models.includes(id); n += 1) id = `${model}#${n}`;
     const members = [...draft.council_models, id];
-    update({ council_models: members, chairman_model: draft.chairman_model || id });
+    update({ council_models: members, chairman_model: draft.chairman_model || model });
     setPicker(null);
   };
 
@@ -269,11 +277,10 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
 
   const isActive = editingId === activeId;
   const canSave = draft && dirty && problems.length === 0 && !busy;
-  const allSelected = draft ? [...draft.council_models] : [];
   const ui = settings.ui || {};
 
   const modelMeta = (id) => {
-    const m = byId[id];
+    const m = byId[baseModel(id)];
     if (!m) return null;
     return (
       <span className="member-meta">
@@ -284,8 +291,12 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
   };
 
   const effortControl = (id) => {
-    const known = byId[id];
+    const model = id === CHAIRMAN ? draft.chairman_model : baseModel(id);
+    const known = byId[model];
     const unsupported = catalog?.available && known && !known.supports_reasoning;
+    const offered = known?.efforts || levels[model]?.efforts || ['low', 'medium', 'high'];
+    const saved = draft.reasoning[id];
+    const shown = saved && !offered.includes(saved) ? [...offered, saved] : offered;
     return (
       <label className="effort">
         <span>Reasoning</span>
@@ -298,9 +309,10 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
           {unsupported ? (
             <option value="">Not supported</option>
           ) : (
-            EFFORTS.map(([value, label]) => (
-              <option key={value} value={value}>{label}</option>
-            ))
+            <>
+              <option value="">{id === CHAIRMAN ? 'Same as the model' : draft.profile ? 'From intelligence level' : 'Model default'}</option>
+              {shown.map((e) => <option key={e} value={e}>{EFFORT_LABELS[e] || e}</option>)}
+            </>
           )}
         </select>
       </label>
@@ -326,6 +338,8 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
   return (
     <div className="settings">
       <div className="settings-inner">
+        <UpdatedCouncilOffer settings={settings} onSettingsChange={onSettingsChange} />
+
         {/* ---- Saved councils ---- */}
         <section className="card">
           <h2 className="card-title">Saved councils</h2>
@@ -386,6 +400,18 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
               />
             </section>
 
+            {/* ---- Intelligence ---- */}
+            <section className="card">
+              <label className="card-title" htmlFor="config-profile">Intelligence level</label>
+              <select id="config-profile" className="field" value={draft.profile || ''}
+                onChange={(e) => update({ profile: e.target.value || null })}>
+                {PROFILES.map(([v, l]) => <option key={v} value={v}>{v ? l : 'Set per model below'}</option>)}
+              </select>
+              <p className="settings-hint">
+                How hard members think unless you set a level for one below. A question or project can override it.
+              </p>
+            </section>
+
             {/* ---- Members ---- */}
             <section className="card">
               <div className="card-title-row">
@@ -408,7 +434,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
                     <li key={id} className={`member ${st === 'missing' ? 'member-missing' : ''}`}>
                       <div className="member-head">
                         <div className="member-names">
-                          <span className="member-name">{byId[id]?.name || id}</span>
+                          <span className="member-name">{byId[baseModel(id)]?.name || baseModel(id)}{id.includes('#') && ` (seat ${id.split('#')[1]})`}</span>
                           <span className="member-id mono">{id}</span>
                         </div>
                         <button
@@ -427,7 +453,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
                       <div className="member-controls">
                         {perspectiveControl(id)}
                         {effortControl(id)}
-                        {draft.chairman_model !== id && (
+                        {!id.includes('#') && draft.chairman_model !== id && (
                           <button className="btn" onClick={() => setChairman(id)}>Make chairman</button>
                         )}
                       </div>
@@ -444,7 +470,8 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
               </button>
               <p className="settings-hint">
                 A perspective gives a member a role (for example Financial analyst) when it writes its own answer
-                and in extended rounds. Peer evaluation stays neutral and anonymous. Edit perspectives below.
+                and in extended rounds. Peer evaluation stays neutral and anonymous. Add the same model again to give it a
+                second seat with another role.
               </p>
             </section>
 
@@ -468,9 +495,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
                     />
                     {modelMeta(draft.chairman_model)}
                   </div>
-                  {!draft.council_models.includes(draft.chairman_model) && (
-                    <div className="member-controls">{effortControl(draft.chairman_model)}</div>
-                  )}
+                  <div className="member-controls">{effortControl(CHAIRMAN)}</div>
                 </div>
               ) : (
                 <p className="settings-muted">No chairman selected.</p>
@@ -479,8 +504,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
                 Choose from catalog
               </button>
               <p className="settings-hint">
-                Reasoning settings apply to every call to that model (its response, its ranking and, for the chairman,
-                the synthesis). “Default” sends no reasoning setting.
+                The chairman can think harder than the same model does as a member. Only levels a model offers are listed.
               </p>
             </section>
 
@@ -495,6 +519,9 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
           </>
         )}
 
+        <Specialists settings={settings} onSettingsChange={onSettingsChange} catalog={catalog}
+          catalogLoading={catalogLoading} onRefresh={() => loadCatalog(true)} />
+
         {/* ---- Perspective library (independent of model choice) ---- */}
         <PerspectiveLibrary perspectives={settings.perspectives || []} onSettingsChange={onSettingsChange} />
 
@@ -507,12 +534,12 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
             options={[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]}
             onChange={(theme) => onUiChange({ theme })}
           />
-          <Segmented
-            label="Default mode for new questions"
-            value={ui.default_mode || 'council'}
-            options={[['single', 'Single'], ['comparison', 'Compare'], ['council', 'Council'], ['extended', 'Extended']]}
-            onChange={(default_mode) => onUiChange({ default_mode })}
-          />
+          <label className="form-field">
+            <span className="form-label">Default mode for new questions</span>
+            <select className="field" value={ui.default_mode || 'auto'} onChange={(e) => onUiChange({ default_mode: e.target.value })}>
+              {MODES.map((m) => <option key={m} value={m}>{MODE_LABELS[m]}</option>)}
+            </select>
+          </label>
           <Segmented
             label="Show stages"
             value={ui.expand_stages || 'final_only'}
@@ -520,6 +547,8 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
             onChange={(expand_stages) => onUiChange({ expand_stages })}
           />
         </section>
+
+        <ExternalAssistants projects={projects} onOpenConversation={onOpenConversation} />
 
         <BackupsCard />
 
@@ -567,7 +596,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
           catalog={catalog}
           catalogLoading={catalogLoading}
           onRefresh={() => loadCatalog(true)}
-          excluded={picker === 'member' ? allSelected : [draft.chairman_model].filter(Boolean)}
+          excluded={picker === 'member' ? [] : [draft.chairman_model].filter(Boolean)}
           onSelect={picker === 'member' ? addMember : setChairman}
           onClose={() => setPicker(null)}
         />
