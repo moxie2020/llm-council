@@ -241,7 +241,7 @@ def _consultation(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]
         "consultation_id": conversation_id, "tool": conversation["consultation"]["tool"],
         "question": messages[0]["content"] if messages else None,
         "status": {"active": "running"}.get((cost or {}).get("status"), (cost or {}).get("status")),
-        "cost_usd": (cost or {}).get("actual_usd"), "notice": NOTICE,
+        "cost_usd": ((cost or {}).get("totals") or {}).get("total"), "notice": NOTICE,
     }
     answer = next((m for m in messages if m.get("role") == "assistant"), None)
     if answer is None or out["status"] == "running":

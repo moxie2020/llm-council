@@ -90,7 +90,7 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
             if syn:
                 lines += [f"#### Updated synthesis — {syn.get('model')}", "", syn.get("response", ""), ""]
     if costs:
-        total = sum((c.get("actual_usd") or 0) for c in costs)
+        total = sum(c["totals"]["total"] for c in costs)
         lines += ["## Costs", "", f"Recorded spend for this conversation: ${total:.4f} across {len(costs)} run(s).", ""]
     return "\n".join(lines).rstrip() + "\n"
 

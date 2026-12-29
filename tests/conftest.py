@@ -36,14 +36,15 @@ RealAsyncClient = httpx.AsyncClient
 PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.6", "google/gemini-4-neon"]
 
 
-def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015", request="0"):
+def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015", request="0", efforts=None):
     return {
+        **({"reasoning": {"supported_efforts": efforts}} if efforts else {}),
         "id": model_id,
         "name": model_id.split("/")[1].title(),
         "context_length": 200000,
         "created": 1,
         "pricing": {"prompt": prompt, "completion": completion, "request": request},
-        "supported_parameters": ["reasoning"] if reasoning else ["temperature"],
+        "supported_parameters": ["reasoning", "tools"] if reasoning else ["temperature"],
     }
 
 
@@ -71,7 +72,7 @@ def set_catalog_down():
 class FakeOpenRouter:
     """
     Mock OpenRouter HTTP API. Per-model behaviour:
-    ok (default) | no_cost | no_usage | http500 | http400 | timeout | hang | error200
+    ok (default) | truncated | http403 | no_cost | no_usage | http500 | http400 | timeout | hang | error200
     """
 
     def __init__(self):
@@ -84,6 +85,8 @@ class FakeOpenRouter:
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}
         # Optional hook: responder(body) -> content string, or None for the default reply
         self.responder = None
+        # Pages the search tool reports for calls that have web search
+        self.citations = [{"url": "https://regulator.example/rules", "title": "Rules"}]
 
     def chat_requests(self, model=None):
         return [r for r in self.requests if model is None or r["model"] == model]
@@ -113,6 +116,8 @@ class FakeOpenRouter:
             raise httpx.ReadTimeout("timed out", request=request)
         if kind == "http500":
             return httpx.Response(502, json={"error": {"message": "upstream"}})
+        if kind == "http403":
+            return httpx.Response(403, json={"error": {"message": "Your organization is not approved for this model"}})
         if kind == "http400":
             return httpx.Response(400, json={"error": {"message": "bad request"}})
 
@@ -136,6 +141,13 @@ class FakeOpenRouter:
         if kind == "error200":
             return httpx.Response(200, json={"error": {"message": "provider error"}, "usage": usage})
         payload = {"id": "gen-123", "choices": [{"message": {"content": content}}]}
+        if body.get("tools"):
+            payload["choices"][0]["message"]["annotations"] = [
+                {"type": "url_citation", "url_citation": c} for c in self.citations]
+            if usage:
+                usage["server_tool_use"] = {"web_search_requests": 2}
+        if kind == "truncated":
+            payload["choices"][0]["finish_reason"] = "length"
         if usage:
             payload["usage"] = usage
         return httpx.Response(200, json=payload)
