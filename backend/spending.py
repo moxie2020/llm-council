@@ -971,7 +971,7 @@ class RunTracker:
 # ---------------------------------------------------------------------------
 
 def _load_runs(conn: sqlite3.Connection, where: str = "", params: tuple = ()) -> List[Dict[str, Any]]:
-    runs = conn.execute(f"SELECT * FROM runs {where} ORDER BY created_at DESC", params).fetchall()
+    runs = conn.execute(f"SELECT * FROM runs {where} ORDER BY created_at DESC, rowid DESC", params).fetchall()
     out = []
     for run in runs:
         calls = conn.execute("SELECT * FROM calls WHERE run_id = ? ORDER BY created_at", (run["id"],)).fetchall()

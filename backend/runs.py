@@ -817,7 +817,7 @@ def interrupted(conversation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     messages = conversation["messages"]
     if not messages or messages[-1].get("role") != "user":
         return None
-    last = next(iter(spending.runs_for_conversation(conversation["id"])), None)
+    last = next(reversed(spending.runs_for_conversation(conversation["id"])), None)  # oldest first
     if not last or last["status"] not in ("interrupted", "failed"):
         return None
     saved = checkpoints.load(last["run_id"])

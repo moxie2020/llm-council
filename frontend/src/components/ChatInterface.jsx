@@ -30,7 +30,8 @@ function orphanRuns(conversation) {
       .flatMap((m) => [m.council?.run_id, m.cost?.run_id, ...(m.rounds || []).map((r) => r.run_id)])
       .filter(Boolean)
   );
-  return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id));
+  return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id)
+    && c.run_id !== conversation.interrupted?.run_id);
 }
 
 /** Project membership and exports for the open conversation. */
@@ -126,6 +127,8 @@ export default function ChatInterface({
   projects = [],
   onMoveConversation,
   onSaveToProject,
+  onResume,
+  onDiscardResume,
 }) {
   const messagesEndRef = useRef(null);
   const expandAll = uiPrefs?.expand_stages === 'all';
@@ -209,6 +212,7 @@ export default function ChatInterface({
               ) : (
                 <AssistantMessage
                   msg={msg}
+                  index={index}
                   conversation={conversation}
                   expandAll={expandAll}
                   isLast={index === conversation.messages.length - 1}
@@ -235,6 +239,19 @@ export default function ChatInterface({
           <div className="notice notice-warning stage-notice" role="status">
             A council run for this conversation is still in progress on the server. This page checks for the result automatically.{' '}
             <button className="link-btn" onClick={onRefresh}>Refresh</button>
+          </div>
+        )}
+
+        {conversation.interrupted && !isLoading && !conversation.active_run && (
+          <div className="notice notice-warning stage-notice" role="status">
+            This question was interrupted before it was answered.
+            {conversation.interrupted.saved.length > 0
+              ? ` Kept: ${conversation.interrupted.saved.join(', ')}. Finishing it pays only for the missing steps.`
+              : ' No step had finished.'}
+            <div className="button-row">
+              <button className="btn" onClick={onDiscardResume}>Discard</button>
+              <button className="btn btn-primary" onClick={onResume}>Finish it…</button>
+            </div>
           </div>
         )}
 

@@ -30,7 +30,19 @@ export const RESEARCH_OPTIONS = [
 export const BLANK_OPTIONS = {
   singleModel: '', role: '', chairman: '', committee: null, research: '', researchId: null, researchTitle: '',
   efforts: {}, grounded: false, collection: '', includeHistory: true,
+  investigation: '', challenge: '',
 };
+
+/** How far members may look through the project's own sources. '' = what the project says. */
+export const INVESTIGATION_OPTIONS = [
+  ['auto', 'Automatic'],
+  ['none', 'None: use what is found up front'],
+  ['quick', 'Quick look'],
+  ['standard', 'Standard'],
+  ['deep', 'Deep'],
+];
+
+export const INVESTIGATION_LABELS = Object.fromEntries(INVESTIGATION_OPTIONS);
 
 const CHAIRED = ['auto', 'council', 'extended', 'brainstorm'];
 
@@ -49,6 +61,8 @@ export function requestOptions(mode, profile, o) {
   if (o.researchId && mode !== 'research') body.research_id = o.researchId;
   const efforts = Object.fromEntries(Object.entries(o.efforts).filter(([, v]) => v));
   if (Object.keys(efforts).length) body.efforts = efforts;
+  if (o.investigation) body.investigation = o.investigation;
+  if (o.challenge && ['auto', 'council', 'extended'].includes(mode)) body.challenge = o.challenge === 'yes';
   if (o.grounded) body.grounded = true;
   if (o.collection) body.collection = o.collection;
   if (!o.includeHistory) body.include_history = false;

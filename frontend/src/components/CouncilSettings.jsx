@@ -3,6 +3,7 @@ import ModelPicker from './ModelPicker';
 import PerspectiveLibrary from './PerspectiveLibrary';
 import BackupsCard from './BackupsCard';
 import ExternalAssistants from './ExternalAssistants';
+import TrackRecord from './TrackRecord';
 import { Specialists, UpdatedCouncilOffer } from './IntelligenceSettings';
 import { MODE_LABELS, baseModel } from './money';
 import { EFFORT_LABELS, MODES, PROFILES } from './questionOptions';
@@ -547,6 +548,8 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
             onChange={(expand_stages) => onUiChange({ expand_stages })}
           />
         </section>
+
+        <TrackRecord />
 
         <ExternalAssistants projects={projects} onOpenConversation={onOpenConversation} />
 

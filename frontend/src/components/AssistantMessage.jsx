@@ -6,6 +6,10 @@ import { DissentRecord, Rounds } from './Deliberation';
 import ProjectSources from './ProjectSources';
 import ResearchReport from './ResearchReport';
 import RunDetails from './RunDetails';
+import Evidence, { LiveLookups } from './Evidence';
+import Collapsible from './Collapsible';
+import AnswerFeedback from './AnswerFeedback';
+import ReactMarkdown from 'react-markdown';
 import { MODE_LABELS, baseModel, shortModel } from './money';
 
 /** Models that did not answer, from live events or the saved record. */
@@ -39,6 +43,19 @@ function Loading({ text }) {
   );
 }
 
+/** A model other than the chairman's argues against the conclusion. Shown beside it, never merged into it. */
+function Challenge({ challenge }) {
+  if (!challenge) return null;
+  return (
+    <Collapsible className="challenge" title="Independent challenge" subtitle={`by ${shortModel(challenge.model)}`} defaultOpen={false}>
+      {challenge.response && !challenge.error ? (
+        <div className="markdown-content"><ReactMarkdown>{challenge.response}</ReactMarkdown></div>
+      ) : <div className="notice notice-warning">The challenger did not answer. It was not asked again.</div>}
+      {challenge.truncated && <div className="notice notice-warning">This text reached its length limit and may be cut off.</div>}
+    </Collapsible>
+  );
+}
+
 const STAGE1_TITLE = {
   single: 'Answer',
   comparison: 'Independent responses',
@@ -48,7 +65,7 @@ const STAGE1_TITLE = {
 };
 
 export default function AssistantMessage({
-  msg, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError, onSave,
+  msg, index, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError, onSave,
 }) {
   // onSave(part, response, label): offered only for project conversations, once the answer is stored
   const save = onSave && !msg.loading?.stage1 && !msg.loading?.stage3 && !isLoadingLast(isLast, isLoading) ? onSave : null;
@@ -95,10 +112,12 @@ export default function AssistantMessage({
         </div>
       )}
 
+      {msg.loading?.evidence && <Loading text="Fixing the evidence every member gets…" />}
       {/* Stage 1: independent answers */}
       {msg.loading?.stage1 && (
-        <Loading text={mode === 'single' ? 'Waiting for the answer…' : 'Collecting independent responses…'} />
+        <Loading text={mode === 'single' ? 'Waiting for the answer…' : msg.lookups?.length ? 'Members are looking through your sources…' : 'Collecting independent responses…'} />
       )}
+      {msg.loading?.stage1 && <LiveLookups lookups={msg.lookups} />}
       {msg.stage1 && (
         <Stage1
           responses={msg.stage1}
@@ -118,7 +137,7 @@ export default function AssistantMessage({
       {msg.loading?.stage2 && <Loading text="Stage 2: anonymous peer evaluation…" />}
       {msg.failedRankers?.length > 0 && (
         <div className="notice notice-warning stage-notice">
-          Did not submit a ranking: {msg.failedRankers.join(', ')}
+          Did not submit a ballot: {msg.failedRankers.map(shortModel).join(', ')}
         </div>
       )}
       {deliberative && msg.stage2?.length > 0 && (
@@ -126,6 +145,7 @@ export default function AssistantMessage({
           <Stage2
             rankings={msg.stage2}
             labelToModel={msg.metadata?.label_to_model}
+            votes={msg.metadata?.votes}
             aggregateRankings={msg.metadata?.aggregate_rankings}
             defaultOpen={expandAll}
           />
@@ -138,6 +158,10 @@ export default function AssistantMessage({
       {chaired && msg.stage3 && (
         <Stage3 title={mode === 'brainstorm' ? 'All ideas together' : undefined} finalResponse={msg.stage3} defaultOpen labelToModel={msg.metadata?.label_to_model} onSave={save && ((r) => save({ type: 'stage3' }, r, 'Chairman synthesis'))} />
       )}
+
+      {msg.loading?.challenge && <Loading text="Another model is challenging the conclusion…" />}
+      <Challenge challenge={msg.challenge} />
+      <Evidence evidence={msg.evidence} />
 
       {msg.error && (
         <div className="notice notice-error stage-notice">
@@ -159,6 +183,8 @@ export default function AssistantMessage({
       )}
 
       <CostSummary cost={costFor(msg, conversation)} />
+
+      {!msg.loading && <AnswerFeedback conversationId={conversation.id} index={index} message={msg} />}
 
       {(mode === 'extended' || mode === 'brainstorm') && (
         <Rounds

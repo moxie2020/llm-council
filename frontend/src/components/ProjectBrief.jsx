@@ -7,7 +7,9 @@ const SECTIONS = [
   ['decisions', 'Your decisions in force'],
   ['awaiting_decision', 'AI recommendations waiting for you'],
   ['questions', 'Open questions'],
+  ['dependencies', 'Dependencies'],
   ['risks', 'Risks'],
+  ['opportunities', 'Opportunities (not commitments)'],
   ['conflicts', 'Unresolved conflicts'],
   ['assumptions', 'Assumptions and hypotheses (unverified)'],
   ['parked', 'Parked ideas'],
@@ -56,6 +58,22 @@ export default function ProjectBrief({ project }) {
         <p className="settings-muted">Nothing recorded yet. Decisions, priorities and questions you add under Knowledge appear here.</p>
       )}
       {brief && <Items source={brief} openAll />}
+      {brief?.research_gaps.length > 0 && (
+        <details className="history-details">
+          <summary>Research gaps ({brief.research_gaps.length})</summary>
+          <ul className="brief-list">
+            {brief.research_gaps.map((g, i) => (
+              <li key={i}>{g.text}<span className="settings-hint">{g.source} · {formatDate(g.created_at)}</span></li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {brief && (brief.relationships.uses.length > 0 || brief.relationships.used_by.length > 0) && (
+        <p className="settings-hint">
+          {brief.relationships.uses.length > 0 && `Uses material from ${brief.relationships.uses.join(', ')}. `}
+          {brief.relationships.used_by.length > 0 && `Its material is used by ${brief.relationships.used_by.join(', ')}.`}
+        </p>
+      )}
       {brief?.linked.map((b) => (
         <div key={b.project.id}>
           <h3 className="cost-section-title">Linked: {b.project.name}</h3>

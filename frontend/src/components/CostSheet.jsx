@@ -27,18 +27,21 @@ function EffortList({ council }) {
 }
 
 function roleOf(model, council) {
+  if (!council) return '';
   const roles = [];
   if (council?.council_models?.some((m) => baseModel(m) === model)) roles.push('Member');
   if (council?.chairman_model === model) roles.push('Chairman');
   if (council?.research?.researcher === model) roles.push('Researcher');
   if (council?.research?.checker === model) roles.push('Research check');
+  if (council?.challenger === model) roles.push('Challenger');
   if (!roles.length) roles.push('Title');
   return roles.join(' · ');
 }
 
 /**
  * Pre-run cost review: maximum cost by model and stage, limits, balance.
- * mode 'confirm' (required by the server) or 'details' (opened by the user).
+ * mode 'confirm' (required by the server), 'details' (opened by the user),
+ * 'round', 'resume' (finish an interrupted run) or 'transcribe' (read a scan).
  */
 export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
   const [openModel, setOpenModel] = useState(null);
@@ -68,6 +71,8 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
   const roundKind = estimate?.round_kind;
   const heading = mode === 'round'
     ? `Approve ${ROUND_LABELS[roundKind]?.toLowerCase() || 'extra'} round`
+    : mode === 'resume' ? 'Finish the interrupted run'
+    : mode === 'transcribe' ? 'Read pictures and scans'
     : mode === 'confirm' ? 'Confirm this run' : 'Cost estimate';
 
   return (
@@ -90,7 +95,7 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
           {estimate && (
             <div className="cost-total">
               <span className="cost-total-label">
-                Maximum cost of this {mode === 'round' ? 'round' : `run · ${MODE_LABELS[estimate.mode] || 'Council'}`}
+                Maximum cost of this {mode === 'round' ? 'round' : mode === 'transcribe' ? 'step' : `run · ${MODE_LABELS[estimate.mode] || 'Council'}`}
               </span>
               <span className="cost-total-value">{formatUsd(total)}</span>
               <span className="cost-total-note">
@@ -109,10 +114,22 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
           {blocked && <div className="notice notice-error" role="alert">{blocked.message}</div>}
           {data?.context && (
             <div className="notice">
-              Project “{data.context.project_name}”: {[
-                data.context.instructions && 'instructions',
-                data.context.sources?.length && `${data.context.sources.length} retrieved excerpt${data.context.sources.length === 1 ? '' : 's'}`,
-              ].filter(Boolean).join(' and ') || 'nothing matched'} sent with every call except the title; included in this estimate.
+              {data.context.instructions || data.context.sources?.length
+                ? `Project “${data.context.project_name}”: ${[
+                  data.context.instructions && 'instructions',
+                  data.context.sources?.length && `${data.context.sources.length} retrieved excerpt${data.context.sources.length === 1 ? '' : 's'}`,
+                ].filter(Boolean).join(' and ')} sent with every call except the title; included in this estimate.`
+                : `Nothing in project “${data.context.project_name}” matched the question in advance.`}
+            </div>
+          )}
+          {mode === 'resume' && !blocked && (
+            <div className="notice">Steps that already finished are kept and are not paid for again. Only the missing ones run.</div>
+          )}
+          {mode === 'transcribe' && !blocked && (
+            <div className="notice">
+              {shortModel(data.model)} writes out {data.pages.length} page{data.pages.length === 1 ? '' : 's'} of “{data.filename}”. The original is
+              kept unchanged and the result is marked as a machine transcription, which can contain mistakes.
+              {data.unsupported_pages.length > 0 && ` Pages ${data.unsupported_pages.join(', ')} can’t be read this way.`}
             </div>
           )}
           {mode === 'round' && !blocked && (
@@ -209,7 +226,7 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
             </section>
           )}
 
-          <section>
+          {balance && <section>
             <h3 className="cost-section-title">OpenRouter credit</h3>
             <p className="cost-row-sub">
               {remainingCredit != null
@@ -217,7 +234,7 @@ export default function CostSheet({ data, mode, busy, onConfirm, onCancel }) {
                 : `Balance not available${balance?.error ? ` (${balance.error})` : ''}.`}
               {' '}Credits are never purchased by this app.
             </p>
-          </section>
+          </section>}
         </div>
 
         <div className="sheet-actions">

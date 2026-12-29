@@ -3,7 +3,7 @@ import { api } from '../api';
 import { CloseIcon, PlusIcon } from './Icons';
 import { baseModel, shortModel, MODE_LABELS, MODE_HELP } from './money';
 import {
-  BLANK_OPTIONS, EFFORT_LABELS, MODES, PROFILES, RESEARCH_OPTIONS, changedCount,
+  BLANK_OPTIONS, EFFORT_LABELS, INVESTIGATION_OPTIONS, MODES, PROFILES, RESEARCH_OPTIONS, changedCount,
 } from './questionOptions';
 import './CouncilSettings.css';
 
@@ -77,6 +77,15 @@ function OptionsSheet({ mode, options, onChange, settings, activeConfig, project
             </div>
           )}
 
+          {projectId && mode !== 'research' && (
+            <Select label="Look through this project’s sources" value={options.investigation}
+              onChange={(investigation) => onChange({ investigation })}
+              hint="Each member can search and read documents and connected repositories before answering. Deeper costs more; the estimate includes it.">
+              <option value="">Project setting</option>
+              {INVESTIGATION_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </Select>
+          )}
+
           {single && (
             <Select label={mode === 'research' ? 'Researcher' : 'Model for a single answer'} value={options.singleModel}
               onChange={(singleModel) => onChange({ singleModel })}>
@@ -94,6 +103,15 @@ function OptionsSheet({ mode, options, onChange, settings, activeConfig, project
             <Select label="Chairman" value={options.chairman} onChange={(chairman) => onChange({ chairman })}>
               <option value="">Council setting ({shortModel(activeConfig?.chairman_model)})</option>
               {modelOptions}
+            </Select>
+          )}
+
+          {chaired && mode !== 'brainstorm' && (
+            <Select label="Independent challenge of the conclusion" value={options.challenge} onChange={(challenge) => onChange({ challenge })}
+              hint="Another model looks for what is wrong with the chairman’s recommendation.">
+              <option value="">When the stakes justify it</option>
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
             </Select>
           )}
 
@@ -130,7 +148,8 @@ function OptionsSheet({ mode, options, onChange, settings, activeConfig, project
                     <button className="btn" onClick={() => setSeats([])}>Use saved council</button>
                   </div>
                   <span className="settings-hint">
-                    {seats.length} of {MAX_SEATS} seats. Each seat costs its own calls, and evaluations grow with every seat.
+                    {seats.length} of {MAX_SEATS} seats, {new Set(seats.map((s) => s.model)).size} different model(s). Each seat costs its own
+                    calls. More seats of one model add viewpoints, not independent votes: a ranking needs three different models.
                   </span>
                 </>
               )}

@@ -275,7 +275,7 @@ def test_every_member_investigates_and_everyone_judges_the_same_evidence(client,
             assert not any(m in system for m in PREFERRED)
 
     evidence = msg["evidence"]
-    assert evidence["coverage"][0]["files_total"] == 5 and evidence["coverage"][0]["files_read"] == 3
+    assert evidence["coverage"][0]["files_total"] == 5 and evidence["coverage"][0]["files_read"] == 3 == evidence["coverage"][0]["files_read_fully"]
     assert evidence["members"][NEON]["gaps"] == ["Production logs"]
     assert {f["reason"][:30] for f in evidence["members"][NEON]["failed"]}
     assert next(e for e in evidence["evidence"] if "dispatch.py" in e["reference"] and e["kind"] == "code")["found_by"] and "unknown_citations" not in msg["metadata"]
@@ -377,7 +377,7 @@ def test_pull_requests_and_long_files(client, provider, repo_project):
 
 @pytest.mark.parametrize("question, tier", [
     ("Investigate our entire repository.", "deep"), ("Review the repository for security problems", "standard"),
-    ("Is the dispatch API design sound?", "quick"), ("What colour should the logo be?", None)])
+    ("Convene the full council: review our repository", "standard"), ("Is the dispatch API design sound?", "quick"), ("What colour should the logo be?", None)])
 def test_depth_follows_the_question(question, tier):
     assert scope.investigation(question, {"connections": {"github": [{"repo": REPO}]}}, 0)[0] == tier
     assert scope.investigation(question, {"connections": {}}, 0)[0] is None
@@ -572,6 +572,15 @@ def test_track_record_uses_votes_and_the_owners_choice_and_admits_small_samples(
     report = client.get("/api/performance").json()
     area = next(a for a in report["areas"] if a["area"] == "strategy")
     assert next(m for m in area["models"] if m["model"] == OPUS)["owner_best"] >= 1 and "Too few" in area["note"]
+
+
+def test_a_later_question_in_the_conversation_can_be_finished_too(client, provider, monkeypatch):
+    conv = client.post("/api/conversations", json={}).json()["id"]
+    ask(client, conv, "First question", mode="single")
+    with monkeypatch.context() as m:
+        crash(m, "stage3_synthesize_final")
+        ask(client, conv, "Second question")
+    assert client.get(f"/api/conversations/{conv}").json()["interrupted"]["saved"] == ["3 of 3 answers", "evaluation"]
 
 
 def test_new_routes_need_login():

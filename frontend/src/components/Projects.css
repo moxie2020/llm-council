@@ -410,3 +410,51 @@
 .toggle input {
   flex-shrink: 0;
 }
+
+.connection-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+
+.connections,
+.connections .notice {
+  overflow-wrap: anywhere;
+}
+
+.live-lookups {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0 0 0 12px;
+  overflow-wrap: anywhere;
+}
+
+.answer-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.answer-feedback .field {
+  flex: 1 1 100%;
+}
+
+.doc-row {
+  flex-wrap: wrap;
+}
+
+.doc-row .project-item {
+  flex-basis: 100%;
+}
+
+.doc-row .btn {
+  flex: 1;
+}
+
+.doc-unread {
+  color: var(--warning);
+  font-weight: 600;
+}

@@ -109,6 +109,17 @@ export default function ExternalAssistants({ projects = [], onOpenConversation }
         Lets tools such as Claude Code or Codex consult the council or read projects you choose. What they get back is advice;
         it never gives them permission to act.
       </p>
+      <details className="history-details">
+        <summary>Connecting ChatGPT, Claude and other apps</summary>
+        <p className="settings-muted">
+          In the app’s connector settings add this address. It then sends you to a page here, where you choose which
+          projects it may see. No token needs to be copied.
+        </p>
+        <pre className="verbatim">{window.location.origin}/mcp</pre>
+        <p className="settings-muted">
+          Tools that can’t sign in that way can use a token: tap “Add assistant”. New connections start with $0 to spend.
+        </p>
+      </details>
       {off && (
         <div className="notice">
           Paid consultations are off for every assistant until you set an allowance under Spending › Edit limits.
@@ -125,7 +136,7 @@ export default function ExternalAssistants({ projects = [], onOpenConversation }
       ) : (
         <div key={a.id} className="member">
           <div className="member-names">
-            <span className="member-name">{a.name} {!a.enabled && <span className="badge badge-warn">Paused</span>}</span>
+            <span className="member-name">{a.name} {a.via === 'oauth' && <span className="badge">Signed in</span>} {!a.enabled && <span className="badge badge-warn">Paused</span>}</span>
             <span className="settings-hint">
               {a.scopes.join(', ') || 'no permissions'} · {a.project_ids.length} project{a.project_ids.length === 1 ? '' : 's'}
               {' · '}today {formatUsd(a.spent.day)} of {formatUsd(a.daily_usd)} · month {formatUsd(a.spent.month)} of {formatUsd(a.monthly_usd)}
@@ -138,7 +149,7 @@ export default function ExternalAssistants({ projects = [], onOpenConversation }
               {a.enabled ? 'Pause' : 'Enable'}
             </button>
             <button className="btn btn-danger"
-              onClick={() => window.confirm(`Revoke access for “${a.name}”? Its token stops working at once.`)
+              onClick={() => window.confirm(`Revoke access for “${a.name}”? It stops working at once.`)
                 && act(() => api.deleteAgent(a.id), 'Access revoked.')}>Revoke</button>
           </div>
         </div>

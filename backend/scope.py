@@ -14,7 +14,7 @@ from .models_catalog import get_model
 MIN_CHARS = 12_000
 BROAD_CHARS = 72_000
 
-_BROAD = re.compile(r"\b(entire|whole|full|all (?:of )?(?:our|the|my|previous|past|earlier)|every|complete(?:ly)?|comprehensive(?:ly)?|"
+_BROAD = re.compile(r"\b(entire|whole|full(?! council)|all (?:of )?(?:our|the|my|previous|past|earlier)|every|complete(?:ly)?|comprehensive(?:ly)?|"
                     r"history|chronolog\w*|timeline|over time|across (?:our|the|all))\b", re.I)
 _REPO = re.compile(r"\b(repo(?:s|sitor(?:y|ies))?|codebase|source code|our code|the code|pull requests?|commits?|branch(?:es)?|implementation)\b", re.I)
 _ARCHIVE = re.compile(r"\b(archives?|documents?|files?|(?:previous|past|earlier|prior) (?:decisions?|discussions?|conversations?|investigations?|work)"

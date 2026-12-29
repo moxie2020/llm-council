@@ -214,11 +214,11 @@ class Kit:
         if name == "read_repository_file":
             r = self._repo(args)
             path = str(args["path"]).strip("/")
-            lines = github_source.read(await self._open(r), path).split("\n")
+            lines = github_source.read(await self._open(r), path).removesuffix("\n").split("\n")
             start, end = self._window(args, len(lines))
             end = min(end, len(lines))
             return {"reference": f"{r['repo']}@{r['commit'][:12]} {path}, lines {start}–{end} of {len(lines)}",
-                    "text": "\n".join(lines[start - 1:end]), "kind": "code", "examined": (r["repo"], path, start, len(lines))}
+                    "text": "\n".join(lines[start - 1:end]) + "\n", "kind": "code", "examined": (r["repo"], path, start, len(lines))}
         if name == "repository_history":
             r = self._repo(args)
             found = await github_source.commits(r["repo"], str(args.get("ref") or r["commit"]), str(args.get("path") or ""))
@@ -363,7 +363,7 @@ async def investigate(kit: Kit, tier: str, budget_usd: float, model: str, messag
                 text, cut = _fit(safety.redact(found["text"]).replace("<<<", "‹‹‹"), room)
                 if found.get("examined"):
                     source, item, start, total = found["examined"]
-                    end = start + text.rstrip("\n").count("\n")
+                    end = start + text.removesuffix("\n").count("\n")
                     kit.packet.examined(model, source, item, start, end, total)
                     found["reference"] = re.sub(r"lines \d+–\d+", f"lines {start}–{end}", found["reference"])
                 room -= estimate_tokens(text)

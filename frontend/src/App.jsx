@@ -8,6 +8,7 @@ import ProjectWorkspace from './components/ProjectWorkspace';
 import SaveToProjectSheet from './components/SaveToProjectSheet';
 import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './components/Icons';
 import { api } from './api';
+import { newIdempotencyKey } from './idempotency';
 import { applyTheme } from './theme';
 import { BLANK_OPTIONS, requestOptions } from './components/questionOptions';
 import './App.css';
@@ -21,13 +22,6 @@ function storedScope() {
   } catch {
     return 'all';
   }
-}
-
-function newIdempotencyKey() {
-  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
-  const bytes = new Uint8Array(16);
-  window.crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function App() {
@@ -326,7 +320,38 @@ function App() {
     const { content, data, mode, kind } = costSheet;
     setCostSheet(null);
     if (mode === 'round') runRound(kind, data.estimate.total_usd);
+    else if (mode === 'resume') finishInterrupted(data.estimate.total_usd);
     else runCouncil(content, data.estimate.total_usd);
+  };
+
+  /** An interrupted run: show what finishing costs, then finish it in the background on the server. */
+  const handleResume = async () => {
+    setSendError(null);
+    try {
+      const data = await api.estimateResume(currentConversationId);
+      if (data.blocked) setSendError({ message: data.blocked.message, code: data.blocked.code });
+      else setCostSheet({ data, mode: 'resume' });
+    } catch (error) {
+      setSendError({ message: error.message });
+    }
+  };
+
+  const finishInterrupted = async (approvedMaxUsd) => {
+    const signature = `resume|${currentConversationId}|${currentConversation?.interrupted?.run_id}`;
+    if (idempotency.current?.signature !== signature) idempotency.current = { signature, key: newIdempotencyKey() };
+    try {
+      await api.resume(currentConversationId, idempotency.current.key, approvedMaxUsd);
+    } catch (error) {
+      setSendError({ message: error.message || 'The run could not be finished.' });
+    }
+    // The conversation now has an active run, which the recovery timer follows
+    await reloadConversation(currentConversationId);
+  };
+
+  const handleDiscardResume = async () => {
+    if (!window.confirm('Discard the saved steps of this question? Their cost stays recorded.')) return;
+    await api.discardResume(currentConversationId).catch((error) => setSendError({ message: error.message }));
+    await reloadConversation(currentConversationId);
   };
 
   /** Extended council: estimate one more round and always ask for approval. */
@@ -457,8 +482,28 @@ function App() {
           updateLast({ unknownCitations: event.unknown });
           break;
 
+        case 'evidence_start':
+          setStageLoading('evidence', true);
+          break;
+
+        case 'lookup':
+          updateLast((last) => ({ lookups: [...(last.lookups || []), { model: event.model, tool: event.tool, args: event.args }] }));
+          break;
+
+        case 'evidence_complete':
+          updateLast({ evidence: event.data });
+          break;
+
+        case 'challenge_start':
+          setStageLoading('challenge', true);
+          break;
+
+        case 'challenge_complete':
+          updateLast((last) => ({ challenge: event.data, loading: { ...last.loading, challenge: false } }));
+          break;
+
         case 'stage1_start':
-          setStageLoading('stage1', true);
+          updateLast((last) => ({ loading: { ...last.loading, evidence: false, stage1: true } }));
           break;
 
         case 'stage1_complete':
@@ -503,6 +548,7 @@ function App() {
           break;
 
         case 'complete':
+          updateLast({ loading: null });
           loadConversations();
           break;
 
@@ -637,6 +683,8 @@ function App() {
             projects={projects}
             onMoveConversation={handleMoveConversation}
             onSaveToProject={setSaveTarget}
+            onResume={handleResume}
+            onDiscardResume={handleDiscardResume}
           />
         )}
       </main>

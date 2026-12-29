@@ -422,3 +422,10 @@ def test_backup_endpoints_require_login():
     assert anon.get("/api/backups").status_code == 401
     assert anon.get("/api/backups/download").status_code == 401
     assert anon.post("/api/backups/restore", json={"name": "x"}).status_code == 401
+
+
+def test_answers_cannot_load_images_from_other_sites(client):
+    """An answer steered by untrusted text could otherwise leak private text through an image address."""
+    policy = client.get("/api/settings").headers["content-security-policy"]
+    assert "img-src 'self' data:" in policy and "default-src 'self'" in policy and "frame-ancestors 'none'" in policy
+    assert "unsafe-inline" not in policy.split("style-src")[0]

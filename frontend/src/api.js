@@ -458,4 +458,86 @@ export const api = {
   getEntryHistory(projectId, entryId) {
     return request(`/api/projects/${projectId}/entries/${entryId}/history`);
   },
+
+  /** Which outside sources the server can reach (never their credentials). */
+  getConnections() {
+    return request('/api/connections');
+  },
+
+  listRepositories() {
+    return request('/api/connections/github/repositories');
+  },
+
+  addRepository(projectId, repo, branch) {
+    return request(`/api/projects/${projectId}/connections/github`, { method: 'POST', body: { repo, branch: branch || null } });
+  },
+
+  removeRepository(projectId, repo) {
+    return request(`/api/projects/${projectId}/connections/github?${new URLSearchParams({ repo })}`, { method: 'DELETE' });
+  },
+
+  addDrive(projectId, link) {
+    return request(`/api/projects/${projectId}/connections/google-drive`, { method: 'POST', body: { link } });
+  },
+
+  removeDrive(projectId, id) {
+    return request(`/api/projects/${projectId}/connections/google-drive?${new URLSearchParams({ id })}`, { method: 'DELETE' });
+  },
+
+  startDriveSync(projectId) {
+    return request(`/api/projects/${projectId}/connections/google-drive/sync`, { method: 'POST' });
+  },
+
+  getDriveSync(projectId) {
+    return request(`/api/projects/${projectId}/connections/google-drive/sync`);
+  },
+
+  /** Reading pictures and scans with a model: estimate first, then run once approved. */
+  estimateTranscription(projectId, documentId) {
+    return request(`/api/projects/${projectId}/documents/${documentId}/transcribe/estimate`, { method: 'POST' });
+  },
+
+  transcribe(projectId, documentId, idempotencyKey, approvedMaxUsd) {
+    return request(`/api/projects/${projectId}/documents/${documentId}/transcribe`, {
+      method: 'POST', body: { idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+    });
+  },
+
+  /** Evidence packets: the record first, each text only when opened. */
+  getPacket(id) {
+    return request(`/api/packets/${id}`);
+  },
+
+  async getPacketText(id, digest) {
+    const response = await apiFetch(`${API_BASE}/api/packets/${id}/texts/${digest}`);
+    if (!response.ok) throw new Error('This text could not be loaded.');
+    return response.text();
+  },
+
+  packetDownloadUrl(id) {
+    return `${API_BASE}/api/packets/${id}/download`;
+  },
+
+  /** An interrupted run: what finishing it would cost, finish it, or let it go. */
+  estimateResume(conversationId) {
+    return request(`/api/conversations/${conversationId}/resume/estimate`, { method: 'POST' });
+  },
+
+  resume(conversationId, idempotencyKey, approvedMaxUsd) {
+    return request(`/api/conversations/${conversationId}/resume`, {
+      method: 'POST', body: { idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+    });
+  },
+
+  discardResume(conversationId) {
+    return request(`/api/conversations/${conversationId}/resume`, { method: 'DELETE' });
+  },
+
+  rateAnswer(conversationId, index, rating) {
+    return request(`/api/conversations/${conversationId}/messages/${index}/rating`, { method: 'PUT', body: rating });
+  },
+
+  getPerformance() {
+    return request('/api/performance');
+  },
 };

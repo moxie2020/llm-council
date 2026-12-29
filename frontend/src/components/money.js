@@ -10,8 +10,11 @@ export function formatUsd(value, { precise = false } = {}) {
 
 export const STAGE_LABELS = {
   stage1: 'Stage 1 · Answers',
-  stage2: 'Stage 2 · Rankings',
+  investigate: 'Looking through sources',
+  stage2: 'Stage 2 · Blind evaluation',
   stage3: 'Stage 3 · Chairman',
+  challenge: 'Independent challenge',
+  transcribe: 'Reading pictures and scans',
   research: 'Web research',
   research_check: 'Independent research check',
   rebuttal: 'Rebuttal round',

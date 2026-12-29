@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import { baseModel, formatUsd, shortModel } from './money';
-import { PROFILES } from './questionOptions';
+import { INVESTIGATION_OPTIONS, PROFILES } from './questionOptions';
 import { Field, Money, Status } from './ui';
 
 const AREAS = [['research', 'Research specialist'], ['engineering', 'Engineering specialist'], ['strategy', 'Strategy specialist']];
@@ -11,6 +11,7 @@ const amount = (v) => (v === '' || v == null ? null : Number(v));
 export default function ProjectIntelligence({ project, settings, projects, onChanged }) {
   const initial = {
     profile: project.profile || '', chairman: project.chairman || '', specialists: { ...project.specialists },
+    investigation: project.investigation || 'auto',
     daily: project.budget?.daily_usd ?? '', monthly: project.budget?.monthly_usd ?? '', linked: [...project.linked_projects],
   };
   const [form, setForm] = useState(initial);
@@ -27,7 +28,7 @@ export default function ProjectIntelligence({ project, settings, projects, onCha
     try {
       await api.updateProject(project.id, {
         profile: form.profile || null, chairman: form.chairman || null,
-        specialists: form.specialists,
+        specialists: form.specialists, investigation: form.investigation,
         budget: { daily_usd: amount(form.daily), monthly_usd: amount(form.monthly) },
         linked_projects: form.linked,
       });
@@ -46,6 +47,12 @@ export default function ProjectIntelligence({ project, settings, projects, onCha
       <Field label="Intelligence level">
         <select className="field" value={form.profile} onChange={(e) => setForm({ ...form, profile: e.target.value })}>
           {PROFILES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      </Field>
+      <Field label="Looking through this project’s sources"
+        hint="Automatic decides per question and gives way to your spending limits, always saying so.">
+        <select className="field" value={form.investigation} onChange={(e) => setForm({ ...form, investigation: e.target.value })}>
+          {INVESTIGATION_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
       </Field>
       <Field label="Chairman">

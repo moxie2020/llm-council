@@ -85,6 +85,13 @@ def _same_origin(request: Request) -> bool:
     return origin.split("://", 1)[-1].rstrip("/") == host.split(",")[0].strip()
 
 
+# Answers are written by models that also read untrusted text. Without this, an
+# answer could contain an image whose address carries private text to another
+# site the moment it is shown. Links still work, but only when tapped.
+CONTENT_POLICY = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; "
+                  "frame-ancestors 'none'")
+
+
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     """Gate every route behind the owner's password, except login and health."""
@@ -109,6 +116,7 @@ async def require_login(request: Request, call_next):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")  # nothing is sent to other sites
+    response.headers.setdefault("Content-Security-Policy", CONTENT_POLICY)
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.url.scheme == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")

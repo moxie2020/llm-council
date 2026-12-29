@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PlusIcon } from './Icons';
 import { api } from '../api';
+import { newIdempotencyKey } from '../idempotency';
 import ProjectBrief from './ProjectBrief';
 import ProjectExplore from './ProjectExplore';
 import ProjectIntelligence from './ProjectIntelligence';
+import ProjectConnections from './ProjectConnections';
+import CostSheet from './CostSheet';
 import ResearchLibrary from './ResearchLibrary';
 import { ENTRY_LABELS, formatDate, lowerLabel } from './projectLabels';
 import './Projects.css';
@@ -18,14 +21,14 @@ const TABS = [
 ];
 
 const OWNER_KINDS = [
-  'decision', 'priority', 'founder_statement', 'question', 'risk', 'assumption', 'hypothesis', 'parked', 'conflict', 'rejected',
+  'decision', 'priority', 'founder_statement', 'question', 'dependency', 'risk', 'opportunity', 'assumption', 'hypothesis', 'parked', 'conflict', 'rejected',
 ];
-const RESOLVABLE = ['question', 'conflict', 'risk', 'assumption', 'parked', 'priority', 'hypothesis'];
+const RESOLVABLE = ['question', 'conflict', 'dependency', 'opportunity', 'risk', 'assumption', 'parked', 'priority', 'hypothesis'];
 const DETAILS = [
-  ['rationale', 'Why'], ['alternatives', 'Alternatives considered'], ['evidence', 'Evidence'], ['reconsider_if', 'Reconsider if'],
+  ['rationale', 'Why'], ['alternatives', 'Alternatives considered'], ['evidence', 'Evidence for'], ['evidence_against', 'Evidence against'], ['reconsider_if', 'Reconsider if'],
 ];
 const KIND_ORDER = [
-  'priority', 'decision', 'recommendation', 'conflict', 'question', 'risk', 'founder_statement', 'assumption', 'hypothesis',
+  'priority', 'decision', 'recommendation', 'conflict', 'question', 'dependency', 'risk', 'opportunity', 'founder_statement', 'assumption', 'hypothesis',
   'parked', 'rejected',
 ];
 
@@ -214,6 +217,8 @@ function ProjectSettings({ project, projects, settings, onChanged, onDeleted }) 
         <Status status={status} />
       </section>
 
+      <ProjectConnections project={project} onChanged={onChanged} />
+
       <ProjectIntelligence project={project} projects={projects} settings={settings} onChanged={onChanged} />
 
       <section className="card">
@@ -230,9 +235,10 @@ function ProjectSettings({ project, projects, settings, onChanged, onDeleted }) 
         </label>
         <label className="form-field">
           <span className="form-label">Maximum excerpt text per question</span>
-          <select className="field" value={retrieval.max_context_chars || 12000} disabled={busy || retrieval.enabled === false}
-            onChange={(e) => save({ retrieval: { max_context_chars: Number(e.target.value) } }, 'Retrieval setting saved.')}>
-            {[4000, 8000, 12000, 20000, 30000].map((n) => (
+          <select className="field" value={retrieval.max_context_chars || ''} disabled={busy || retrieval.enabled === false}
+            onChange={(e) => save({ retrieval: { max_context_chars: Number(e.target.value) || null } }, 'Retrieval setting saved.')}>
+            <option value="">Automatic: sized to the question, the models and your limits</option>
+            {[4000, 8000, 16000, 30000, 60000, 120000].map((n) => (
               <option key={n} value={n}>{n.toLocaleString()} characters (about {Math.round(n / 4).toLocaleString()} tokens)</option>
             ))}
           </select>
@@ -338,7 +344,32 @@ function Documents({ project, onChanged }) {
   const [busy, setBusy] = useState(false);
   const [viewing, setViewing] = useState(null);
   const [filter, setFilter] = useState('');
+  const [reading, setReading] = useState(null); // { doc, data, key } while approving a transcription
   const input = useRef(null);
+
+  const askToRead = async (doc) => {
+    setStatus(null);
+    try {
+      const data = await api.estimateTranscription(project.id, doc.id);
+      setReading({ doc, data: { ...data, filename: doc.filename }, key: newIdempotencyKey() });
+    } catch (error) {
+      setStatus({ type: 'error', text: error.message });
+    }
+  };
+  const read = async () => {
+    const { doc, data, key } = reading;
+    setReading(null);
+    setBusy(true);
+    setStatus({ type: 'warning', text: `Reading ${doc.filename}…` });
+    try {
+      await api.transcribe(project.id, doc.id, key, data.estimate.total_usd);
+      setStatus({ type: 'success', text: `${doc.filename} can now be searched. It is a machine transcription: check it against the original.` });
+    } catch (error) {
+      setStatus({ type: 'error', text: error.message });
+    }
+    setBusy(false);
+    await onChanged();
+  };
 
   const upload = async (files) => {
     setBusy(true);
@@ -393,14 +424,14 @@ function Documents({ project, onChanged }) {
   return (
     <section className="card">
       <h2 className="card-title">Original documents</h2>
+      {reading && <CostSheet data={reading.data} mode="transcribe" busy={busy} onConfirm={read} onCancel={() => setReading(null)} />}
       <p className="settings-muted">
-        Markdown, text and JSON files, stored exactly as uploaded (up to 100 MB each). Uploading a file with the same
+        PDF, Word, Excel, images, Markdown, text, CSV, JSON and source code, stored exactly as uploaded (up to 100 MB each). Uploading a file with the same
         name adds a new version; earlier versions are kept. Nothing is summarised or rewritten.
       </p>
       <label className={`btn btn-primary upload-btn ${busy ? 'disabled' : ''}`}>
         <PlusIcon /> {busy ? 'Importing…' : 'Import files'}
-        <input ref={input} type="file" multiple accept=".md,.markdown,.txt,.json,text/markdown,text/plain,application/json"
-          disabled={busy} onChange={(e) => e.target.files.length && upload([...e.target.files])} />
+        <input ref={input} type="file" multiple disabled={busy} onChange={(e) => e.target.files.length && upload([...e.target.files])} />
       </label>
       <Status status={status} />
       {collections.length > 0 && (
@@ -421,8 +452,17 @@ function Documents({ project, onChanged }) {
                     v{latest.version} · {formatDate(latest.uploaded_at)}
                     {latest.source_modified_at && ` · file dated ${formatDate(latest.source_modified_at)}`}
                     {d.collection && ` · ${d.collection}`}
+                    {latest.origin?.type === 'google_drive' && ' · from Google Drive'}
                   </span>
+                  {(latest.text?.error || latest.text?.unread_pages?.length > 0) && (
+                    <span className="settings-hint doc-unread">
+                      {latest.text.error || `${latest.text.unread_pages.length} page(s) not readable yet`}
+                    </span>
+                  )}
                 </button>
+                {(d.kind === 'image' ? !latest.text?.transcripts : latest.text?.unread_pages?.length > 0) && (
+                  <button className="btn" disabled={busy} onClick={() => askToRead(d)} aria-label={`Read the pictures in ${d.filename}`}>Read…</button>
+                )}
                 <button className="btn btn-ghost" onClick={() => collect(d)} aria-label={`Collection for ${d.filename}`}>Folder</button>
                 <button className="btn btn-ghost" onClick={() => remove(d)} aria-label={`Delete ${d.filename}`}>Delete</button>
               </li>
@@ -436,7 +476,7 @@ function Documents({ project, onChanged }) {
 
 const BLANK_ENTRY = {
   kind: 'decision', text: '', note: '', based_on: null, owner_confirmed: false, decision_type: 'final', conditions: '',
-  delegate: '', supersedes: '', rationale: '', alternatives: '', evidence: '', reconsider_if: '',
+  delegate: '', supersedes: '', rationale: '', alternatives: '', evidence: '', evidence_against: '', reconsider_if: '',
 };
 
 function EntryForm({ initial, basedOnEntry, decisions, onCancel, onSave, busy }) {

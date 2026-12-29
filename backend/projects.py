@@ -68,7 +68,7 @@ DETAIL_FIELDS = ("rationale", "alternatives", "evidence", "evidence_against", "r
 RESOLVABLE = {"question", "conflict", "risk", "assumption", "parked", "priority", "hypothesis", "opportunity", "dependency"}
 
 MAX_INSTRUCTIONS = 20_000
-# max_context_chars None = decided per question (see context_budget.py)
+# max_context_chars None = decided per question (see scope.py)
 DEFAULT_RETRIEVAL = {"enabled": True, "max_context_chars": None}
 _OLD_DEFAULT_CHARS = 12_000  # written into every project by earlier versions, so it never was a choice
 
