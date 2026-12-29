@@ -67,6 +67,14 @@ Just ask. In **Automatic** mode the app reads the question, picks the smallest p
 
 A title call is added for the first question in a conversation.
 
+**Looking through your sources.** In a project with documents or connected repositories, members can investigate before answering, each on its own. **Options → Look through this project's sources** sets the depth, or Automatic decides from the question. Under the answer, **Evidence examined** shows what each member opened, what failed and what was not established, and **Download everything** saves the exact material with its hashes. It says so when only part of a repository was read.
+
+**How votes are counted.** Each evaluator sees the answers in its own random order under its own labels, never its own answer. Two seats of one model share one vote. Ballots that don't follow the rules are not counted, and too few independent voters is reported instead of a winner. Votes show what models preferred, not what is true.
+
+**Independent challenge.** For high-stakes questions, another model looks for what is wrong with the chairman's conclusion. Its answer is shown unedited.
+
+**Interrupted runs.** If the server restarts mid-run, the conversation offers **Finish it…** with the price of the missing steps only. Nothing resumes, or spends, by itself.
+
 ### Intelligence levels
 
 Separate from the mode: a single question can run at Maximum, or a full council at Balanced.
@@ -79,6 +87,17 @@ Separate from the mode: a single question can run at Maximum, or a full council 
 | Maximum intelligence | each model's highest | $0.61 | $11.06 (**blocked** by the default $5 per-request limit) |
 
 These are the app's upper bounds for a short question at the prices reported in December 2026 ($3/$15, $4/$20 and $8/$40 per million tokens in/out for Neon, Opus and Astra). Those prices came from search results, not a live check; the app itself always uses the live catalog. Web research at High is bounded at about $3.34. Actual cost is normally well below the bound.
+
+Looking through sources adds to a council's highest possible cost:
+
+| Level | Council + quick look | + standard | + deep, with challenge |
+|---|---|---|---|
+| Economy | $3.20 | $7.22 | $21.72 |
+| Balanced | $4.99 | $9.01 | $23.64 |
+| High intelligence | $6.19 | $10.20 | $24.93 |
+| Maximum intelligence | $16.76 | $20.16 | $35.67 |
+
+Anything above $5.00 is **blocked** by the default per-request limit. With these limits a full council can take only a quick look, at Balanced or below. One model alone goes much further (Balanced to High): a standard look costs at most $1.28–1.41 with Gemini Neon, $1.70–1.88 with Opus and $3.40–3.76 with Astra, and a deep look with Gemini Neon $3.99–4.13. So let one model examine the material first, then put its findings to the council.
 
 **Automatic** scores the question for complexity, uncertainty, financial consequences and strategic significance. If the level it picks would not fit your limits, it uses the next one that does and tells you. A level **you** choose is never lowered: the run is refused instead, with the reason. If a model lacks the level you ask for, the cost sheet names the level used instead.
 
@@ -97,7 +116,7 @@ The most specific choice wins: this question, then the project, then the council
 - **Independent first opinions.** Members answer in parallel from the question alone (plus their perspective), never seeing each other's answers.
 - **Anonymous peer review.** Evaluators see answers as Response A, B, C with their perspective, never the model. They are asked to flag unsupported or invented claims and are told that agreement is not evidence. Evaluators get no perspective of their own.
 - **Anonymous deliberation throughout.** The chairman (including round syntheses) and round members also never see which model wrote an answer or an evaluation; evaluations are numbered. The chairman is told it may be one of the members. Members are asked not to state their identity. After deliberation you see everything: the Stage 2 tabs, the dissent record and an identity key under each synthesis map Response A, B, C to models. A model may still recognise its own writing style.
-- **A structured synthesis.** The chairman must write eight sections: Executive recommendation, Supporting evidence, Areas of agreement, Significant disagreements, Strongest dissenting argument, Unsupported assumptions, Unresolved questions, Recommended next actions. It is told that consensus is not proof, that it must not invent evidence or citations (a member's citation is reported as *cited by Response X, not verified*), and that it must present dissent fairly. Missing sections are flagged on the answer. They are not re-requested, so there are no hidden retries.
+- **A structured synthesis.** The chairman must write ten sections: Executive recommendation, Combined proposal, Alternative considered, Supporting evidence, Areas of agreement, Significant disagreements, Strongest dissenting argument, Unsupported assumptions, Unresolved questions, Recommended next actions. It is told that consensus is not proof, that it must not invent evidence or citations (a member's citation is reported as *cited by Response X, not verified*), and that it must present dissent fairly. Missing sections are flagged on the answer. They are not re-requested, so there are no hidden retries.
 - **A dissent record the chairman can't edit.** Under the peer rankings, the app shows how each answer was ranked (average, range, first- and last-place votes) and whether evaluators disagreed on the best answer. This is computed from the raw rankings, not written by a model.
 - **Originals are kept.** Every original answer and evaluation stays visible and unchanged. Rounds and updated syntheses are added alongside, never in place of them.
 - **You decide.** Every synthesis ends with a reminder that it is advice, not a decision.
@@ -118,7 +137,7 @@ A project is a separate workspace with its own documents, instructions, knowledg
 
 - **Conversations**: tap **New conversation here** in a project, or pick a project from the menu at the top of a conversation to move it in or out. The History tab's menu shows all conversations, those outside projects, or one project's.
 - **Instructions**: written by you and sent with every question in the project, to every model. Title generation is the only call that doesn't get them. Every saved version is kept.
-- **Documents**: **Import files** opens the phone's file picker for Markdown (`.md`), text (`.txt`) and JSON (`.json`) files, up to 100 MB each (`MAX_DOCUMENT_BYTES`). The exact bytes are stored with the file name, the import time, the file's own date (as the phone reports it), the size and a SHA-256 hash. Importing a file with the same name adds a new version; earlier versions stay viewable and downloadable. An identical re-import is recognised and not stored twice. Documents are never summarised or rewritten. Tap a document to read it with line numbers, or **Download original**.
+- **Documents**: **Import files** opens the phone's file picker for PDF, Word, Excel, CSV, image, source-code, Markdown, text and JSON files, up to 100 MB each (`MAX_DOCUMENT_BYTES`). Text is taken from files up to 40 MB; larger ones are only stored. Scanned pages and pictures are marked unread until you tap **Read…**, which has a model transcribe them after showing the price. The exact bytes are stored with the file name, the import time, the file's own date (as the phone reports it), the size and a SHA-256 hash. Importing a file with the same name adds a new version; earlier versions stay viewable and downloadable. An identical re-import is recognised and not stored twice. Documents are never summarised or rewritten. Tap a document to read it with line numbers, or **Download original**.
 - **Knowledge register**: entries are typed and attributed:
   - **Owner decision**: recorded only by you, and only after you tick *I confirm this is my decision*.
   - **AI recommendation**, **Working hypothesis**, **Unresolved question**: tap **Save to project…** under any answer or synthesis. Trim the passage but don't reword it: the server checks it is word for word from that stored output and records the model, the stage and the conversation. AI text can't be edited afterwards, only annotated.
@@ -130,7 +149,7 @@ A project is a separate workspace with its own documents, instructions, knowledg
 - **Explore**: search, a **timeline** of dated statements, **possible contradictions** (similar statements with different figures) and **document comparison**.
 - **Settings**: the project's own intelligence level, chairman, specialists and budget, and which other projects it may draw on.
 - **Search**: full-text and meaning-based search of the project's documents, register and earlier conversations, with stemming ("rota" finds "rotas"). Each result says exactly where it came from: file and version, line range or JSON path, speaker and date when the source has them, or the conversation and model.
-- **Retrieval**: before each question in a project, the same local search picks the best-matching excerpts (up to 12,000 characters by default, adjustable or switchable off in the project's Settings). They are sent with the instructions, each labelled with its kind (ORIGINAL SOURCE, OWNER DECISION, AI RECOMMENDATION (not a decision), WORKING HYPOTHESIS, REJECTED PROPOSAL, UNRESOLVED QUESTION, earlier question or AI output) and an `[S1]`-style reference. The models are told that only owner decisions are decisions and that they must not invent sources. The added text is part of the cost estimate. Each answer shows which sources were sent under **Project: …**. The search runs inside the app: no other service, no extra cost.
+- **Retrieval**: before each question in a project, the same local search picks the best-matching excerpts (12,000 to 72,000 characters depending on the question, less if your limits require it; you can fix the amount or switch it off in the project's Settings). They are sent with the instructions, each labelled with its kind (ORIGINAL SOURCE, OWNER DECISION, AI RECOMMENDATION (not a decision), WORKING HYPOTHESIS, REJECTED PROPOSAL, UNRESOLVED QUESTION, earlier question or AI output) and an `[S1]`-style reference. The models are told that only owner decisions are decisions and that they must not invent sources. The added text is part of the cost estimate. Each answer shows which sources were sent under **Project: …**. The search runs inside the app: no other service, no extra cost.
 - **Export**: a conversation exports as Markdown or JSON from the buttons at its top. A project exports from its Settings as JSON (everything: every document version verbatim, instruction history, the register, conversations with costs) or as Markdown for reading. Exports reproduce stored text exactly.
 
 Only an empty project can be deleted. Move its conversations out and delete its documents and entries first, after exporting it.
@@ -139,7 +158,7 @@ Only an empty project can be deleted. Move its conversations out and delete its 
 
 - **Matching by meaning is basic.** It uses a small word-vector table bundled with the app (WordLlama, MIT licence; its vectors derive from Llama token embeddings). It finds related wording that keyword search misses, but is weaker than a paid embedding service and works best in English. Use Search to check what a question will find.
 - **Contradictions are candidates.** The app flags similar statements with different figures or opposite wording. It misses others.
-- **NotebookLM and Google Drive are not connected.** Google's official NotebookLM API was reported as an enterprise preview only, so equivalent functions run inside the app.
+- **NotebookLM is not connected.** Its official interface was reported for the paid enterprise edition only, so equivalent functions run inside the app. GitHub and Google Drive are optional: see [docs/CONNECTIONS.md](docs/CONNECTIONS.md).
 - **Large documents.** Imports up to `MAX_DOCUMENT_BYTES` (100 MB) are streamed to disk and indexed without loading the file into memory. JSON files over `MAX_JSON_PARSE_BYTES` (16 MB) are stored verbatim and searched as plain text, without per-message speaker and date references. The viewer shows 1,000 lines at a time; a single line too long to display is cut in the viewer only (download the original to see it).
 - **Excerpts lose context.** Models see passages, not whole documents, so they can misread them. The originals stay authoritative; check any `[S#]` citation against them.
 - **Labels are instructions, not guarantees.** Models are told what each label means, but a model can still present an AI recommendation or a rejected proposal as settled. The register itself never changes types without you.
@@ -246,6 +265,7 @@ Saving an environment change triggers a redeploy.
 | Keep more free space in reserve | `MIN_FREE_DISK_BYTES` (default 134217728, i.e. 128 MB). Imports and snapshots that would leave less are refused. |
 | Keep more or fewer automatic snapshots | `BACKUP_KEEP` (default 5) |
 | Web research | `WEB_SEARCH_ENGINE` (default `exa`), `WEB_SEARCH_MAX_PRICE_USD` (default 0.015, the most one search may cost; raise it if you pick a dearer engine), `RESEARCH_CHECK_PAGES` (`off` stops the server opening cited pages) |
+| Connect GitHub or Google Drive | See [docs/CONNECTIONS.md](docs/CONNECTIONS.md) |
 | Run without a persistent disk (testing only) | Remove `REQUIRE_PERSISTENT_DISK` |
 
 `COUNCIL_MODELS` and `CHAIRMAN_MODEL` only seed the **first** saved council, when no settings file exists yet. After that, use the Settings tab.
@@ -257,13 +277,28 @@ Code changes merged to the default branch deploy automatically (`autoDeploy: tru
 - Every page and API route requires sign-in, except `/login` and `/api/health` (used by Render's health check).
 - A session is an HMAC-signed, HttpOnly cookie that is Secure over HTTPS. There is no database of sessions.
 - After 5 failed sign-ins from one IP, that IP is locked out for 15 minutes. The IP is taken from the address Render's proxy adds (`TRUSTED_PROXY_HOPS`, default 1), not from the part of `X-Forwarded-For` a client can forge. After 30 failed sign-ins from all addresses within 15 minutes (`LOGIN_GLOBAL_MAX_FAILURES`), every sign-in is refused until the window passes; this also briefly locks out the owner during an attack.
-- The `/mcp` endpoint for external assistants uses its own revocable tokens instead of the password. A token reaches only its permitted tools and projects.
+- The `/mcp` endpoint for external assistants uses its own revocable tokens, or OAuth approval by you, instead of the password. A token reaches only its permitted tools and projects.
 - When checking quotes, the server opens public web addresses only; private and internal addresses are refused, also after redirects.
 - State-changing requests from other websites are refused (Origin / `Sec-Fetch-Site` check), on top of the SameSite=Lax cookie.
 - Project material sent to models is fenced with a random per-run code, so text inside a document can't pose as a label or an owner decision.
+- Pages may load images, scripts and data only from the app itself, so an answer manipulated by a hostile document can't send text out through an image address.
+- Files that usually hold credentials are never shown to models, and secret-looking values are blanked. This catches common patterns only.
 - If `COUNCIL_PASSWORD` is unset, every sign-in is refused (the app fails closed).
 - The API docs pages (`/docs`, `/openapi.json`) are turned off.
 - The container runs as an unprivileged user.
+
+## Hosting limits
+
+The app runs entirely in the cloud: a question continues when the phone is locked or offline, and one that a restart cuts off can be finished later without paying again for completed steps. What the current plan means:
+
+| Limit | Effect | If it becomes a problem |
+|---|---|---|
+| One instance with one disk | A deploy or crash means a short outage and interrupts running questions (they can be resumed) | Move data to a managed database and object storage. Worth it only for several users or no-downtime needs |
+| 512 MB memory (Starter) | Fine in tests with one user. Several large PDFs or repositories at once could run out | The next Render plan with 2 GB |
+| Backups on the same disk | A lost disk loses both | Download a backup regularly; copying it to outside storage would need a new account |
+| No unattended work | Nothing runs on a schedule, by design | Would need your approval and its own allowance |
+
+**Recommendation:** stay on Starter, and change plan only if Render reports memory restarts.
 
 ## Cost note
 

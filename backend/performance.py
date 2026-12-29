@@ -62,7 +62,7 @@ def report() -> Dict[str, Any]:
             "owner_best": s["best"], "owner_helpful": s["up"], "owner_unhelpful": s["down"], "preferred": model == preferred.get(area),
         } for (a, model), s in stats.items() if a == area]
         models.sort(key=lambda r: (-r["owner_best"], -(r["peer_score"] or 0)))
-        samples = max((r["ranked"] for r in models), default=0)
+        samples = next((r["ranked"] for r in models if r["preferred"]), 0)  # nothing can be said about a specialist nobody ranked
         ranked = [r for r in models if r["ranked"] >= ENOUGH]
         leader = max(ranked, key=lambda r: r["peer_score"], default=None)
         current = next((r for r in ranked if r["preferred"]), None)

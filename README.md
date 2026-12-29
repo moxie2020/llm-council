@@ -83,7 +83,7 @@ For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app no
 
 ## Modes and perspectives
 
-Ask in plain language and **Automatic** picks the smallest process that suits the question, says why, and shows the maximum cost first. Or choose **Single**, **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis), **Extended** (council plus further rounds, each with its own approved estimate), **Brainstorm** or **Web research**. The intelligence level (Economy, Balanced, High, Maximum or Automatic) is a separate choice. Members can be given editable perspectives such as Financial analyst or Devil's advocate. Deliberation is anonymous throughout: evaluators, the chairman and round members never see which model wrote what; you see the identities afterwards. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
+Ask in plain language and **Automatic** picks the smallest process that suits the question, says why, and shows the maximum cost first. Or choose **Single**, **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis), **Extended** (council plus further rounds, each with its own approved estimate), **Brainstorm** or **Web research**. The intelligence level (Economy, Balanced, High, Maximum or Automatic) is a separate choice. Members can be given editable perspectives such as Financial analyst or Devil's advocate. Deliberation is anonymous throughout: evaluators, the chairman and round members never see which model wrote what; you see the identities afterwards. Nobody votes on their own answer, and each distinct model has one vote however many seats it holds. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
 
 ## Other AI assistants
 
@@ -91,7 +91,9 @@ Tools that speak MCP can consult the council within budgets you set. This is off
 
 ## Projects
 
-Projects keep separate conversations, original documents (Markdown, text and JSON, stored verbatim with versions), persistent instructions and a knowledge register. The register separates owner decisions (with reasons, conditions and what replaced them) from AI recommendations, assumptions, risks, open questions and more; AI output is never promoted to a decision automatically. Questions in a project draw on that project's material through local search by words and by meaning (no extra service or cost), with every excerpt labelled and referenced. Conversations and projects export to Markdown or JSON. See [DEPLOY.md](DEPLOY.md#projects-projects-tab).
+Projects keep separate conversations, original documents (PDF, Word, Excel, CSV, images, source code, Markdown, text and JSON, stored verbatim with versions), persistent instructions and a knowledge register. The register separates owner decisions (with reasons, conditions and what replaced them) from AI recommendations, assumptions, risks, open questions and more; AI output is never promoted to a decision automatically. Questions in a project draw on that project's material through local search by words and by meaning (no extra service or cost), with every excerpt labelled and referenced. Conversations and projects export to Markdown or JSON. See [DEPLOY.md](DEPLOY.md#projects-projects-tab).
+
+Members can also look through a project's documents and connected GitHub repositories themselves, each independently and read-only, before answering. The answer records what each one examined and what it could not. Google Drive folders can be copied into a project on request. See [docs/CONNECTIONS.md](docs/CONNECTIONS.md).
 
 ## Spending controls
 

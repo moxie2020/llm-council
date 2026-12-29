@@ -34,14 +34,14 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Modes (`MODES`, chosen per question): `single`, `comparison` (stage 1 only), `council` (stages 1-3), `extended` (council + optional rounds), `brainstorm` (ideas, then the chairman organises without culling), `research` (web research only). `auto` is resolved to one of these by `router.py` before anything runs
 - Members are identified by **member key**: the model ID, or `model#2`..`model#16` for further seats. Use `config.base_model(key)` for catalog lookups and API calls
 - `stage1_collect_responses()`: Parallel queries to all council models; each gets only `MEMBER_RULES` (no fabricated evidence, state assumptions, owner decides) + its assigned perspective + the question, never another answer
-- `stage2_collect_rankings()`:
+- `stage2_collect_rankings()` (ballots built and checked by `voting.py`, see below):
   - Anonymizes responses as "Response A, B, C, etc."
   - Creates `label_to_model` mapping for de-anonymization
   - Prompts models to evaluate and rank (with strict format requirements)
   - Returns tuple: (rankings_list, label_to_model_dict)
   - Each ranking includes both raw text and `parsed_ranking` list
 - **Anonymous deliberation (owner decision, Part 6)**: no prompt in stage 2, stage 3, rounds or round syntheses names a model. `_label_heading` has no model option; `_evaluations_block` numbers evaluations; the chairman prompt says identities are withheld and it may be a member; `MEMBER_RULES` asks members not to state their identity; `knowledge.reference(..., anonymous=True)` names roles in excerpts sent to models. Identities stay in stored results and `metadata.label_to_model`; the UI shows an identity key under each synthesis. Tests: `tests/test_anonymity.py`
-- `stage3_synthesize_final()`: Chairman writes the 8 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
+- `stage3_synthesize_final()`: Chairman writes the 10 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
 - `dissent_record()`: rank spread / first- and last-place votes per response, computed from the raw rankings so the chairman cannot smooth dissent away
 - `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4. Kinds per mode are in `ROUND_MODES` (rebuttal, cross-examination, reconsideration, minority; `develop` for brainstorms)
 - Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model (nor does any later deliberation prompt)
@@ -75,8 +75,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
 
 **`projects.py`** / **`knowledge.py`** / **`export.py`** - Project workspaces (Part 5)
-- `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes, read-only). Same filename -> new version; identical sha256 -> `unchanged`. Only .md/.markdown/.txt/.json, UTF-8, <= `MAX_DOCUMENT_BYTES` (100 MB)
-- Uploads stream in 1 MB chunks into `PROJECTS_DIR/.incoming` (hash, incremental UTF-8 check, line count; never whole in memory), refused if free space would drop below `MIN_FREE_DISK_BYTES` (`StorageFull` -> 507). JSON is parsed only up to `MAX_JSON_PARSE_BYTES`; larger JSON is stored with `json_validated: false` and indexed as text. Version meta has `lines` and `origin` (`{"type": "upload"}`; reserved for a future read-only Google Drive sync: `google_drive`, file_id, revision_id, modified_time, web_link)
+- `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes, read-only). Same filename -> new version; identical sha256 -> `unchanged`. Accepted types and text extraction are in `extract.py`; <= `MAX_DOCUMENT_BYTES` (100 MB)
+- Uploads stream in 1 MB chunks into `PROJECTS_DIR/.incoming` (hash, incremental UTF-8 check, line count; never whole in memory), refused if free space would drop below `MIN_FREE_DISK_BYTES` (`StorageFull` -> 507). JSON is parsed only up to `MAX_JSON_PARSE_BYTES`; larger JSON is stored with `json_validated: false` and indexed as text. Version meta has `lines` and `origin` (`{"type": "upload"}`; or `google_drive` with file_id, revision_id, modified_time, web_link)
 - `iter_lines`/`read_lines`: windows of exact text by line number (the viewer pages 1,000 lines; an over-long line is cut and listed in `truncated_lines`)
 - Exports (`export.write_project_json/markdown`) stream documents from disk into a temp file under the data root, then `FileResponse`
 - Entry kinds: decision, recommendation, hypothesis, rejected, question, founder_statement, assumption, parked, conflict, risk, priority. Decisions have `decision_type` (final/conditional/delegated) and may `supersedes` another (kept, derived status `superseded`). `add_entry` enforces: AI author only recommendation/hypothesis/question/assumption/conflict/risk; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
@@ -103,6 +103,26 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `claim_status()` never shows a "verified fact" whose quote wasn't found. Records live in `RESEARCH_DIR`, scoped to a project; `find_similar()` offers reuse
 - All web text is untrusted: it reaches models only inside the nonce fence
 
+**`voting.py`**
+- Per-evaluator random labels and order, own answers excluded, ballots validated deterministically (invalid ones are dropped, never repaired or retried), one vote per distinct base model, pairwise share, `insufficient` when there are too few independent voters. Ballots are translated back to canonical labels before anyone else reads them. Components rated separately (`combine|conflict|standalone|drop`)
+
+**`investigate.py`** / **`packets.py`** / **`scope.py`** - Independent investigation
+- Tool loop per member before stage 1 (`TIERS`: quick/standard/deep). Read-only tools over project documents, register and pinned repositories. Each step is a paid call through the tracker; a member stops at its reserved share. Return `reasoning_details` unaltered between steps
+- Every result goes into the evidence packet (content-addressed texts, manifest hash) and is redistributed to evaluators and the chairman under neutral labels; packets record per member what was opened, failed or cut. `examined` ranges must reflect what was really delivered: coverage claims depend on them
+- `scope.py` picks context size and depth from the question (regex, free); limits may shrink both, always with a visible note
+
+**`github_source.py`** / **`drive_source.py`** / **`safety.py`** / **`extract.py`** / **`transcribe.py`** - Sources
+- Only repositories/folders listed on the project are reachable; GET only (plus token exchange). Repositories are pinned to a commit and unpacked to a SQLite cache, never to paths. Drive syncs only on request; no schedule
+- `safety.py` refuses credential files and redacts secret-looking values before anything reaches a model or a packet
+- `extract.py` derives text next to the untouched original; unread pages are recorded, never silently skipped. `transcribe.py` is an explicit, estimated, paid step
+- Tests must fake both services (`tests/test_sources.py`); conftest clears any real `GITHUB_TOKEN`
+
+**`checkpoints.py`** (with `runs.py`): progress saved after each step; `POST /conversations/{id}/resume` finishes the latest interrupted run, pricing only missing steps. Never resumes by itself
+
+**`oauth.py`**: OAuth 2.1 for `/mcp` only (PKCE S256, CIMD, dynamic registration, resource, `iss`, rotating refresh tokens). Approval creates an `agents.py` entry with a $0 budget. `sources_api.py` holds the routes for connections, packets, resume, transcription, ratings and track record
+
+**`performance.py`**: track record per model and area from votes and owner ratings; informs, never changes assignments
+
 **`semantic.py`**
 - Static word vectors from the bundled `wordllama` weights read directly (no torch, no network). `available()` False -> keyword search only. Vectors are stored in the derived knowledge.db
 
@@ -115,6 +135,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`main.py`**
 - `require_login` middleware gates every route except `PUBLIC_PATHS` (`/login`, `/api/health`, two static icons) and `/mcp` (its own bearer tokens); `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
+- `CONTENT_POLICY` is sent with every response: no images, scripts or connections to other sites (an answer could otherwise leak text through an image URL). No inline scripts: the theme script is `frontend/public/theme-init.js`
 - Login lockout keys on `auth.client_ip()` (the rightmost `TRUSTED_PROXY_HOPS` entry of X-Forwarded-For: uvicorn with `--forwarded-allow-ips='*'` would give the client-forgeable leftmost one) plus a global failure limit
 - `/api/health` also probes that the data disk is writable (503 otherwise)
 - Backups API: `GET /api/backups`, `POST /api/backups/snapshot`, `GET /api/backups/download`, `POST /api/backups/restore {name}`, `POST /api/backups/restore-upload` (zip, verified now, applied at restart), `DELETE /api/backups/restore`
@@ -143,6 +164,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Composer: `QuestionOptions.jsx` (mode, intelligence, one-off options) with data in `questionOptions.js`; `ResearchReport.jsx`, `RunDetails.jsx` (why this route, efforts), `ExternalAssistants.jsx`, `IntelligenceSettings.jsx`
 - Projects tab: `ProjectWorkspace.jsx` (Overview with `ProjectBrief`, Documents, Knowledge, Research, Explore, Settings with `ProjectIntelligence`); `SaveToProjectSheet.jsx` saves verbatim AI quotes; `ProjectSources.jsx` shows what was sent; history scope (all / none / project) is kept in localStorage
 - `AssistantMessage.jsx` renders by mode; `Deliberation.jsx` holds the dissent record and rounds; `PerspectiveLibrary.jsx` edits the library
+
+- `Stage2.jsx` (result, components, criteria, ballots, raw text), `Evidence.jsx`, `AnswerFeedback.jsx`, `TrackRecord.jsx`, `ProjectConnections.jsx`; `idempotency.js` makes keys
 
 **`components/ChatInterface.jsx`**
 - Multiline textarea (3 rows, resizable)
@@ -176,7 +199,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Green-tinted background (`--success-soft`) to highlight conclusion
 
 **Styling (`*.css`)**
-- Light and dark themes via CSS variables in `index.css` (`:root` / `:root[data-theme='dark']`); `theme.js` resolves system/light/dark and an inline script in `index.html` applies it before first paint
+- Light and dark themes via CSS variables in `index.css` (`:root` / `:root[data-theme='dark']`); `theme.js` resolves system/light/dark and `public/theme-init.js` applies it before first paint
 - Use the CSS variables, never hard-coded colors; touch targets are >= 44px (`--touch` is 48px); inputs are 16px to avoid mobile zoom
 - Primary color: #4a90e2 (blue)
 - Global markdown styling in `index.css` with `.markdown-content` class
@@ -256,7 +279,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP (the official SDK client tests need Python >= 3.11). `uv run pytest -n 4` runs in parallel.
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP; `test_voting.py`, `test_sources.py` and `test_oauth.py` cover ballots, connections/investigation/resume, and assistant sign-in (the official SDK client tests need Python >= 3.11). `uv run pytest -n 4` runs in parallel.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 
@@ -271,7 +294,7 @@ Stage 2: Anonymize → Parallel ranking queries → [evaluations + parsed rankin
     ↓
 Aggregate Rankings Calculation → [sorted by avg position]
     ↓
-Stage 3: Chairman synthesis with full context (8 required sections)
+Stage 3: Chairman synthesis with full context (10 required sections)
     ↓
 Return: {stage1, stage2, stage3, metadata}
     ↓

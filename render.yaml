@@ -45,6 +45,14 @@ services:
       #   value: openai/gpt-6.3-astra,anthropic/claude-opus-5.6,google/gemini-4-neon
       # - key: CHAIRMAN_MODEL
       #   value: openai/gpt-6.3-astra
+      # Optional read-only connections (docs/CONNECTIONS.md). Uncomment, or add
+      # them in the dashboard. Never commit the values.
+      # - key: GITHUB_APP_ID
+      #   sync: false
+      # - key: GITHUB_APP_PRIVATE_KEY
+      #   sync: false
+      # - key: GOOGLE_SERVICE_ACCOUNT_JSON
+      #   sync: false
     # Holds conversations, settings, spending records, original documents
     # and snapshots. 10 GB (owner decision) leaves room for large archives.
     # A disk can be enlarged later in the dashboard but never shrunk.

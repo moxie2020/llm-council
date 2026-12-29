@@ -182,9 +182,9 @@ def test_missing_chairman_sections_are_flagged_not_retried(client, provider):
 def test_original_answers_and_evaluations_are_persisted_with_dissent_record(client, provider):
     def respond(body):
         if kind_of(body) == "stage2":
-            # The first model puts the third's answer ahead of the second's; everybody else puts it last
-            sign = -1 if body["model"] == PREFERRED[0] else 1
-            return ballot(body["messages"][-1]["content"], lambda text: sign * (PREFERRED[2] in text))
+            # The first model puts the third's answer first, the second puts it last, the third prefers the second's
+            order = {PREFERRED[0]: [2, 1], PREFERRED[1]: [0, 2], PREFERRED[2]: [1, 0]}[body["model"]]
+            return ballot(body["messages"][-1]["content"], lambda text: next(i for i, n in enumerate(order) if PREFERRED[n] in text))
         return None
     provider.responder = respond
     conv = new_conversation(client)

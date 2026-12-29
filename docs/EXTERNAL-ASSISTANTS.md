@@ -12,10 +12,24 @@ for estimates.
 |---|---|
 | Protocol, permissions, budgets, duplicate and loop protection | Automated tests |
 | Official MCP Python SDK client over real HTTP, revisions 2026-07-28 and 2025-11-25 | Tested locally, with simulated models |
-| Claude Code, Codex, Gemini CLI | **Not tested.** The setups below follow their documented options for HTTP servers with a bearer token |
-| ChatGPT (web or phone) | **Not confirmed.** Its custom connectors may require OAuth, which this app does not offer |
+| OAuth sign-in (consent page, PKCE, client metadata documents or registration, token rotation, revocation) | Automated tests with a simulated client |
+| ChatGPT, claude.ai and other apps using OAuth | **Not tested live.** Built from their published connector requirements |
+| Claude Code, Codex, Gemini CLI | **Not tested live.** The setups below follow their documented options for HTTP servers with a bearer token |
+| Consumer Gemini app | No official way to add a custom connector was found |
 
-## Setup
+## Apps that sign in (ChatGPT, claude.ai)
+
+Works from a phone browser; nothing runs on your own devices.
+
+1. In the app's connector settings, add `https://YOUR-APP.onrender.com/mcp`. ChatGPT may require developer mode, and
+   some plans don't offer custom connectors.
+2. It opens a page of this app. Sign in, choose what the assistant may do and which projects it may see, and approve.
+3. The assistant then appears under **Settings → External assistants**, with a $0 budget. Change or revoke it there.
+
+Access tokens last an hour and renew themselves. Reusing an old renewal token ends the connection. On a host other than
+Render, set `PUBLIC_URL` to the app's address.
+
+## Tools that use a token
 
 1. **Settings → External assistants → Add assistant.** Name it, choose what it may do, tick the projects it may see and
    set its budgets.
@@ -64,6 +78,8 @@ Check the connection with a free call first: ask the assistant to use `council_s
 | `commission_research` | paid | Web research checked by a second model |
 | `get_consultation`, `list_consultations` | free | Results of this token's own consultations |
 | `search_knowledge`, `review_decisions` | free | Permitted projects only |
+
+`convene_council` also accepts a depth for looking through the project's sources; it is part of the estimate.
 
 Paid tools return an ID at once. The assistant collects the result with `get_consultation`.
 

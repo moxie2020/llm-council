@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
-from backend import checkpoints, config, drive_source, extract, github_source, main, packets, projects, runs, scope, spending
+from backend import checkpoints, config, drive_source, extract, github_source, main, packets, projects, runs, scope, spending, storage
 from conftest import PREFERRED, ballot, catalog_entry, events_of, new_key, set_catalog, set_limits, DEFAULT_CATALOG
 
 ASTRA, OPUS, NEON = PREFERRED
@@ -563,7 +563,8 @@ def test_pictures_are_read_by_a_model_only_after_approval(client, provider, pid)
     assert client.get("/api/spending").json()["by_project"][0]["project_id"] == pid
 
 
-def test_track_record_uses_votes_and_the_owners_choice_and_admits_small_samples(client, provider):
+def test_track_record_uses_votes_and_the_owners_choice_and_admits_small_samples(client, provider, monkeypatch, tmp_path):
+    monkeypatch.setattr(storage, "DATA_DIR", str(tmp_path))  # only this test's conversation
     conv = client.post("/api/conversations", json={}).json()["id"]
     ask(client, conv, "Should we expand?")
     index = len(client.get(f"/api/conversations/{conv}").json()["messages"]) - 1
