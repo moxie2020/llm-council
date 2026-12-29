@@ -168,6 +168,21 @@ def test_brief_reports_records_without_promoting_advice(client, pid):
     assert "conditions: Contract signed" in text and "awaiting the owner's decision (not decisions)" in text
 
 
+def test_brief_shows_dependencies_opportunities_gaps_and_links(client, pid):
+    entry(client, pid, "dependency", "Dispatch app needs the maps contract")
+    entry(client, pid, "opportunity", "Sell idle airport slots")
+    other = client.post("/api/projects", json={"name": "Archive"}).json()["id"]
+    entry(client, other, "risk", "Old permits lapse in March")
+    client.patch(f"/api/projects/{pid}", json={"linked_projects": [other]})
+    b = client.get(f"/api/projects/{pid}/brief?linked=true").json()
+    assert b["dependencies"] and b["opportunities"] and b["relationships"]["uses"] == ["Archive"]
+    assert b["linked"][0]["risks"][0]["text"] == "Old permits lapse in March"
+    # The link is one way: the other project learns that it is used, not what this one holds
+    back = client.get(f"/api/projects/{other}/brief?linked=true").json()
+    assert back["linked"] == [] and back["relationships"]["uses"] == [] and len(back["relationships"]["used_by"]) == 1
+    assert "## Opportunities (not commitments)" in client.get(f"/api/projects/{pid}/brief.md").text
+
+
 # --- Project settings and budget ---
 
 def test_project_budget_blocks_only_that_project(client, provider, pid):

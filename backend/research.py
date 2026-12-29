@@ -83,13 +83,33 @@ def _today() -> str:
     return datetime.now(timezone.utc).strftime("%d %B %Y")
 
 
+_LEGAL = re.compile(r"\b(legal\w*|laws?|lawful\w*|unlawful\w*|illegal\w*|regulat\w*|licen[cs]\w*|complian\w*|liab\w*|contracts?|contractual"
+                    r"|permits?|statut\w*|court\w*|lawsuit\w*|litigat\w*|gdpr|ccpa|employment status|misclassif\w*)\b", re.I)
+
+LEGAL_RULES = """
+This question has legal or regulatory content, so also:
+- Name the jurisdiction (country, state, county, city, agency) of every rule. If the question does not say which applies, say which you assumed and how the answer changes elsewhere.
+- Give the date each rule took effect or was last amended, and say if a change is pending. Cite the section, not only the title.
+- Rest rules on primary sources: the statute, regulation, agency or court itself. Mark anything you have only from secondary commentary.
+- Separate what the rule says from your reading of it, and state where courts or agencies differ or the point is unsettled.
+- End with the heading "## For a qualified lawyer": the specific points that need professional review before anyone relies on them. This is research, not legal advice."""
+
+
+def is_legal(question: str) -> bool:
+    return bool(_LEGAL.search(question))
+
+
+def _rules(text: str, question: str) -> str:
+    return text.format(today=_today()) + (LEGAL_RULES if is_legal(question) else "")
+
+
 def research_messages(question: str) -> List[Dict[str, str]]:
-    return [{"role": "system", "content": RESEARCH_RULES.format(today=_today())},
+    return [{"role": "system", "content": _rules(RESEARCH_RULES, question)},
             {"role": "user", "content": question}]
 
 
 def check_messages(question: str, evidence: str) -> List[Dict[str, str]]:
-    return [{"role": "system", "content": CHECK_RULES.format(today=_today())},
+    return [{"role": "system", "content": _rules(CHECK_RULES, question)},
             {"role": "user", "content": f"Question: {question}\n\n{evidence}"}]
 
 

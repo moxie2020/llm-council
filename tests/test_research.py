@@ -160,3 +160,11 @@ def test_freshness_is_shorter_for_changing_topics():
 def test_model_without_tools_is_refused_for_research(web):
     settings_store.update_specialists({"research": "x-ai/grok-9"})
     assert estimate(web, mode="research")["blocked"]["code"] == "no_web_search"
+
+
+def test_legal_questions_ask_for_jurisdiction_dates_primary_sources_and_a_lawyer():
+    legal, plain = "Do we need a permit for airport pickups?", "Which routing engine is fastest?"
+    for build in (lambda q: research.research_messages(q), lambda q: research.check_messages(q, "report")):
+        text = build(legal)[0]["content"]
+        assert all(w in text for w in ("jurisdiction", "took effect", "primary sources", "unsettled", "For a qualified lawyer"))
+        assert "For a qualified lawyer" not in build(plain)[0]["content"]

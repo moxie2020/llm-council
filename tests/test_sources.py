@@ -280,6 +280,12 @@ def test_every_member_investigates_and_everyone_judges_the_same_evidence(client,
     assert {f["reason"][:30] for f in evidence["members"][NEON]["failed"]}
     assert next(e for e in evidence["evidence"] if "dispatch.py" in e["reference"] and e["kind"] == "code")["found_by"] and "unknown_citations" not in msg["metadata"]
 
+    # The export and the project brief carry the coverage, the votes and the gaps
+    text = client.get(f"/api/conversations/{conv}/export?format=markdown").text
+    assert "3 of 5 files opened" in text and "### Vote record" in text and "Gap: Production logs" in text and evidence["integrity_sha256"] in text
+    gaps = client.get(f"/api/projects/{repo_project}/brief").json()["research_gaps"]
+    assert [g["text"] for g in gaps] == ["Production logs"] and gaps[0]["conversation_id"] == conv
+
 
 def test_packets_are_reproducible_and_show_tampering(client, provider, repo_project):
     provider.responder = reply_with_lookups(*STEPS)

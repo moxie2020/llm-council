@@ -30,6 +30,38 @@ def _fence(text: str) -> str:
     return f"{fence}text\n{text}\n{fence}"
 
 
+def _votes(votes: Dict[str, Any]) -> List[str]:
+    lines = ["### Vote record", "", votes["method"], ""]
+    if votes["sufficient"]:
+        lines += [f"{r['rank']}. {r['label']} ({r['model']}): {r['score'] * 100:.0f}% head-to-head share{', tied' if r['tied'] else ''}"
+                  for r in votes["ranking"]]
+    else:
+        lines.append(f"No ranking: {votes['reason']}")
+    lines += ["", "Ballots:"]
+    for b in votes["ballots"]:
+        order = " > ".join(" = ".join(t) for t in b["tiers"]) or "none"
+        why = f" ({'; '.join(b['problems'])})" if b["problems"] else ""
+        lines.append(f"- {b['model']}: {order}; {b['outcome']}{why}; weight {b['weight']}; could not vote on {', '.join(b['excluded']) or 'none'}")
+    if votes["components"]:
+        lines += ["", "Strongest contributions, whatever the overall rank:"]
+        lines += [f"- {c['label']}: {c['name']} ({c['rating']}/5, {c['use']}, by {c['by']})" for c in votes["components"]]
+    return [*lines, ""]
+
+
+def _evidence(e: Dict[str, Any]) -> List[str]:
+    lines = ["### Evidence examined", "", f"Packet `{e['packet_id']}`, integrity SHA-256 `{e['integrity_sha256']}`.", ""]
+    for r in e["coverage"]:
+        lines.append(f"- {r['repository']}: could not be opened ({r['error']})" if r.get("error") else
+                     f"- {r['repository']} at commit `{r['commit']}`: {r['files_read']} of {r['files_total']} files opened, "
+                     f"{r['files_read_fully']} in full")
+    lines += [f"- Not readable: {d['filename']} ({d['reason']})" for d in e["documents_unread"]]
+    for model, m in e["members"].items():
+        lines.append(f"- {model}: {m['lookups']} lookup(s), {len(m['failed'])} failed" + (f"; stopped: {m['stopped']}" if m["stopped"] else ""))
+        lines += [f"  - Gap: {g}" for g in m["gaps"]]
+    lines += [f"- [{i['label']}] {i['reference']} (SHA-256 `{i['sha256'][:16]}…`)" for i in e["evidence"]]
+    return [*lines, ""]
+
+
 def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dict[str, Any]]] = None) -> str:
     lines = [f"# {conversation.get('title') or 'Conversation'}", ""]
     lines.append(f"- Conversation ID: `{conversation['id']}`")
@@ -69,6 +101,8 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
             check = report.get("check") or {}
             if check.get("response"):
                 lines += [f"### Independent research check — {check['model']}", "", check["response"], ""]
+        if m.get("evidence"):
+            lines += _evidence(m["evidence"])
         for r in m.get("stage1") or []:
             persp = r.get("perspective") or {}
             who = r["model"] + (f" (perspective: {persp.get('name')})" if persp.get("name") else "")
@@ -80,9 +114,15 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
         label_map = (m.get("metadata") or {}).get("label_to_model")
         if label_map:
             lines += ["Anonymous labels: " + ", ".join(f"{k} = {v}" for k, v in label_map.items()), ""]
+        votes = (m.get("metadata") or {}).get("votes")
+        if votes:
+            lines += _votes(votes)
         s3 = m.get("stage3")
         if s3:
             lines += [f"### Chairman synthesis — {s3.get('model')}", "", s3.get("response", ""), ""]
+        challenge = m.get("challenge")
+        if challenge:
+            lines += [f"### Independent challenge — {challenge['model']}", "", challenge.get("response") or "No answer was received.", ""]
         for rnd in m.get("rounds") or []:
             lines += [f"### Round {rnd.get('number')}: {rnd.get('kind')}", ""]
             for r in rnd.get("responses") or []:
