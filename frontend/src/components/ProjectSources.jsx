@@ -33,6 +33,11 @@ export default function ProjectSources({ context }) {
           ))}
         </ul>
       )}
+      {context.left_out > 0 && (
+        <p className="settings-hint">
+          {context.left_out} more matching excerpt{context.left_out === 1 ? '' : 's'} did not fit and {context.left_out === 1 ? 'was' : 'were'} not sent.
+        </p>
+      )}
     </Collapsible>
   );
 }
