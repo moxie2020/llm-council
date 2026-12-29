@@ -91,7 +91,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - CLI: `python -m backend.backup list|snapshot|archive|restore-snapshot NAME|restore-archive PATH`
 
 **`main.py`**
-- `require_login` middleware gates every route except `/login` and `/api/health`; `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
+- `require_login` middleware gates every route except `PUBLIC_PATHS` (`/login`, `/api/health` and two static icons); `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
 - Login lockout keys on `auth.client_ip()` (the rightmost `TRUSTED_PROXY_HOPS` entry of X-Forwarded-For: uvicorn with `--forwarded-allow-ips='*'` would give the client-forgeable leftmost one) plus a global failure limit
 - `/api/health` also probes that the data disk is writable (503 otherwise)
 - Backups API: `GET /api/backups`, `POST /api/backups/snapshot`, `GET /api/backups/download`, `POST /api/backups/restore {name}`, `POST /api/backups/restore-upload` (zip, verified now, applied at restart), `DELETE /api/backups/restore`
@@ -122,7 +122,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`components/ChatInterface.jsx`**
 - Multiline textarea (3 rows, resizable)
-- Enter to send, Shift+Enter for new line
+- Enter to send, Shift+Enter for new line; on touch devices Enter inserts a new line and only the Send button submits
 - User messages wrapped in markdown-content class for padding
 
 **`components/CouncilSettings.jsx` / `ModelPicker.jsx`**
@@ -149,7 +149,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`components/Stage3.jsx`**
 - Final synthesized answer from chairman
-- Green-tinted background (#f0fff0) to highlight conclusion
+- Green-tinted background (`--success-soft`) to highlight conclusion
 
 **Styling (`*.css`)**
 - Light and dark themes via CSS variables in `index.css` (`:root` / `:root[data-theme='dark']`); `theme.js` resolves system/light/dark and an inline script in `index.html` applies it before first paint
@@ -173,7 +173,7 @@ The Stage 2 prompt is very specific to ensure parseable output:
 4. No additional text after ranking section
 ```
 
-This strict format allows reliable parsing while still getting thoughtful evaluations. Part 4 added one sentence to step 1 (flag unsupported or fabricated claims; agreement is not evidence) and perspective labels on responses; the ranking format and parser are unchanged.
+This strict format allows reliable parsing while still getting thoughtful evaluations. Step 1 also asks evaluators to flag unsupported or fabricated claims and says that agreement is not evidence. Each response is labelled with its perspective, if it has one.
 
 ### De-anonymization Strategy
 - Models receive: "Response A", "Response B", etc.
@@ -185,7 +185,7 @@ This strict format allows reliable parsing while still getting thoughtful evalua
 ### Error Handling Philosophy
 - Continue with successful responses if some models fail (graceful degradation)
 - Never fail the entire request due to single model failure
-- Log errors but don't expose to user unless all models fail
+- Log errors; the UI names the models that did not respond (saved with the answer) or did not submit a ranking (shown during the live run only), and the cost details show a short error for each failed call
 
 ### UI/UX Transparency
 - All raw outputs are inspectable via tabs
@@ -225,19 +225,16 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Future Enhancement Ideas
 
-- Streaming responses instead of batch loading
-- Export conversations to markdown/PDF
+- Token-level streaming of model answers (stages already stream as server-sent events)
+- Export conversations to PDF (Markdown and JSON exist)
 - Model performance analytics over time
 - Custom ranking criteria (not just accuracy/insight)
-- Support for reasoning models (o1, etc.) with special handling
 
 ## Testing Notes
 
 CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
-
-Use `test_openrouter.py` to verify API connectivity and test different model identifiers before adding to council. The script tests both streaming and non-streaming modes.
 
 ## Data Flow Summary
 
