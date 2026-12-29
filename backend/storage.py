@@ -193,6 +193,21 @@ def add_assistant_message(
         save_conversation(conversation)
 
 
+def set_rating(conversation_id: str, index: int, rating: Dict[str, Any]) -> Dict[str, Any]:
+    """The owner's opinion of an answer. The answer itself is never changed."""
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is None or not 0 <= index < len(conversation["messages"]):
+            raise ValueError("Answer not found")
+        message = conversation["messages"][index]
+        members = [r["model"] for r in message.get("stage1") or []]
+        if message.get("role") != "assistant" or (rating.get("best") and rating["best"] not in members):
+            raise ValueError("Answer not found")
+        message["owner_rating"] = rating
+        save_conversation(conversation)
+        return rating
+
+
 def delete_if_empty(conversation_id: str) -> None:
     """Remove a conversation that never got a message (a consultation that was refused)."""
     with _lock:

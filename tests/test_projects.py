@@ -85,7 +85,8 @@ def test_document_stored_verbatim_with_versions(client):
 
 def test_invalid_uploads_are_refused(client, monkeypatch):
     pid = make_project(client)
-    assert upload(client, pid, "deck.pdf", b"%PDF-1.7").status_code == 422
+    assert upload(client, pid, "deck.pdf", b"plain text").status_code == 422  # the content must match the type
+    assert upload(client, pid, "tool.exe", b"MZ").status_code == 422
     assert upload(client, pid, "data.json", b"{not json").status_code == 422
     assert upload(client, pid, "latin.txt", "café".encode("latin-1")).status_code == 422
     assert upload(client, pid, "empty.md", b"").status_code == 422

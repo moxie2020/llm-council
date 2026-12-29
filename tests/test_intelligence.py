@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import config, intelligence, main, models_catalog, router, settings_store, spending
-from conftest import (
+from conftest import (ballot,
     DEFAULT_CATALOG, PREFERRED, TITLE_MODEL, _reset_state, catalog_entry, events_of, new_conversation, new_key,
     set_catalog, set_limits,
 )
@@ -198,7 +198,7 @@ def test_same_model_can_hold_several_seats_with_different_roles(client, provider
     assert [(a["model"], a["perspective"]["id"]) for a in answers] == [
         (OPUS, "technical-architect"), (f"{OPUS}#2", "devils-advocate"), (NEON, "research-analyst")]
     assert all("#" not in r["model"] for r in provider.requests)
-    assert next(e for e in events if e["type"] == "stage2_complete")["metadata"]["label_to_model"]["Response B"] == f"{OPUS}#2"
+    assert next(e for e in events if e["type"] == "stage2_complete")["metadata"]["label_to_model"][answers[1]["label"]] == f"{OPUS}#2"
     cost = next(e for e in events if e["type"] == "cost")["data"]
     assert {c["model"] for c in cost["calls"]} <= {OPUS, NEON, ASTRA, TITLE_MODEL}
 
@@ -269,14 +269,15 @@ def test_brainstorm_generates_without_ranking_and_can_be_developed(client, provi
 
 def test_minority_round_develops_the_least_favoured_answer(client, provider):
     conv = new_conversation(client)
-    provider.responder = lambda b: ("x\n\nFINAL RANKING:\n1. Response C\n2. Response A\n3. Response B"
-                                    if "FINAL RANKING" in b["messages"][-1]["content"] else None)
-    run(client, conv, mode="extended")
+    provider.responder = lambda b: (ballot(b["messages"][-1]["content"], lambda text: OPUS in text)
+                                    if b["messages"][-1]["content"].startswith("You are an independent reviewer") else None)
+    events = run(client, conv, mode="extended")
+    least = next(a["label"] for e in events if e["type"] == "stage1_complete" for a in e["data"] if a["model"] == OPUS)
     provider.requests.clear()
     events = events_of(client.post(f"/api/conversations/{conv}/rounds/stream", json={
         "kind": "minority", "idempotency_key": new_key(), "approved_max_usd": 100}))
-    assert next(e for e in events if e["type"] == "round_complete")["data"]["minority"] == "Response B"
-    assert "The position in Response B was the least favoured" in provider.requests[0]["messages"][-1]["content"]
+    assert next(e for e in events if e["type"] == "round_complete")["data"]["minority"] == least
+    assert f"The position in {least} was the least favoured" in provider.requests[0]["messages"][-1]["content"]
 
 
 def test_follow_up_sees_earlier_answer_without_identities(client, provider):

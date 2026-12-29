@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup, runs, \
-    agents, chief_of_staff, intelligence, mcp_server, research
+    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, sources_api
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .runs import MODEL_ID_RE, Effort, EstimateRequest, Profile, RoundRequest, RunRoundRequest, SendMessageRequest, start_run as _start_run  # noqa: F401
 
@@ -35,8 +35,9 @@ async def lifespan(_app):
     global STARTUP_STATUS
     STARTUP_STATUS = backup.startup_checks()
     projects.clean_incoming()
-    # Runs that were in progress when the server stopped can't be resumed;
-    # their in-flight calls stay counted at their upper bound.
+    # Runs that were in progress when the server stopped can be finished by the
+    # owner (checkpoints.py); their in-flight calls stay counted at their upper bound.
+    checkpoints.prune()
     recovered = spending.recover_interrupted()
     if recovered:
         print(f"Marked {recovered} interrupted council run(s) after restart")
@@ -54,12 +55,20 @@ app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_ur
 
 # Paths reachable without logging in
 PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg",
+                *oauth.PUBLIC_PATHS,
                 "/mcp"}  # external assistants: checks its own access tokens (mcp_server.py)
 
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+/documents/?$")
 UPLOAD_OVERHEAD_BYTES = 64 * 1024  # multipart framing and the form's other fields
+
+
+CONSENT_PATH = "/oauth/authorize"  # the only page a login returns to
+
+
+def _after_login(target: Optional[str]) -> str:
+    return target if target and target.startswith(CONSENT_PATH + "?") and "\\" not in target else "/"
 
 
 def _same_origin(request: Request) -> bool:
@@ -88,7 +97,8 @@ async def require_login(request: Request, call_next):
         if not auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
             if path.startswith("/api/"):
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
-            return RedirectResponse("/login", status_code=303)
+            back = f"?next={quote(path + '?' + request.url.query, safe='')}" if path == CONSENT_PATH else ""
+            return RedirectResponse(f"/login{back}", status_code=303)
     if request.method == "POST" and UPLOAD_PATH_RE.match(path):
         # Refuse an oversized upload before its body is read or spooled
         length = request.headers.get("content-length")
@@ -138,6 +148,7 @@ LOGIN_PAGE = """<!doctype html>
 </head>
 <body>
 <form method="post" action="/login">
+  {target}
   <h1>LLM Council</h1>
   {error}
   <label for="password">Password</label>
@@ -148,22 +159,23 @@ LOGIN_PAGE = """<!doctype html>
 </html>"""
 
 
-def _login_page(error: str = "", status_code: int = 200) -> HTMLResponse:
+def _login_page(error: str = "", status_code: int = 200, target: str = "/") -> HTMLResponse:
     error_html = f'<p class="error">{escape(error)}</p>' if error else ""
-    return HTMLResponse(LOGIN_PAGE.format(error=error_html), status_code=status_code)
+    return HTMLResponse(LOGIN_PAGE.format(
+        error=error_html, target=f'<input type="hidden" name="next" value="{escape(target, quote=True)}">' if target != "/" else ""), status_code=status_code)
 
 
 @app.get("/login")
-async def login_form(request: Request):
+async def login_form(request: Request, next: Optional[str] = None):
     if auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(_after_login(next), status_code=303)
     if not auth.auth_configured():
         return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
-    return _login_page()
+    return _login_page(target=_after_login(next))
 
 
 @app.post("/login")
-async def login(request: Request, password: str = Form(...)):
+async def login(request: Request, password: str = Form(...), next: Optional[str] = Form(default=None)):
     ip = auth.client_ip(request.headers, request.client.host if request.client else None)
     if not auth.auth_configured():
         return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
@@ -171,10 +183,10 @@ async def login(request: Request, password: str = Form(...)):
         return _login_page("Too many failed attempts. Try again in 15 minutes.", 429)
     if not auth.check_password(password):
         auth.record_failure(ip)
-        return _login_page("Incorrect password.", 401)
+        return _login_page("Incorrect password.", 401, _after_login(next))
 
     auth.clear_failures(ip)
-    response = RedirectResponse("/", status_code=303)
+    response = RedirectResponse(_after_login(next), status_code=303)
     response.set_cookie(
         auth.COOKIE_NAME,
         auth.create_session_token(),
@@ -244,6 +256,7 @@ class Conversation(BaseModel):
     consultation: Optional[Dict[str, Any]] = None
     costs: List[Dict[str, Any]] = Field(default_factory=list)
     active_run: Optional[Dict[str, Any]] = None
+    interrupted: Optional[Dict[str, Any]] = None  # a run that was cut off and can be finished
 
 
 # --- Council configuration & model catalog ---------------------------------
@@ -538,7 +551,8 @@ async def get_conversation(conversation_id: str):
         raise HTTPException(status_code=404, detail="Conversation not found")
     costs = spending.runs_for_conversation(conversation_id)
     active = next((c for c in costs if c["status"] == "active"), None)
-    return {**conversation, "costs": costs, "active_run": active}
+    return {**conversation, "costs": costs, "active_run": active,
+            "interrupted": None if active else runs.interrupted_summary(conversation)}
 
 
 # --- Questions and rounds (the work is in runs.py) ---------------------------
@@ -621,7 +635,7 @@ class ProjectIn(BaseModel):
 
 class RetrievalIn(BaseModel):
     enabled: Optional[bool] = None
-    max_context_chars: Optional[int] = Field(default=None, ge=1000, le=60_000)
+    max_context_chars: Optional[int] = Field(default=None, ge=1000, le=200_000)  # null = automatic
 
 
 class ProjectBudgetIn(BaseModel):
@@ -642,12 +656,14 @@ class ProjectPatch(BaseModel):
     budget: Optional[ProjectBudgetIn] = None
     # Other projects whose material may be used here (the owner's authorisation, one way)
     linked_projects: Optional[List[str]] = Field(default=None, max_length=50)
+    investigation: Optional[Literal["auto", "none", "quick", "standard", "deep"]] = None
 
 
 class EntryDetails(BaseModel):
     rationale: Optional[str] = Field(default=None, max_length=8000)
     alternatives: Optional[str] = Field(default=None, max_length=8000)
     evidence: Optional[str] = Field(default=None, max_length=8000)
+    evidence_against: Optional[str] = Field(default=None, max_length=8000)
     reconsider_if: Optional[str] = Field(default=None, max_length=4000)
     conditions: Optional[str] = Field(default=None, max_length=4000)
     delegate: Optional[str] = Field(default=None, max_length=200)
@@ -655,7 +671,7 @@ class EntryDetails(BaseModel):
 
 class OwnerEntryIn(EntryDetails):
     kind: Literal["decision", "hypothesis", "rejected", "question", "founder_statement", "assumption", "parked",
-                  "conflict", "risk", "priority"]
+                  "conflict", "risk", "priority", "opportunity", "dependency"]
     text: str = Field(..., min_length=1, max_length=20_000)
     note: str = Field(default="", max_length=4000)
     # The entry this responds to, e.g. the AI recommendation being decided or rejected
@@ -669,7 +685,7 @@ class OwnerEntryIn(EntryDetails):
 
 class AiEntryIn(BaseModel):
     """A verbatim quote from a stored AI output, saved as a recommendation, hypothesis or question."""
-    kind: Literal["recommendation", "hypothesis", "question", "assumption", "conflict", "risk"]
+    kind: Literal["recommendation", "hypothesis", "question", "assumption", "conflict", "risk", "opportunity", "dependency"]
     conversation_id: str
     message_index: int = Field(..., ge=0)
     part: Dict[str, Any]
@@ -754,7 +770,9 @@ async def update_project(project_id: str, body: ProjectPatch):
     if "name" in changes:
         changes["name"] = changes["name"].strip()
     if "retrieval" in changes:
-        changes["retrieval"] = {k: v for k, v in changes["retrieval"].items() if v is not None}
+        changes["retrieval"] = body.retrieval.model_dump(exclude_unset=True)
+        if changes["retrieval"].get("enabled", True) is None:
+            del changes["retrieval"]["enabled"]
     try:
         return projects.update_project(project_id, changes)
     except projects.ProjectError as e:
@@ -859,9 +877,11 @@ async def download_document(project_id: str, document_id: str, version: Optional
     if number != meta["versions"][-1]["version"]:
         stem, dot, ext = name.rpartition(".")
         name = f"{stem}.v{number}.{ext}" if dot else f"{name}.v{number}"
-    media = {"json": "application/json", "markdown": "text/markdown", "text": "text/plain"}[meta["kind"]]
+    media = {"json": "application/json; charset=utf-8", "markdown": "text/markdown; charset=utf-8",
+             "text": "text/plain; charset=utf-8", "code": "text/plain; charset=utf-8", "pdf": "application/pdf",
+             }.get(meta["kind"], "application/octet-stream")
     # Streamed from disk, byte for byte
-    return FileResponse(path, media_type=f"{media}; charset=utf-8", headers=_attachment(name))
+    return FileResponse(path, media_type=media, headers=_attachment(name))
 
 
 def _attachment(filename: str) -> Dict[str, str]:
@@ -1318,6 +1338,7 @@ async def update_agent(agent_id: str, body: AgentPatch):
 async def delete_agent(agent_id: str):
     if not agents.delete(agent_id):
         raise HTTPException(status_code=404, detail="Assistant not found")
+    oauth.forget(agent_id)
     return {"deleted": agent_id}
 
 
@@ -1329,6 +1350,10 @@ async def mcp_endpoint(request: Request):
 @app.api_route("/mcp", methods=["GET", "DELETE"], include_in_schema=False)
 async def mcp_other_methods():
     return Response(status_code=405, headers={"Allow": "POST"})
+
+
+app.include_router(oauth.router)
+app.include_router(sources_api.router)
 
 
 # --- Built frontend (production) ------------------------------------------

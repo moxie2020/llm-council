@@ -5,6 +5,7 @@ attribution around the text but never summarise or rewrite it. JSON
 exports are the stored records themselves, plus document bytes as text.
 """
 
+import base64
 import io
 import json
 import re
@@ -142,6 +143,11 @@ def _document_export(project_id: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     versions = []
     for v in meta["versions"]:
         data = projects.read_version(project_id, meta["id"], v["version"])
+        if meta["kind"] in projects.BINARY_KINDS:
+            path = projects.text_path(project_id, meta["id"], v["version"])
+            versions.append({**v, "base64": base64.b64encode(data).decode() if data is not None else None,
+                             "extraction": v.get("text"), "text": path.read_text(encoding="utf-8") if path else None})
+            continue
         versions.append({**v, "text": data.decode("utf-8-sig") if data is not None else None})
     return {**{k: v for k, v in meta.items() if k != "versions"}, "versions": versions}
 
@@ -195,9 +201,21 @@ def write_project_json(project_id: str, out: TextIO, cost_lookup=None) -> bool:
         for j, v in enumerate(meta["versions"]):
             out.write(", " if j else "")
             out.write("{")
+            binary = meta["kind"] in projects.BINARY_KINDS
             for key, value in v.items():
-                out.write(f"{dump(key)}: {dump(value)}, ")
+                out.write(f"{dump('extraction' if key == 'text' else key)}: {dump(value)}, ")
             path = projects.version_path(project_id, meta["id"], v["version"])
+            if binary:
+                out.write('"base64": ')
+                if path is None:
+                    out.write("null, ")
+                else:
+                    out.write('"')
+                    with open(path, "rb") as f:
+                        while chunk := f.read(3 * 256 * 1024):  # a multiple of 3, so the pieces join up
+                            out.write(base64.b64encode(chunk).decode())
+                    out.write('", ')
+                path = projects.text_path(project_id, meta["id"], v["version"])
             if path is None:
                 out.write('"text": null}')
                 continue
@@ -270,9 +288,11 @@ def write_project_markdown(project_id: str, out: TextIO) -> bool:
                              f"- Imported: {latest['uploaded_at']}"
                              + (f"; file dated {latest['source_modified_at']}" if latest.get("source_modified_at") else ""),
                              f"- SHA-256: `{latest['sha256']}`", "", ""]))
-        path = projects.version_path(project_id, d["id"], latest["version"])
+        path = projects.text_path(project_id, d["id"], latest["version"])
+        if d["kind"] in projects.BINARY_KINDS:
+            out.write("_Original file: use the JSON export or download it. The text below was taken from it._\n\n")
         if path is None:
-            out.write("_Stored file missing._\n\n")
+            out.write("_No readable text is stored._\n\n")
             continue
         # Same fence rule as _fence, worked out without loading the file
         fence = "`" * max(3, _longest_backtick_run(path) + 1)

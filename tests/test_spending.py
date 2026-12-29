@@ -276,7 +276,7 @@ def test_failures_are_not_retried_and_are_counted_conservatively(client, provide
     # to rank in stage 2); nothing is retried
     for model in ("anthropic/claude-opus-5.6", "google/gemini-4-neon"):
         reqs = provider.chat_requests(model)
-        stage2 = [r for r in reqs if "FINAL RANKING" in r["messages"][-1]["content"]]
+        stage2 = [r for r in reqs if r["messages"][-1]["content"].startswith("You are an independent reviewer")]
         assert len(reqs) == 2 and len(stage2) == 1
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
     assert set(stage1["failed_models"]) == {"anthropic/claude-opus-5.6", "google/gemini-4-neon"}
@@ -301,7 +301,7 @@ def test_all_members_fail_skips_paid_stages_2_and_3(client, provider):
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     stages = {r["model"] for r in provider.requests if "Title:" not in r["messages"][-1]["content"]}
-    assert len([r for r in provider.requests if "FINAL RANKING" in r["messages"][-1]["content"]]) == 0
+    assert len([r for r in provider.requests if r["messages"][-1]["content"].startswith("You are an independent reviewer")]) == 0
     assert stages == set(PREFERRED)
     assert next(e for e in events if e["type"] == "stage3_complete")["data"]["model"] == "error"
 

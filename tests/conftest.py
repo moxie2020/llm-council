@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import asyncio  # noqa: E402
 import json  # noqa: E402
+import re  # noqa: E402
 import time  # noqa: E402
 
 import httpx  # noqa: E402
@@ -32,6 +33,15 @@ from backend import main, models_catalog, settings_store, spending  # noqa: E402
 from backend.config import SETTINGS_PATH, SPENDING_DB_PATH, TITLE_MODEL  # noqa: E402
 
 RealAsyncClient = httpx.AsyncClient
+
+
+def ballot(prompt, best=lambda text: 0, extra=""):
+    """A well-formed evaluation of the proposals in a stage 2 prompt, ordered by best(proposal text), lowest first."""
+    shown = re.findall(r"^=== (P-\d{3}) ===\n(.*?)(?=\n\n=== )", prompt, re.M | re.S)
+    order = sorted(shown, key=lambda item: best(item[1]))
+    scores = "\n".join(f"{c} | evidence quality 4 | feasibility 3" for c, _ in order)
+    ranking = "\n".join(f"{i}. {c}" for i, (c, _) in enumerate(order, 1))
+    return f"Reviewed.\n\nSCORES\n{scores}\n\nCOMPONENTS\n{order[-1][0]} | a small idea | 5 | standalone | worth keeping\n{extra}\nFINAL RANKING\n{ranking}"
 
 PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.6", "google/gemini-4-neon"]
 
@@ -127,8 +137,8 @@ class FakeOpenRouter:
             content = custom
         elif "Title:" in prompt:
             content = "Short Title"
-        elif "FINAL RANKING" in prompt:
-            content = "A is good.\n\nFINAL RANKING:\n1. Response A\n2. Response B"
+        elif prompt.startswith("You are an independent reviewer"):
+            content = ballot(prompt)
         else:
             content = f"answer from {model}"
         usage = {"prompt_tokens": 120, "completion_tokens": 60,

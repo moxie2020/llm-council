@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
-from . import models_catalog, settings_store
+from . import models_catalog, settings_store, voting
 from .config import (
     OPENROUTER_API_KEY,
     OPENROUTER_CREDITS_URL,
@@ -48,11 +48,11 @@ from .config import (
     base_model,
 )
 from .council import (
-    ROUND_KINDS, build_brainstorm_prompt, build_chairman_prompt, build_ranking_prompt, build_title_prompt, round_messages,
-    stage1_messages,
+    ROUND_KINDS, build_brainstorm_prompt, build_chairman_prompt, build_challenge_prompt, build_ranking_prompt,
+    build_title_prompt, round_messages, stage1_messages,
 )
 from .intelligence import CHAIRMAN_KEY
-from .openrouter import SEARCH_RESULTS
+from .openrouter import SEARCH_RESULTS, json_tokens
 from .run_context import with_project_context  # noqa: F401  (current_run re-exported for callers)
 
 # Extra output tokens allowed when a reasoning effort is set for a model.
@@ -82,10 +82,12 @@ MESSAGE_OVERHEAD_TOKENS = 32
 # with (writer and reader tokenizers differ). Budget for that.
 REUSED_TEXT_FACTOR = 1.5
 
-STAGES = ("research", "research_check", "stage1", "stage2", "stage3", *ROUND_KINDS, "round_synthesis", "title")
+STAGES = ("research", "research_check", "investigate", "stage1", "stage2", "stage3", "challenge", *ROUND_KINDS,
+          "round_synthesis", "transcribe", "title")
 
 # Which output cap (spending limits key prefix) each stage uses
-CAP_KEY = {**{kind: "round" for kind in ROUND_KINDS}, "round_synthesis": "stage3", "research_check": "research"}
+CAP_KEY = {**{kind: "round" for kind in ROUND_KINDS}, "round_synthesis": "stage3", "research_check": "research", "investigate": "stage1",
+           "challenge": "stage1", "transcribe": "stage1"}
 
 # Calls made by the chairman, whose effort can differ from the same model's as a member
 CHAIR_STAGES = ("stage3", "round_synthesis")
@@ -122,14 +124,8 @@ def estimate_tokens(text: str) -> int:
     """
     if not text:
         return 0
-    ascii_chars = non_ascii_bytes = 0
-    for ch in text:
-        code = ord(ch)
-        if code < 128:
-            ascii_chars += 1
-        else:
-            non_ascii_bytes += 2 if code < 0x800 else 3 if code < 0x10000 else 4
-    return math.ceil(ascii_chars / 3) + non_ascii_bytes
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    return math.ceil(ascii_chars / 3) + len(text.encode("utf-8", "surrogatepass")) - ascii_chars
 
 
 def price_for(model_id: str) -> Dict[str, float]:
@@ -181,8 +177,22 @@ def call_bound(price: Dict[str, float], input_tokens: int, max_output_tokens: in
         + turns * price["request"] * SAFETY_MARGIN + searches * WEB_SEARCH_MAX_PRICE_USD, 6)
 
 
-def messages_tokens(messages: List[Dict[str, str]]) -> int:
-    return sum(estimate_tokens(m.get("content") or "") for m in messages) + MESSAGE_OVERHEAD_TOKENS
+# Charged for one picture in a prompt. Providers count between a few hundred and a few thousand.
+IMAGE_TOKENS = 6000
+
+
+def messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    total = MESSAGE_OVERHEAD_TOKENS
+    for m in messages:
+        content = m.get("content") or ""
+        if isinstance(content, list):
+            total += sum(IMAGE_TOKENS if p.get("type") == "image_url" else estimate_tokens(p.get("text") or "") for p in content)
+        else:
+            total += estimate_tokens(content)
+        # Lookups asked for, and reasoning handed back to the provider that wrote it
+        total += sum(json_tokens(m[k]) for k in ("tool_calls", "reasoning_details") if m.get(k))
+        total += 8 if m.get("role") == "tool" else 0
+    return total
 
 
 async def _require_catalog() -> Dict[str, Any]:
@@ -246,6 +256,26 @@ class _Plan:
             item["searches"] = searches
         self.items.append(item)
 
+    def add_investigation(self, model: str, input_tokens: int, tier: Dict[str, int]) -> float:
+        """
+        Money for one member's lookups: the worst case of a first step plus an
+        ordinary cost for further ones. The tool loop never starts a step it
+        can't pay for out of this, so the sum stays a true upper bound.
+        Returns what the member may spend in all, its answer included.
+        """
+        from .investigate import STEP_TOKENS, TOOLS_TOKENS, TYPICAL_OUTPUT
+
+        price, first_out = price_for(model), self.cap(model, "investigate")
+        input_tokens += self.project_tokens + TOOLS_TOKENS
+        amount = call_bound(price, input_tokens, first_out)
+        amount += tier["extra"] * call_bound(price, input_tokens + tier["evidence"] // 2, TYPICAL_OUTPUT)
+        self.items.append({
+            "model": base_model(model), "member": model, "stage": "investigate", "effort": self.effort(model, "investigate"),
+            "input_tokens": input_tokens, "max_output_tokens": first_out, "max_cost_usd": round(amount, 6),
+        })
+        self.add(model, "stage1", input_tokens - self.project_tokens + max(tier["evidence"], first_out + STEP_TOKENS))
+        return round(amount + self.items[-1]["max_cost_usd"], 6)
+
     def add_title(self, content: str) -> bool:
         """Optional: skipped rather than unbounded."""
         try:
@@ -277,6 +307,7 @@ class _Plan:
             # Parts of the total, for display: hidden reasoning, and calls that search the web
             "reasoning_usd": round(min(reasoning_usd, total), 6),
             "research_usd": round(research_usd, 6),
+            "investigation_usd": round(sum(i["max_cost_usd"] for i in self.items if i["stage"] == "investigate"), 6),
             "safety_margin": SAFETY_MARGIN,
             "notes": self.notes,
             "price_list_fetched_at": catalog.get("fetched_at"),
@@ -309,20 +340,29 @@ async def estimate_run(
     perspectives: Optional[Dict[str, Any]] = None,
     project_text: Optional[str] = None,
     research: Optional[Dict[str, Any]] = None,
+    investigation: Optional[Dict[str, int]] = None,
+    no_tools: Optional[List[str]] = None,
+    challenger: Optional[str] = None,
+    progress: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Upper-bound cost of a run in the given mode, itemised by model and stage.
-    `research` = {"researcher", "checker", "searches", "member_searches"}.
+    `research` = {"researcher", "checker", "searches", "member_searches"};
+    `investigation` = a tier from investigate.TIERS if members look things up
+    (except those in `no_tools`);
+    `progress` = what an interrupted run already has ("report", "stage1",
+    "stage2", "stage3"), which is then not paid for again.
     """
     from .research import check_messages, research_messages
 
     catalog = await _require_catalog()
     perspectives = perspectives or {}
-    research = research or {}
+    research, progress = research or {}, progress or {}
+    pots: Dict[str, float] = {}
     searches = int(research.get("searches") or 0)
     plan = _Plan(efforts, project_text)
 
-    if research.get("researcher"):
+    if research.get("researcher") and not progress.get("report"):
         plan.add(research["researcher"], "research", messages_tokens(research_messages(content)), searches)
         evidence = plan.reused("research") + EVIDENCE_OVERHEAD_TOKENS
         if research.get("checker"):
@@ -334,30 +374,55 @@ async def estimate_run(
 
     if mode != "research":
         # Stage 1: every answering model sees the question (and its own perspective)
-        for model in members:
-            plan.add(model, "stage1", messages_tokens(stage1_messages(content, perspectives.get(model), mode)),
-                     int(research.get("member_searches") or 0))
+        from .investigate import RULES
+        done = {r["model"] for r in progress.get("stage1") or []}
+        for model in members if not progress.get("stage1_done") else []:
+            if model in done:
+                continue
+            tokens = messages_tokens(stage1_messages(content, perspectives.get(model), mode))
+            if investigation and model not in (no_tools or []):
+                pots[model] = plan.add_investigation(model, tokens + estimate_tokens(RULES) + 1000, investigation)
+            else:
+                plan.add(model, "stage1", tokens, int(research.get("member_searches") or 0))
+        if investigation:
+            plan.project_tokens += investigation["shared"] + 1500  # later calls also read what members found
 
     if mode in ("council", "extended", "brainstorm"):
         blank1 = _blank_results(members, perspectives)
+        voting.label_responses(blank1)
         reused1 = plan.reused("stage1") * len(members)
         if mode == "brainstorm":
             template = build_brainstorm_prompt(content, blank1)
-            plan.add(chairman, "stage3", estimate_tokens(template) + MESSAGE_OVERHEAD_TOKENS + reused1)
+            if not progress.get("stage3"):
+                plan.add(chairman, "stage3", estimate_tokens(template) + MESSAGE_OVERHEAD_TOKENS + reused1)
         else:
             # Stage 2: every member reads all answers (each at most its output cap)
-            template2, _ = build_ranking_prompt(content, blank1)
-            stage2_in = estimate_tokens(template2) + MESSAGE_OVERHEAD_TOKENS + reused1
-            for model in members:
-                plan.add(model, "stage2", stage2_in)
+            papers = voting.ballot_papers(members, blank1)
+            for model in members if progress.get("stage2") is None else []:
+                if papers[model]["codes"]:
+                    template2 = build_ranking_prompt(content, blank1, model, papers[model])
+                    plan.add(model, "stage2", estimate_tokens(template2) + MESSAGE_OVERHEAD_TOKENS + reused1)
             # Stage 3: the chairman reads all answers and all evaluations
             blank2 = [{"model": m, "ranking": ""} for m in members]
-            template3 = build_chairman_prompt(content, blank1, blank2)
-            reused2 = plan.reused("stage2") * len(members)
-            plan.add(chairman, "stage3", estimate_tokens(template3) + MESSAGE_OVERHEAD_TOKENS + reused1 + reused2)
+            template3 = build_chairman_prompt(content, blank1, blank2, votes=voting.tally(blank1, [], members))
+            reused2 = plan.reused("stage2") * len(members) + 60 * len(members)  # and a line of the vote count each
+            if not progress.get("stage3"):
+                plan.add(chairman, "stage3", estimate_tokens(template3) + MESSAGE_OVERHEAD_TOKENS + reused1 + reused2)
+            if challenger:
+                plan.add(challenger, "challenge", estimate_tokens(build_challenge_prompt(content, blank1, ""))
+                         + MESSAGE_OVERHEAD_TOKENS + reused1 + plan.reused("stage3"))
 
     title_enabled = plan.add_title(content) if include_title else False
-    return plan.result(catalog, title_enabled=title_enabled, mode=mode)
+    return plan.result(catalog, title_enabled=title_enabled, mode=mode, investigation_budgets=pots)
+
+
+async def estimate_calls(calls: List[tuple], efforts: Dict[str, str]) -> Dict[str, Any]:
+    """Upper bound for a fixed list of (model, stage, messages)."""
+    catalog = await _require_catalog()
+    plan = _Plan(efforts)
+    for model, stage, messages in calls:
+        plan.add(model, stage, messages_tokens(messages))
+    return plan.result(catalog, title_enabled=False)
 
 
 async def estimate_round(
@@ -795,8 +860,14 @@ class RunTracker:
         self._lock = threading.Lock()
         self.refused: List[Dict[str, str]] = []
 
-    def begin_call(self, model: str, stage: str, messages: List[Dict[str, str]],
-                   effort: Optional[str] = None, searches: int = 0) -> Optional[PaidCall]:
+    def quote(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str], extra_tokens: int = 0) -> Dict[str, Any]:
+        """Worst case of a possible call, project context included. Reserves nothing."""
+        max_tokens = output_cap(self.limits, stage, effort or self.reasoning.get(model), base_model(model))
+        tokens = messages_tokens(with_project_context(messages, stage)) + extra_tokens
+        return {"usd": call_bound(price_for(model), tokens, max_tokens), "max_tokens": max_tokens, "input_tokens": tokens}
+
+    def begin_call(self, model: str, stage: str, messages: List[Dict[str, Any]],
+                   effort: Optional[str] = None, searches: int = 0, extra_tokens: int = 0) -> Optional[PaidCall]:
         """Reserve budget for a call. Returns None (and records why) if it must not be sent."""
         member, model = model, base_model(model)
         try:
@@ -806,7 +877,7 @@ class RunTracker:
             return None
         effort = effort or self.reasoning.get(member)
         max_tokens = output_cap(self.limits, stage, effort, model)
-        bound = call_bound(price, messages_tokens(messages), max_tokens, searches)
+        bound = call_bound(price, messages_tokens(messages) + extra_tokens, max_tokens, searches)
         with self._lock:
             if bound > self.remaining + 1e-9:
                 reason = (f"Skipped: could cost up to ${bound:.4f}, more than the ${self.remaining:.4f} "
@@ -848,9 +919,9 @@ class RunTracker:
         http_status: Optional[int] = None,
         error: Optional[str] = None,
         generation_id: Optional[str] = None,
-    ) -> None:
+    ) -> float:
         """
-        Record the outcome. status: 'ok' (response received), 'rejected'
+        Record the outcome and return what it counts against the reservation. status: 'ok' (response received), 'rejected'
         (provider refused before generating; not billed) or 'unknown'.
         """
         cost = source = None
@@ -892,6 +963,7 @@ class RunTracker:
             counted = call.bound
         with self._lock:
             self.remaining += call.bound - counted
+        return counted
 
 
 # ---------------------------------------------------------------------------

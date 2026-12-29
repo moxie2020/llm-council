@@ -74,6 +74,23 @@ def create(name: str, settings: Dict[str, Any]) -> Dict[str, Any]:
     return {**_public(agent), "token": token}
 
 
+def get(agent_id: str) -> Optional[Dict[str, Any]]:
+    return next((a for a in list_agents() if a["id"] == agent_id), None)
+
+
+def seen(agent_id: str) -> Optional[Dict[str, Any]]:
+    """An enabled assistant that has just signed in, with its last use noted (to the minute)."""
+    with _lock:
+        agents = _load()
+        agent = next((a for a in agents if a["id"] == agent_id), None)
+        if agent is None or not agent["enabled"]:
+            return None
+        if (agent["last_used_at"] or "")[:16] != _now()[:16]:
+            agent["last_used_at"] = _now()
+            _save(agents)
+        return _public(agent)
+
+
 def update(agent_id: str, changes: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     with _lock:
         agents = _load()
@@ -102,15 +119,8 @@ def authenticate(authorization: Optional[str]) -> Optional[Dict[str, Any]]:
         return None
     digest = _hash(token.strip())
     with _lock:
-        agents = _load()
-        agent = next((a for a in agents if hmac.compare_digest(a["token_hash"], digest)), None)
-        if agent is None or not agent["enabled"]:
-            return None
-        minute = _now()[:16]
-        if (agent["last_used_at"] or "")[:16] != minute:
-            agent["last_used_at"] = _now()
-            _save(agents)
-        return _public(agent)
+        agent = next((a for a in _load() if hmac.compare_digest(a["token_hash"], digest)), None)
+        return seen(agent["id"]) if agent else None
 
 
 # --- Activity (in the spending database) --------------------------------------------

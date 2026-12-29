@@ -1,34 +1,18 @@
-# Implementation progress: completion and intelligence platform
+# Progress: comprehensive amendment (draft PR #3)
 
-Durable record so work can resume after an interruption. Branch: `claude/jolly-turing-60rnln`.
-Constraints: no merge, no deploy, no paid or live API calls, spending limits unchanged, synthetic data only.
+Durable record of the work on this branch, so it can be picked up from any session.
+The earlier assignment (models, modes, research, MCP) is finished and described in `CLAUDE.md`.
 
-| Area | Backend | Tests | Mobile UI |
-|---|---|---|---|
-| Models, reasoning effort, intelligence profiles, automatic selection | done | done | done |
-| Several seats per model, committees, 15 built-in roles | done | done | done |
-| Automatic routing from natural language | done | done | done |
-| Brainstorm; cross-examination, minority and develop rounds; follow-up questions | done | done | done |
-| Web research: sources, quote checks, independent check, library, reuse | done | done (simulated) | done |
-| Hybrid search, collections, linked projects, timeline, compare, possible conflicts | done | done | done |
-| Decision register: types, conditions, supersession, history | done | done | done |
-| Chief of staff brief | done | done | done |
-| Project, research and assistant budgets | done | done | done |
-| MCP endpoint, tokens, activity | done | done (official SDK client, local) | done |
-| Settings migration v1 -> v2 (adds, never changes, saved councils) | done | done | done |
-
-## Not verified (needs the owner, a live key or a live deployment)
-
-- Any real model call, price or reasoning level; GPT-6.3 Astra account access; OpenRouter web search with chat completions
-- Render deployment and a physical phone (checked in Chromium at 412 x 883 only)
-- Claude Code, Codex, Gemini CLI and ChatGPT as clients of `/mcp`
-
-Steps are in [DEPLOY.md](../DEPLOY.md) ("First checks with real models") and
-[EXTERNAL-ASSISTANTS.md](EXTERNAL-ASSISTANTS.md).
-
-## Not built
-
-- Google Drive import (the version record reserves an `origin` for it) and NotebookLM (no suitable official API found)
-- Images, PDF and other non-text documents
-- Direct provider integrations (everything goes through OpenRouter)
-- OAuth for assistants that cannot send a fixed bearer token
+| Part | State |
+|---|---|
+| Blind ballots, self-vote exclusion, one vote per model, deterministic checks (`voting.py`) | code done, tests in progress |
+| Independent challenge, combined proposal, alternative considered (`council.py`) | code done |
+| PDF, Word, Excel, CSV, image and source-code files (`extract.py`, `projects.py`) | code done, tests in progress |
+| GitHub and Google Drive, read-only (`github_source.py`, `drive_source.py`) | code done, never run against the real services |
+| Independent investigation and evidence packets (`investigate.py`, `packets.py`) | code done, tests in progress |
+| Context size and depth by question (`scope.py`), automatic committees (`router.py`) | code done |
+| Saved progress and resuming (`checkpoints.py`, `runs.py`) | code done, tests in progress |
+| OAuth for external assistants (`oauth.py`) | code done, tests in progress |
+| Transcribing scans (`transcribe.py`), model track records (`performance.py`) | code done, tests in progress |
+| Phone interface for all of the above | to do |
+| Documentation, connection guide, hosting evaluation | to do |

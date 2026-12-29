@@ -17,6 +17,8 @@ dependencies = [
     "numpy>=1.26",
     "safetensors>=0.5",
     "tokenizers>=0.21,<1",
+    "pypdf>=5",
+    "cryptography>=43",
 ]
 
 [dependency-groups]

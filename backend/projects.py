@@ -25,11 +25,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Union
 
-from . import config
+from . import config, extract
 from .config import PROJECTS_DIR
 from .durable import atomic_write_json, fsync_dir
 
-ALLOWED_EXTENSIONS = {".md": "markdown", ".markdown": "markdown", ".txt": "text", ".json": "json"}
+CODE_EXTENSIONS = """.py .js .jsx .ts .tsx .mjs .cjs .java .kt .kts .swift .go .rs .rb .php .c .h .cc .cpp .hpp .cs .scala .dart
+.sql .sh .bash .ps1 .html .css .scss .less .vue .svelte .xml .yaml .yml .toml .ini .cfg .conf .tf .gradle .graphql .proto
+.ipynb .r .lua .diff .patch""".split()
+ALLOWED_EXTENSIONS = {
+    ".md": "markdown", ".markdown": "markdown", ".txt": "text", ".csv": "text", ".tsv": "text", ".log": "text", ".vtt": "text",
+    ".srt": "text", ".json": "json", ".jsonl": "text", ".pdf": "pdf", ".docx": "docx", ".xlsx": "xlsx",
+    **{e: "image" for e in extract.IMAGE_TYPES}, **{e: "code" for e in CODE_EXTENSIONS},
+}
+# Stored as they are; the text that is searched and sent to models is derived and kept next to them
+BINARY_KINDS = {"pdf", "docx", "xlsx", "image"}
 
 # Knowledge entry kinds. Original source material is the document library itself.
 ENTRY_KINDS = {
@@ -44,20 +53,24 @@ ENTRY_KINDS = {
     "conflict": "Unresolved conflict",
     "risk": "Risk",
     "priority": "Approved priority",
+    "opportunity": "Opportunity",
+    "dependency": "Dependency",
 }
 # Who may create each kind
 OWNER_KINDS = set(ENTRY_KINDS) - {"recommendation"}
-AI_KINDS = {"recommendation", "hypothesis", "question", "assumption", "conflict", "risk"}
+AI_KINDS = {"recommendation", "hypothesis", "question", "assumption", "conflict", "risk", "opportunity", "dependency"}
 
 # A decision is final unless the owner says otherwise
 DECISION_TYPES = {"final": "Final", "conditional": "Conditional", "delegated": "Delegated"}
 # Optional owner-written context on an entry
-DETAIL_FIELDS = ("rationale", "alternatives", "evidence", "reconsider_if", "conditions", "delegate")
+DETAIL_FIELDS = ("rationale", "alternatives", "evidence", "evidence_against", "reconsider_if", "conditions", "delegate")
 # Kinds that stay open until the owner marks them resolved
-RESOLVABLE = {"question", "conflict", "risk", "assumption", "parked", "priority", "hypothesis"}
+RESOLVABLE = {"question", "conflict", "risk", "assumption", "parked", "priority", "hypothesis", "opportunity", "dependency"}
 
 MAX_INSTRUCTIONS = 20_000
-DEFAULT_RETRIEVAL = {"enabled": True, "max_context_chars": 12_000}
+# max_context_chars None = decided per question (see context_budget.py)
+DEFAULT_RETRIEVAL = {"enabled": True, "max_context_chars": None}
+_OLD_DEFAULT_CHARS = 12_000  # written into every project by earlier versions, so it never was a choice
 
 # Per-project overrides; None / empty = use the council's or the app's setting
 PROJECT_SETTINGS: Dict[str, Any] = {
@@ -66,6 +79,9 @@ PROJECT_SETTINGS: Dict[str, Any] = {
     "chairman": None,      # chairman model
     "specialists": {},     # research | engineering | strategy -> model
     "budget": {"daily_usd": None, "monthly_usd": None},
+    # Sources the owner authorised for this project, read-only: {"github": [{"repo", "branch"}], "google_drive": [{"id", "name"}]}
+    "connections": {"github": [], "google_drive": []},
+    "investigation": "auto",  # auto | none | quick | standard | deep
 }
 
 _lock = threading.RLock()
@@ -123,6 +139,8 @@ def get_project(project_id: str) -> Optional[Dict[str, Any]]:
     project = _read_json(_dir(project_id) / "project.json")
     if project:
         project["retrieval"] = {**DEFAULT_RETRIEVAL, **(project.get("retrieval") or {})}
+        if project["retrieval"]["max_context_chars"] == _OLD_DEFAULT_CHARS:
+            project["retrieval"]["max_context_chars"] = None
         for key, default in PROJECT_SETTINGS.items():
             project.setdefault(key, json.loads(json.dumps(default)))
         project.setdefault("linked_projects", [])
@@ -238,11 +256,12 @@ def _check_name(filename: str) -> str:
     if not filename:
         raise ProjectError("A file name is required.")
     if document_kind(filename) is None:
-        raise ProjectError("Only Markdown (.md), text (.txt) and JSON (.json) files can be imported.")
+        raise ProjectError("This type of file can't be imported. Accepted: Markdown, text, CSV, JSON, PDF, Word (.docx), "
+                           "Excel (.xlsx), images (PNG, JPEG, WebP, GIF) and source code.")
     return filename
 
 
-def _check_space(expected_bytes: int) -> None:
+def ensure_space(expected_bytes: int) -> None:
     root = Path(PROJECTS_DIR)
     root.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(root).free
@@ -263,7 +282,7 @@ def _receive(filename: str, stream: BinaryIO, expected_bytes: Optional[int]) -> 
     limit = config.MAX_DOCUMENT_BYTES
     if expected_bytes is not None and expected_bytes > limit:
         raise ProjectError(f"{filename} is larger than the {limit // (1024 * 1024):,} MB import limit.")
-    _check_space(expected_bytes if expected_bytes is not None else limit)
+    ensure_space(expected_bytes if expected_bytes is not None else limit)
     incoming = Path(PROJECTS_DIR) / ".incoming"
     incoming.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=incoming, prefix="upload-")
@@ -271,6 +290,7 @@ def _receive(filename: str, stream: BinaryIO, expected_bytes: Optional[int]) -> 
     decoder = codecs.getincrementaldecoder("utf-8")("strict")
     size = lines = 0
     last = b""
+    binary = document_kind(filename) in BINARY_KINDS
     try:
         with os.fdopen(fd, "wb") as out:
             while True:
@@ -280,6 +300,12 @@ def _receive(filename: str, stream: BinaryIO, expected_bytes: Optional[int]) -> 
                 size += len(chunk)
                 if size > limit:
                     raise ProjectError(f"{filename} is larger than the {limit // (1024 * 1024):,} MB import limit.")
+                if binary:
+                    if size == len(chunk) and not chunk.startswith(extract.SIGNATURES[document_kind(filename)]):
+                        raise ProjectError(f"{filename} is not really a {document_kind(filename)} file.")
+                    digest.update(chunk)
+                    out.write(chunk)
+                    continue
                 try:
                     decoder.decode(chunk)
                 except UnicodeDecodeError:
@@ -308,7 +334,7 @@ def _receive(filename: str, stream: BinaryIO, expected_bytes: Optional[int]) -> 
             else:
                 json_validated = False  # stored verbatim; searched as text
         return {"path": tmp, "size": size, "sha256": digest.hexdigest(),
-                "lines": lines + (0 if last == b"\n" else 1), "json_validated": json_validated}
+                "lines": None if binary else lines + (0 if last == b"\n" else 1), "json_validated": json_validated}
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -349,7 +375,7 @@ def import_document(
     received = _receive(filename, data, expected_bytes)
     try:
         with _lock:
-            existing = next((d for d in list_documents(project_id) if d["filename"] == filename), None)
+            existing = next((d for d in list_documents(project_id) if _same_source(d, filename, origin)), None)
             now = _now()
             if existing and existing["versions"][-1]["sha256"] == received["sha256"]:
                 return {"document": existing, "version": existing["versions"][-1]["version"], "status": "unchanged"}
@@ -381,6 +407,15 @@ def import_document(
             }
             if received["json_validated"] is not None:
                 version["json_validated"] = received["json_validated"]
+            if meta["kind"] in extract.READERS:
+                try:
+                    version["text"] = extract.write_text(target, meta["kind"], folder / f"v{number}.txt")
+                    version["lines"] = version["text"].pop("lines")
+                except extract.Unreadable as e:
+                    version["text"] = {"error": str(e)}
+            elif meta["kind"] == "image":
+                version["text"] = {"error": "A picture. Ask a model to read it to make it searchable."}
+            meta["filename"] = filename  # a file renamed at its source keeps its history
             meta["versions"].append(version)
             meta["updated_at"] = now
             _write_json(folder / "meta.json", meta)
@@ -388,6 +423,49 @@ def import_document(
     finally:
         if os.path.exists(received["path"]):
             os.unlink(received["path"])
+
+
+def _same_source(document: Dict[str, Any], filename: str, origin: Optional[Dict[str, Any]]) -> bool:
+    """Whether new bytes are a new version of this document: same Drive file, or an upload with the same name."""
+    was = document["versions"][-1].get("origin") or {"type": "upload"}
+    origin = origin or {"type": "upload"}
+    if was.get("type") != origin["type"]:
+        return False
+    return was.get("file_id") == origin["file_id"] if origin.get("file_id") else document["filename"] == filename
+
+
+def save_transcript(project_id: str, document_id: str, version: int, text: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Text a model read from a picture or a scanned page: derived, labelled as
+    such, and never mixed into the original. For a PDF it follows the text layer.
+    """
+    with _lock:
+        meta = get_document(project_id, document_id)
+        entry = next(v for v in meta["versions"] if v["version"] == version)
+        path = _doc_dir(project_id, document_id) / f"v{version}.txt"
+        before = path.read_text(encoding="utf-8") if path.exists() else ""
+        combined = (before.rstrip() + "\n\n" if before else "") + text.rstrip() + "\n"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(combined, encoding="utf-8")
+        os.replace(tmp, path)
+        old = entry.get("text") or {}
+        read = set(info.get("pages_read") or [])
+        entry["text"] = {**{k: v for k, v in old.items() if k != "error"}, "chars": len(combined),
+                         "transcripts": [*(old.get("transcripts") or []), info]}
+        if old.get("unread_pages"):
+            entry["text"]["unread_pages"] = [n for n in old["unread_pages"] if n not in read]
+        entry["lines"] = combined.count("\n")
+        _write_json(_doc_dir(project_id, document_id) / "meta.json", meta)
+        return meta
+
+
+def text_path(project_id: str, document_id: str, version: Optional[int] = None) -> Optional[Path]:
+    """The file holding a version's readable text: the original itself for text files. None if there is none."""
+    path = version_path(project_id, document_id, version)
+    if path is None or get_document(project_id, document_id)["kind"] not in BINARY_KINDS:
+        return path
+    derived = path.with_name(path.name + ".txt")
+    return derived if derived.exists() else None
 
 
 def clean_incoming() -> None:
@@ -441,9 +519,11 @@ def iter_lines(path: Path, max_piece: int = 256 * 1024):
 def read_lines(project_id: str, document_id: str, version: Optional[int], start_line: int, max_lines: int,
                max_chars: int = 2_000_000) -> Optional[Dict[str, Any]]:
     """A window of a stored version's exact text, by line number."""
-    path = version_path(project_id, document_id, version)
-    if path is None:
+    if version_path(project_id, document_id, version) is None:
         return None
+    path = text_path(project_id, document_id, version)
+    if path is None:
+        return {"text": "", "start_line": start_line, "end_line": start_line - 1, "more": False, "truncated_lines": []}
     parts, end_line, chars, more, truncated = [], start_line - 1, 0, False, []
     for line_no, text in iter_lines(path):
         if line_no < start_line:

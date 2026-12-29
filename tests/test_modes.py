@@ -2,10 +2,10 @@
 
 import json
 
-from backend import council, settings_store, spending
+from backend import council, settings_store, spending, voting
 from backend.config import TITLE_MODEL
 
-from conftest import PREFERRED, events_of, new_conversation, new_key, set_limits
+from conftest import PREFERRED, ballot, events_of, new_conversation, new_key, set_limits
 
 CHAIR = PREFERRED[0]
 SECTIONS = [title for title, _ in council.CHAIRMAN_SECTIONS]
@@ -19,7 +19,7 @@ def kind_of(body):
         return "title"
     if text.startswith("You are the Chairman"):
         return "round_synthesis" if "DELIBERATION ROUNDS" in text else "stage3"
-    if text.startswith("You are evaluating"):
+    if text.startswith("You are an independent reviewer"):
         return "stage2"
     if "REBUTTAL round" in text:
         return "rebuttal"
@@ -39,7 +39,7 @@ def structured_chair(provider, chair_text=FULL_SYNTHESIS):
         if k in ("stage3", "round_synthesis"):
             return chair_text
         if k == "stage2":
-            return "Evaluation.\n\nFINAL RANKING:\n1. Response A\n2. Response B\n3. Response C"
+            return ballot(body["messages"][-1]["content"])
         if k == "reconsideration":
             return "POSITION: CHANGED\nResponse B's cost argument persuaded me."
         if k == "rebuttal":
@@ -182,32 +182,31 @@ def test_missing_chairman_sections_are_flagged_not_retried(client, provider):
 def test_original_answers_and_evaluations_are_persisted_with_dissent_record(client, provider):
     def respond(body):
         if kind_of(body) == "stage2":
-            # Evaluators disagree on the best answer
-            first = "Response C" if body["model"] == PREFERRED[2] else "Response A"
-            others = [l for l in ("Response A", "Response B", "Response C") if l != first]
-            return f"Eval.\n\nFINAL RANKING:\n1. {first}\n2. {others[0]}\n3. {others[1]}"
+            # The first model puts the third's answer ahead of the second's; everybody else puts it last
+            sign = -1 if body["model"] == PREFERRED[0] else 1
+            return ballot(body["messages"][-1]["content"], lambda text: sign * (PREFERRED[2] in text))
         return None
     provider.responder = respond
     conv = new_conversation(client)
     events_of(send(client, conv, "council"))
     msg = assistant(client, conv)
     assert [r["response"] for r in msg["stage1"]] == [f"answer from {m}" for m in PREFERRED]
-    assert len(msg["stage2"]) == 3 and all("FINAL RANKING" in r["ranking"] for r in msg["stage2"])
+    assert len(msg["stage2"]) == 3 and all("FINAL RANKING" in r["ranking"] and r["status"] == "valid" for r in msg["stage2"])
     dissent = msg["metadata"]["dissent"]
     assert dissent["top_choice_split"] is True and dissent["unanimous_top"] is None
-    c = next(r for r in dissent["responses"] if r["label"] == "Response C")
-    assert c["first_place_votes"] == 1 and c["model"] == PREFERRED[2]
-    assert msg["metadata"]["label_to_model"]["Response A"] == PREFERRED[0]
+    c = next(r for r in dissent["responses"] if r["model"] == PREFERRED[2])
+    assert (c["first_place_votes"], c["last_place_votes"], c["eligible_ballots"]) == (1, 1, 2)
+    assert msg["metadata"]["label_to_model"][c["label"]] == PREFERRED[2]
 
 
 def test_dissent_record_reports_unanimity():
-    s1 = [{"model": m, "response": "x"} for m in PREFERRED]
-    s2 = [{"model": m, "ranking": "FINAL RANKING:\n1. Response B\n2. Response A\n3. Response C"} for m in PREFERRED]
-    labels = {f"Response {chr(65 + i)}": m for i, m in enumerate(PREFERRED)}
-    record = council.dissent_record(s1, s2, labels)
+    s1 = [{"model": m, "response": "x", "label": f"Response {c}"} for m, c in zip(PREFERRED, "ABC")]
+    tiers = {"A": [["Response B"], ["Response C"]], "B": [["Response A"], ["Response C"]], "C": [["Response B"], ["Response A"]]}
+    s2 = [{"model": m, "status": "valid", "tiers": tiers[c]} for m, c in zip(PREFERRED, "ABC")]
+    record = voting.dissent_record(s1, voting.tally(s1, s2, PREFERRED))
     assert record["unanimous_top"] == "Response B" and not record["top_choice_split"]
     c = next(r for r in record["responses"] if r["label"] == "Response C")
-    assert c["last_place_votes"] == 3 and c["average_rank"] == 3.0
+    assert c["last_place_votes"] == 2 and c["average_rank"] == 2.0
 
 
 # --- Perspectives -----------------------------------------------------------
@@ -268,7 +267,7 @@ def test_perspectives_shape_answers_but_not_evaluations(client, provider):
     for body in by_kind(provider, "stage2"):
         assert [m["role"] for m in body["messages"]] == ["user"]
         text = body["messages"][0]["content"]
-        assert "Response B (perspective: Devil's advocate)" in text
+        assert "Devil's advocate" not in text  # a role would reveal the author
         assert PREFERRED[1] not in text  # still anonymous
 
     msg = assistant(client, conv)
@@ -352,7 +351,8 @@ def test_rebuttal_round_preserves_originals_and_is_recorded(client, provider):
     rebuttals = by_kind(provider, "rebuttal")
     assert sorted(r["model"] for r in rebuttals) == sorted(PREFERRED)
     own = next(r for r in rebuttals if r["model"] == PREFERRED[1])["messages"][-1]["content"]
-    assert "yours is Response B" in own and "(YOUR ORIGINAL ANSWER)" in own
+    mine = next(a["label"] for a in assistant(client, conv)["stage1"] if a["model"] == PREFERRED[1])
+    assert f"yours is {mine}" in own and "(YOUR ORIGINAL ANSWER)" in own
     assert PREFERRED[0] not in own  # evaluations stay anonymous to members
     assert len(by_kind(provider, "round_synthesis")) == 1
 

@@ -63,6 +63,7 @@ def _targets() -> Dict[str, Path]:
         "conversations": Path(config.DATA_DIR),
         "projects": Path(config.PROJECTS_DIR),
         "research": Path(config.RESEARCH_DIR),
+        "packets": Path(config.PACKETS_DIR),
         "settings.json": Path(config.SETTINGS_PATH),
         "spending.db": Path(config.SPENDING_DB_PATH),
     }
@@ -308,7 +309,7 @@ def _safe_member(name: str) -> Optional[PurePosixPath]:
     p = PurePosixPath(name)
     if p.is_absolute() or ".." in p.parts or not p.parts or "\\" in name:
         return None
-    if p.parts[0] not in ("conversations", "projects", "research", "settings.json", "spending.db", "manifest.json"):
+    if p.parts[0] not in ("conversations", "projects", "research", "packets", "settings.json", "spending.db", "manifest.json"):
         return None
     return p
 

@@ -6,6 +6,7 @@ automatically, and every request carries a max_tokens output cap.
 """
 
 import asyncio
+import json
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -57,13 +58,20 @@ def _citations(message: Dict[str, Any]) -> List[Dict[str, Any]]:
     return list(out.values())
 
 
+def json_tokens(value: Any) -> int:
+    """Generous token count for structured parts of a request."""
+    return len(json.dumps(value)) // 3 + 1
+
+
 async def query_model(
     model: str,
-    messages: List[Dict[str, str]],
+    messages: List[Dict[str, Any]],
     timeout: Optional[float] = None,
     reasoning: Optional[Dict[str, Any]] = None,
     stage: str = "stage1",
     searches: int = 0,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    tool_choice: str = "auto",
 ) -> Optional[Dict[str, Any]]:
     """
     Query a single model via OpenRouter API.
@@ -75,10 +83,13 @@ async def query_model(
         reasoning: Optional OpenRouter `reasoning` parameter, e.g. {"effort": "high"}
         stage: Which council stage this call belongs to (for cost caps and records)
         searches: Web searches the model may make (0 = no web access)
+        tools: Functions the model may ask the server to run (see investigate.py). A reply
+            that only asks for lookups is then a success: see 'tool_calls'
 
     Returns:
         Response dict with 'content', 'reasoning_details', 'citations' and
-        'truncated' (cut off at the output cap), or None if failed
+        'truncated' (cut off at the output cap), 'tool_calls' and 'counted_usd'
+        (what the call used of the reservation), or None if failed
     """
     tracker = current_run.get()
     if tracker is None:
@@ -89,7 +100,8 @@ async def query_model(
     # Project context is added before the cost bound is computed from the messages
     messages = with_project_context(messages, stage)
     effort = (reasoning or {}).get("effort")
-    call = tracker.begin_call(model, stage, messages, effort=effort, searches=searches)
+    call = tracker.begin_call(model, stage, messages, effort=effort, searches=searches,
+                              extra_tokens=json_tokens(tools) if tools else 0)
     if call is None:
         return None
     if timeout is None:
@@ -111,6 +123,8 @@ async def query_model(
         payload["reasoning"] = reasoning
     if searches:
         payload.update(web_search_fields(searches))
+    if tools:
+        payload.update(tools=tools, tool_choice=tool_choice)
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
@@ -162,20 +176,23 @@ async def query_model(
         return None
 
     truncated = data['choices'][0].get('finish_reason') == 'length'
-    empty = not (isinstance(content, str) and content.strip())
+    tool_calls = [c for c in message.get("tool_calls") or [] if isinstance(c, dict) and c.get("function")] if tools else []
+    empty = not (isinstance(content, str) and content.strip()) and not (tool_calls and not truncated)
     problem = None
     if empty:
         # Billed, but there is nothing to use: typically reasoning took the whole output cap
         problem = "no answer text returned" + (" (output cap used up by reasoning)" if truncated else "")
     elif truncated:
         problem = "answer cut off at the output cap"
-    tracker.finish_call(
+    counted = tracker.finish_call(
         call, "ok", usage=usage, http_status=response.status_code, generation_id=data.get("id"), error=problem,
     )
     if empty:
         return None
     return {
         'content': content,
+        'tool_calls': [] if truncated else tool_calls,
+        'counted_usd': counted,
         'reasoning_details': message.get('reasoning_details'),
         'citations': _citations(message),
         'truncated': truncated,

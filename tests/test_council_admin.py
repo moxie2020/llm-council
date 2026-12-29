@@ -5,7 +5,7 @@ import os
 
 from fastapi.testclient import TestClient
 
-from backend import main, models_catalog, council
+from backend import main, models_catalog
 from backend.config import SETTINGS_PATH
 
 from conftest import (
@@ -220,11 +220,6 @@ def test_non_streaming_endpoint_runs_and_reports_cost(client, provider):
     assert data["stage3"]["model"] == "openai/gpt-6.3-astra"
     assert data["metadata"]["cost"]["status"] == "completed"
     assert data["metadata"]["cost"]["totals"]["confirmed"] > 0
-
-
-def test_ranking_parser_unchanged():
-    text = "Analysis...\n\nFINAL RANKING:\n1. Response C\n2. Response A\n3. Response B"
-    assert council.parse_ranking_from_text(text) == ["Response C", "Response A", "Response B"]
 
 
 def test_invalid_conversation_id_is_rejected(client):

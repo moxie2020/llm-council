@@ -8,7 +8,7 @@ after deliberation. All calls are mocked; nothing is sent or spent.
 
 import pytest
 
-from backend import council, knowledge, projects
+from backend import council, knowledge, voting
 from conftest import PREFERRED, events_of, new_conversation
 from test_modes import assistant, by_kind, extended_conversation, run_round, send, structured_chair
 from test_projects import make_project, project_conversation
@@ -62,7 +62,9 @@ def test_identities_are_kept_for_the_owner_after_deliberation(client, provider):
     assert [r["model"] for r in msg["stage1"]] == PREFERRED
     assert {r["model"] for r in msg["stage2"]} == set(PREFERRED)
     assert msg["stage3"]["model"] == PREFERRED[0]
-    assert msg["metadata"]["label_to_model"] == {f"Response {c}": m for c, m in zip("ABC", PREFERRED)}
+    # Labels are random, so only the mapping can tell the owner who wrote what
+    assert sorted(msg["metadata"]["label_to_model"]) == ["Response A", "Response B", "Response C"]
+    assert msg["metadata"]["label_to_model"] == {r["label"]: r["model"] for r in msg["stage1"]}
     assert {d["model"] for d in msg["metadata"]["dissent"]["responses"]} == set(PREFERRED)
 
 
@@ -72,7 +74,7 @@ def test_prompt_builders_never_include_model_names():
     rounds = [{"kind": "rebuttal", "responses": [{"model": PREFERRED[1], "response": "Rebuttal"},
                                                    {"model": "unknown/model-x", "response": "Stray"}]}]
     prompts = [
-        council.build_ranking_prompt("Q?", stage1)[0],
+        council.build_ranking_prompt("Q?", stage1, PREFERRED[0], voting.ballot_papers(PREFERRED, stage1)[PREFERRED[0]]),
         council.build_chairman_prompt("Q?", stage1, stage2),
         council.build_chairman_prompt("Q?", stage1, stage2, rounds, "Earlier synthesis"),
         council.build_round_prompt("reconsideration", "Q?", PREFERRED[2], stage1, stage2, rounds),

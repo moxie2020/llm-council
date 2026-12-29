@@ -121,6 +121,30 @@ AGENTS_PATH = os.getenv("AGENTS_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(DATA_DIR)), "agents.json"
 )
 
+_DATA_ROOT = os.path.dirname(os.path.abspath(DATA_DIR))
+
+# Evidence packets: exactly what each run was given and what its models looked up
+PACKETS_DIR = os.getenv("PACKETS_DIR", "").strip() or os.path.join(_DATA_ROOT, "packets")
+# Progress of runs, so an interrupted one can be finished without paying twice
+CHECKPOINTS_DIR = os.getenv("CHECKPOINTS_DIR", "").strip() or os.path.join(_DATA_ROOT, "checkpoints")
+# Repository snapshots, one per commit. Derived: fetched again when missing.
+REPO_CACHE_DIR = os.getenv("REPO_CACHE_DIR", "").strip() or os.path.join(_DATA_ROOT, "repo-cache")
+# Sign-ins of assistants that connect with OAuth (hashes only; never backed up)
+OAUTH_PATH = os.getenv("OAUTH_PATH", "").strip() or os.path.join(_DATA_ROOT, "oauth.json")
+
+# Address the app is reached at, for OAuth metadata. Render sets its own variable.
+PUBLIC_URL = (os.getenv("PUBLIC_URL", "").strip() or os.getenv("RENDER_EXTERNAL_URL", "").strip()).rstrip("/")
+
+# --- Read-only connections (all optional) ---------------------------------
+# GitHub: a GitHub App (preferred: the owner picks repositories on github.com)
+# or a fine-grained token with read-only Contents and Pull requests access.
+GITHUB_APP_ID = os.getenv("GITHUB_APP_ID", "").strip()
+GITHUB_APP_PRIVATE_KEY = os.getenv("GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+# Google Drive: a service account's JSON key. It sees only what is shared with its address.
+GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+MAX_REPO_BYTES = int(os.getenv("MAX_REPO_BYTES", str(150 * 1024 * 1024)))
+
 # Web search runs through OpenRouter's search tool with this engine named
 # explicitly, so its price is known. The bound is the highest published price
 # for any search type of that engine; actual charges are normally lower.

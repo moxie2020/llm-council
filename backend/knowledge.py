@@ -21,13 +21,14 @@ import re
 import secrets
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from . import projects, semantic, storage
+from . import projects, safety, semantic, storage
 from .config import KNOWLEDGE_DB_PATH
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 PASSAGE_CHARS = 1200
 
 # How each class of material is labelled to models and in search results
@@ -43,6 +44,8 @@ ENTRY_LABELS = {
     "conflict": "UNRESOLVED CONFLICT",
     "risk": "RISK",
     "priority": "PRIORITY APPROVED BY THE OWNER",
+    "opportunity": "OPPORTUNITY TO CONSIDER (not a plan)",
+    "dependency": "DEPENDENCY",
 }
 SUPERSEDED_LABEL = "SUPERSEDED OWNER DECISION (replaced by a later decision; history only)"
 SOURCE_LABEL = "ORIGINAL SOURCE"
@@ -216,6 +219,39 @@ def _json_text(value: Any) -> Optional[str]:
     return None
 
 
+def _exported_conversations(data: Any) -> Iterator[Dict[str, Any]]:
+    """
+    Messages of a ChatGPT ("mapping") or Claude ("chat_messages") account
+    export, each with its conversation title, speaker, date and JSON path.
+    """
+    if not isinstance(data, list):
+        return
+    for i, conversation in enumerate(data):
+        if not isinstance(conversation, dict):
+            continue
+        title = str(conversation.get("title") or conversation.get("name") or f"Conversation {i + 1}")[:120]
+        messages = []
+        if isinstance(conversation.get("mapping"), dict):
+            for key, node in conversation["mapping"].items():
+                message = (node or {}).get("message") if isinstance(node, dict) else None
+                if isinstance(message, dict):
+                    body = "\n".join(p for p in (message.get("content") or {}).get("parts") or [] if isinstance(p, str))
+                    messages.append((f"$[{i}].mapping.{key}", (message.get("author") or {}).get("role"), message.get("create_time"), body))
+        elif isinstance(conversation.get("chat_messages"), list):
+            for j, message in enumerate(conversation["chat_messages"]):
+                if isinstance(message, dict):
+                    body = message.get("text") or _json_text(message.get("content")) or ""
+                    messages.append((f"$[{i}].chat_messages[{j}]", message.get("sender"), message.get("created_at"), body))
+        for path, speaker, when, body in messages:
+            if not body.strip() or speaker == "system":
+                continue
+            if isinstance(when, (int, float)):
+                when = datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds")
+            for n, piece in enumerate(_split_long(body, 1)):
+                yield {"text": piece["text"], "json_path": path, "speaker": f"{speaker or 'unknown'} in “{title}”",
+                       "date": str(when)[:10] if when else None, **({"part": n + 1} if len(body) > PASSAGE_CHARS else {})}
+
+
 def chunk_json(text: str) -> List[Dict[str, Any]]:
     """Message-style JSON (a list of {speaker, text}) is split per message with its JSON path; anything else as text."""
     try:
@@ -223,6 +259,9 @@ def chunk_json(text: str) -> List[Dict[str, Any]]:
     except ValueError:
         return chunk_text(text)
     items, path = None, "$"
+    exported = list(_exported_conversations(data))
+    if exported:
+        return exported
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
@@ -286,8 +325,10 @@ def index_document(project_id: str, document_id: str) -> None:
             _delete(conn, "document", document_id)
             if meta:
                 latest = meta["versions"][-1]
-                path = projects.version_path(project_id, document_id)
-                if meta["kind"] == "json" and latest.get("json_validated", True) \
+                path = projects.text_path(project_id, document_id)
+                if path is None:
+                    chunks = []  # nothing readable yet; the document is listed as unread
+                elif meta["kind"] == "json" and latest.get("json_validated", True) \
                         and latest["size"] <= projects.config.MAX_JSON_PARSE_BYTES:
                     chunks = chunk_json(path.read_bytes().decode("utf-8-sig"))
                 else:
@@ -351,7 +392,7 @@ def index_entries(project_id: str) -> None:
 
 ENTRY_DETAILS = {
     "conditions": "Conditions", "delegate": "Delegated to", "rationale": "Rationale",
-    "alternatives": "Alternatives considered", "evidence": "Evidence", "reconsider_if": "Reconsider if",
+    "alternatives": "Alternatives considered", "evidence": "Evidence for", "evidence_against": "Evidence against", "reconsider_if": "Reconsider if",
     "note": "Owner note",
 }
 
@@ -613,25 +654,28 @@ def unknown_citations(text: str, sources: List[Dict[str, Any]]) -> List[str]:
 
 def build_context(
     project: Dict[str, Any], question: str, exclude_conversation: Optional[str] = None,
-    collection: Optional[str] = None, grounded: bool = False,
+    collection: Optional[str] = None, grounded: bool = False, max_chars: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     The project text added to every paid model call in a project run:
     instructions plus retrieved, labelled excerpts. Returns
-    {'text': str|None, 'sources': [...], 'instructions': bool}.
+    {'text': str|None, 'sources': [...], 'instructions': bool, 'left_out': int}.
+    max_chars: size of the excerpts, unless the owner fixed one for the project.
     """
     instructions = (project.get("instructions") or "").strip()
     settings = project.get("retrieval") or projects.DEFAULT_RETRIEVAL
-    sources, blocks, used = [], [], 0
+    sources, blocks, used, left_out = [], [], 0, 0
     # Unguessable per-run fence so text inside a document can't imitate a label
     nonce = secrets.token_hex(4)
     if settings.get("enabled", True):
-        budget = int(settings.get("max_context_chars", projects.DEFAULT_RETRIEVAL["max_context_chars"]))
+        budget = int(settings.get("max_context_chars") or max_chars or 12_000)
+        limit = max(16 if grounded else 12, budget // 1000)
         names = {p["id"]: p["name"] for p in projects.list_projects()}
         linked = [i for i in project.get("linked_projects") or [] if i in names]
-        for r in search(project["id"], question, limit=16 if grounded else 12, require_all=False,
-                        exclude_conversation=exclude_conversation, collection=collection, linked_projects=linked):
-            text = r["text"].strip()
+        found = search(project["id"], question, limit=limit, require_all=False,
+                        exclude_conversation=exclude_conversation, collection=collection, linked_projects=linked)
+        for r in found:
+            text = safety.redact(r["text"].strip())
             if used + len(text) > budget:
                 if budget - used < 300:
                     break
@@ -643,18 +687,20 @@ def build_context(
                             "source_id": r["source_id"], "title": r["title"], "reference": origin + reference(r), "ref": r["ref"],
                             "project_id": r["project_id"]})
             used += len(text)
+        left_out = len(found) - len(blocks)
     if grounded and not blocks:
         raise NothingToGround("Nothing in this project matches the question, so it can't be answered from its "
                               "sources alone. Rephrase it, or turn off “Only from my sources”.")
     if not instructions and not blocks:
-        return {"text": None, "sources": [], "instructions": False}
+        return {"text": None, "sources": [], "instructions": False, "left_out": 0}
     parts = [f"PROJECT: {project['name']}"]
     if instructions:
         parts.append(f"PROJECT INSTRUCTIONS (written by the owner):\n{instructions}")
     if blocks:
-        parts.append("PROJECT MATERIAL retrieved for this question:\n\n" + "\n\n".join(blocks))
+        parts.append("PROJECT MATERIAL retrieved for this question:\n\n" + "\n\n".join(blocks)
+                     + (f"\n\n({left_out} further matching excerpt(s) did not fit and are not shown.)" if left_out else ""))
         parts.append(CONTEXT_RULES.format(nonce=nonce) + (GROUNDED_RULES if grounded else ""))
-    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions)}
+    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions), "left_out": left_out}
 
 
 def reset_for_tests() -> None:
@@ -751,9 +797,9 @@ def compare_documents(project_id: str, left: Tuple[str, Optional[int]], right: T
     """Line-by-line differences between two stored texts (two documents, or two versions of one)."""
     texts = []
     for document_id, version in (left, right):
-        path = projects.version_path(project_id, document_id, version)
+        path = projects.text_path(project_id, document_id, version)
         if path is None:
-            raise projects.ProjectError("Document or version not found")
+            raise projects.ProjectError("Document or version not found, or it has no readable text")
         if path.stat().st_size > MAX_COMPARE_BYTES:
             raise projects.ProjectError("Comparison is limited to files up to 2 MB.")
         texts.append(path.read_bytes().decode("utf-8-sig").splitlines())

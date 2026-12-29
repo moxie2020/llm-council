@@ -21,7 +21,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import agents, chief_of_staff, knowledge, projects, runs, settings_store, spending, storage
+from . import agents, chief_of_staff, knowledge, oauth, projects, runs, settings_store, spending, storage
 from .config import base_model
 from .router import CHALLENGE_ROLE
 
@@ -256,6 +256,15 @@ def _consultation(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]
     dissent = meta.get("dissent")
     if dissent:
         out["dissent"] = dissent
+    votes = meta.get("votes")
+    if votes:
+        out["vote"] = {k: votes[k] for k in ("sufficient", "reason", "method")}
+    if (answer.get("challenge") or {}).get("response"):
+        out["independent_challenge"] = answer["challenge"]["response"]
+    evidence = answer.get("evidence")
+    if evidence:
+        out["evidence_coverage"] = {"repositories": evidence["coverage"], "unread_documents": evidence["documents_unread"],
+                                    "gaps": list(dict.fromkeys(g for m in evidence["members"].values() for g in m["gaps"]))}
     report = answer.get("research")
     if report:
         out["research"] = {
@@ -378,10 +387,11 @@ async def _run_tool(agent: Dict[str, Any], name: str, arguments: Any) -> Dict[st
 
 
 async def handle(request: Request) -> Response:
-    agent = agents.authenticate(request.headers.get("authorization"))
+    authorization = request.headers.get("authorization")
+    agent = agents.authenticate(authorization) or oauth.authenticate(authorization, oauth.resource(request))
     if agent is None:
         return JSONResponse({"error": "A valid access token is required"}, status_code=401,
-                            headers={"WWW-Authenticate": 'Bearer realm="llm-council"'})
+                            headers={"WWW-Authenticate": oauth.challenge_header(request)})
     body = b""
     async for chunk in request.stream():
         body += chunk
