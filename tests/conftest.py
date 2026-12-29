@@ -16,6 +16,8 @@ os.environ["MIN_FREE_DISK_BYTES"] = str(1024 * 1024)
 os.environ["RESEARCH_CHECK_PAGES"] = "off"  # no test may open real web pages
 os.environ.pop("COUNCIL_MODELS", None)
 os.environ.pop("CHAIRMAN_MODEL", None)
+for _name in ("GITHUB_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GOOGLE_SERVICE_ACCOUNT_JSON", "PUBLIC_URL", "RENDER_EXTERNAL_URL"):
+    os.environ[_name] = ""  # connections of the machine running the tests are never used
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -95,6 +97,9 @@ class FakeOpenRouter:
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}
         # Optional hook: responder(body) -> content string, or None for the default reply
         self.responder = None
+        # Optional hook for every other host: web(request) -> httpx.Response
+        self.web = None
+        self.outside = []
         # Pages the search tool reports for calls that have web search
         self.citations = [{"url": "https://regulator.example/rules", "title": "Rules"}]
 
@@ -103,6 +108,9 @@ class FakeOpenRouter:
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.url.host != "openrouter.ai":  # GitHub, Google and web pages, simulated by the test
+            self.outside.append(request)
+            return self.web(request) if self.web else httpx.Response(404)
         if path.endswith("/credits"):
             if not self.balance_ok:
                 return httpx.Response(403, json={"error": {"message": "forbidden"}})
@@ -133,6 +141,9 @@ class FakeOpenRouter:
 
         prompt = body["messages"][-1]["content"]
         custom = self.responder(body) if self.responder else None
+        extra = {}
+        if isinstance(custom, dict):  # a whole assistant message, e.g. with tool calls
+            custom, extra = custom.get("content") or "", custom
         if custom is not None:
             content = custom
         elif "Title:" in prompt:
@@ -151,7 +162,8 @@ class FakeOpenRouter:
         if kind == "error200":
             return httpx.Response(200, json={"error": {"message": "provider error"}, "usage": usage})
         payload = {"id": "gen-123", "choices": [{"message": {"content": content}}]}
-        if body.get("tools"):
+        payload["choices"][0]["message"].update({k: v for k, v in extra.items() if k != "content"})
+        if any(t["type"] != "function" for t in body.get("tools") or []):
             payload["choices"][0]["message"]["annotations"] = [
                 {"type": "url_citation", "url_citation": c} for c in self.citations]
             if usage:

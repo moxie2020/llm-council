@@ -820,7 +820,7 @@ def interrupted(conversation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     last = next(iter(spending.runs_for_conversation(conversation["id"])), None)
     if not last or last["status"] not in ("interrupted", "failed"):
         return None
-    saved = checkpoints.load(last["id"])
+    saved = checkpoints.load(last["run_id"])
     return saved if saved and saved["conversation_id"] == conversation["id"] else None
 
 
