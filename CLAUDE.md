@@ -232,7 +232,7 @@ This strict format allows reliable parsing while still getting thoughtful evalua
 ### Error Handling Philosophy
 - Continue with successful responses if some models fail (graceful degradation)
 - Never fail the entire request due to single model failure
-- Log errors; the UI names the models that did not respond and why (e.g. HTTP 403 for a model the account may not use)
+- Log errors; the UI names the models that did not respond and why (e.g. HTTP 403 for a model the account may not use); ballots that were not counted are listed with the reason, and the cost details show a short error for each failed call
 
 ### UI/UX Transparency
 - All raw outputs are inspectable via tabs
