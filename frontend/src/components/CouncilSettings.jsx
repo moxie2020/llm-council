@@ -338,7 +338,7 @@ export default function CouncilSettings({ settings, settingsError, onSettingsCha
   return (
     <div className="settings">
       <div className="settings-inner">
-        <UpdatedCouncilOffer settings={settings} onSettingsChange={onSettingsChange} />
+        <UpdatedCouncilOffer settings={settings} onSettingsChange={onSettingsChange} onUsed={startEditing} />
 
         {/* ---- Saved councils ---- */}
         <section className="card">

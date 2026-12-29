@@ -52,15 +52,17 @@ export function Specialists({ settings, onSettingsChange, catalog, catalogLoadin
 }
 
 /** Shown once to installations whose saved councils predate the current models. */
-export function UpdatedCouncilOffer({ settings, onSettingsChange }) {
+export function UpdatedCouncilOffer({ settings, onSettingsChange, onUsed }) {
   const [error, setError] = useState(null);
   const offer = settings.offer;
   if (!offer) return null;
   const act = async (fn) => {
     try {
       onSettingsChange(await fn());
+      return true;
     } catch (e) {
       setError(e.message);
+      return false;
     }
   };
   return (
@@ -73,7 +75,9 @@ export function UpdatedCouncilOffer({ settings, onSettingsChange }) {
       {error && <div className="notice notice-error">{error}</div>}
       <div className="button-row">
         <button className="btn" onClick={() => act(api.dismissOffer)}>Not now</button>
-        <button className="btn btn-primary" onClick={() => act(() => api.activateConfig(offer.config_id))}>Use updated council</button>
+        <button className="btn btn-primary" onClick={async () => {
+          if (await act(() => api.activateConfig(offer.config_id))) onUsed(offer.config_id);
+        }}>Use updated council</button>
       </div>
     </section>
   );
