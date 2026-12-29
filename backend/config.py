@@ -27,15 +27,51 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 # Override the seed with COUNCIL_MODELS="vendor/model-a,vendor/model-b,..."
 COUNCIL_MODELS = _env_list("COUNCIL_MODELS", [
     "openai/gpt-6.3-astra",
-    "anthropic/claude-opus-5.5",
-    "google/gemini-4-argon",
+    "anthropic/claude-opus-5.6",
+    "google/gemini-4-neon",
 ])
+
+# The council this app shipped with before; used only to recognise an
+# installation that could be offered the updated council (never auto-switched).
+PREVIOUS_COUNCIL_MODELS = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.5", "google/gemini-4-argon"]
 
 # Chairman model - synthesizes final response
 CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "").strip() or "openai/gpt-6.3-astra"
 
-# Maximum council size (Stage 2 labels responses A, B, C, ...)
-MAX_COUNCIL_SIZE = 8
+# Preferred model per kind of work, used by automatic routing. Editable in the
+# app (Settings > Specialists) and per project; never a restriction.
+DEFAULT_SPECIALISTS = {
+    "research": os.getenv("RESEARCH_MODEL", "").strip() or "google/gemini-4-neon",
+    "engineering": os.getenv("ENGINEERING_MODEL", "").strip() or "anthropic/claude-opus-5.6",
+    "strategy": os.getenv("STRATEGY_MODEL", "").strip() or CHAIRMAN_MODEL,
+}
+
+# Maximum council size. Stage 2 labels answers A-Z, so this can't exceed 26.
+MAX_COUNCIL_SIZE = 16
+
+
+def base_model(member: str) -> str:
+    """
+    The OpenRouter model ID behind a council member. A second or later seat for
+    the same model is written "vendor/model#2", "#3", ...; everything in a
+    deliberation is keyed by the member, and only calls, prices and
+    availability checks use the bare model ID.
+    """
+    return member.split("#", 1)[0]
+
+
+def seat_members(models: list[str]) -> list[str]:
+    """Give repeated models distinct member keys: [a, a, b] -> [a, a#2, b]."""
+    taken: set = set()
+    out = []
+    for m in models:
+        base, key, n = base_model(m), m, 1
+        while key in taken:
+            n += 1
+            key = f"{base}#{n}"
+        taken.add(key)
+        out.append(key)
+    return out
 
 # Cheap, fast model used to title conversations
 TITLE_MODEL = os.getenv("TITLE_MODEL", "").strip() or "google/gemini-2.5-flash"
@@ -74,6 +110,26 @@ PROJECTS_DIR = os.getenv("PROJECTS_DIR", "").strip() or os.path.join(
 KNOWLEDGE_DB_PATH = os.getenv("KNOWLEDGE_DB_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(DATA_DIR)), "knowledge.db"
 )
+
+# Web research records: reports, claims, sources and their checks
+RESEARCH_DIR = os.getenv("RESEARCH_DIR", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "research"
+)
+
+# Access tokens of external assistants (only hashes are stored). Kept out of
+# backups on purpose: restoring old data must never revive a revoked token.
+AGENTS_PATH = os.getenv("AGENTS_PATH", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(DATA_DIR)), "agents.json"
+)
+
+# Web search runs through OpenRouter's search tool with this engine named
+# explicitly, so its price is known. The bound is the highest published price
+# for any search type of that engine; actual charges are normally lower.
+WEB_SEARCH_ENGINE = os.getenv("WEB_SEARCH_ENGINE", "").strip() or "exa"
+WEB_SEARCH_MAX_PRICE_USD = float(os.getenv("WEB_SEARCH_MAX_PRICE_USD", "0.015"))
+
+# Open cited web pages to confirm quotes (no model, no cost)
+RESEARCH_CHECK_PAGES = os.getenv("RESEARCH_CHECK_PAGES", "on").strip().lower() not in ("off", "0", "false", "no")
 
 # Largest document accepted for import (bytes). Uploads are streamed to disk
 # in small chunks, so this bounds disk use, not memory.

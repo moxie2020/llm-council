@@ -38,13 +38,35 @@ ENTRY_KINDS = {
     "hypothesis": "Working hypothesis",
     "rejected": "Rejected proposal",
     "question": "Unresolved question",
+    "founder_statement": "Owner statement",
+    "assumption": "Working assumption",
+    "parked": "Parked idea",
+    "conflict": "Unresolved conflict",
+    "risk": "Risk",
+    "priority": "Approved priority",
 }
 # Who may create each kind
-OWNER_KINDS = {"decision", "hypothesis", "rejected", "question"}
-AI_KINDS = {"recommendation", "hypothesis", "question"}
+OWNER_KINDS = set(ENTRY_KINDS) - {"recommendation"}
+AI_KINDS = {"recommendation", "hypothesis", "question", "assumption", "conflict", "risk"}
+
+# A decision is final unless the owner says otherwise
+DECISION_TYPES = {"final": "Final", "conditional": "Conditional", "delegated": "Delegated"}
+# Optional owner-written context on an entry
+DETAIL_FIELDS = ("rationale", "alternatives", "evidence", "reconsider_if", "conditions", "delegate")
+# Kinds that stay open until the owner marks them resolved
+RESOLVABLE = {"question", "conflict", "risk", "assumption", "parked", "priority", "hypothesis"}
 
 MAX_INSTRUCTIONS = 20_000
 DEFAULT_RETRIEVAL = {"enabled": True, "max_context_chars": 12_000}
+
+# Per-project overrides; None / empty = use the council's or the app's setting
+PROJECT_SETTINGS: Dict[str, Any] = {
+    "profile": None,       # intelligence profile
+    "efforts": {},         # member -> reasoning effort
+    "chairman": None,      # chairman model
+    "specialists": {},     # research | engineering | strategy -> model
+    "budget": {"daily_usd": None, "monthly_usd": None},
+}
 
 _lock = threading.RLock()
 
@@ -101,6 +123,9 @@ def get_project(project_id: str) -> Optional[Dict[str, Any]]:
     project = _read_json(_dir(project_id) / "project.json")
     if project:
         project["retrieval"] = {**DEFAULT_RETRIEVAL, **(project.get("retrieval") or {})}
+        for key, default in PROJECT_SETTINGS.items():
+            project.setdefault(key, json.loads(json.dumps(default)))
+        project.setdefault("linked_projects", [])
     return project
 
 
@@ -140,6 +165,14 @@ def update_project(project_id: str, changes: Dict[str, Any]) -> Optional[Dict[st
                 project[key] = changes[key]
         if "retrieval" in changes:
             project["retrieval"] = {**project["retrieval"], **changes["retrieval"]}
+        if "linked_projects" in changes:
+            links = list(dict.fromkeys(changes["linked_projects"]))
+            if project_id in links or any(get_project(i) is None for i in links):
+                raise ProjectError("Linked projects must be other existing projects.")
+            project["linked_projects"] = links
+        for key in PROJECT_SETTINGS:
+            if key in changes:
+                project[key] = changes[key]
         project["updated_at"] = now
         _write_json(_dir(project_id) / "project.json", project)
         return project
@@ -431,6 +464,17 @@ def read_lines(project_id: str, document_id: str, version: Optional[int], start_
             "truncated_lines": truncated}
 
 
+def set_collection(project_id: str, document_id: str, collection: str) -> Optional[Dict[str, Any]]:
+    """File a document under a named collection ("" = none). The document itself is untouched."""
+    with _lock:
+        meta = get_document(project_id, document_id)
+        if meta is None:
+            return None
+        meta["collection"] = collection
+        _write_json(_doc_dir(project_id, document_id) / "meta.json", meta)
+        return get_document(project_id, document_id)
+
+
 def delete_document(project_id: str, document_id: str) -> bool:
     with _lock:
         folder = _doc_dir(project_id, document_id)
@@ -445,6 +489,7 @@ def delete_document(project_id: str, document_id: str) -> bool:
 def list_entries(project_id: str) -> List[Dict[str, Any]]:
     """Entries with derived status: a recommendation is 'decided' or 'rejected' only by an owner entry based on it."""
     entries = _read_json(_dir(project_id) / "entries.json", [])
+    superseded = {e["supersedes"]: e["id"] for e in entries if e.get("supersedes")}
     followups: Dict[str, List[Dict[str, Any]]] = {}
     for e in entries:
         if e.get("based_on"):
@@ -458,8 +503,35 @@ def list_entries(project_id: str) -> List[Dict[str, Any]]:
                 status = "decided"
             elif f["author"] == "owner" and f["kind"] == "rejected" and status != "decided":
                 status = "rejected"
+        if e["id"] in superseded:
+            status = "superseded"
+            e["superseded_by"] = superseded[e["id"]]
+        elif e["kind"] in RESOLVABLE and e.get("resolved_at"):
+            status = "resolved"
         e["status"] = status
     return entries
+
+
+def decision_history(project_id: str, entry_id: str) -> List[Dict[str, Any]]:
+    """
+    How an entry came about and changed: everything linked to it by "based on"
+    or "supersedes", oldest first. Superseded entries are never removed.
+    """
+    entries = {e["id"]: e for e in list_entries(project_id)}
+    if entry_id not in entries:
+        return []
+    links: Dict[str, set] = {i: set() for i in entries}
+    for e in entries.values():
+        for other in (e.get("based_on"), e.get("supersedes")):
+            if other in entries:
+                links[e["id"]].add(other)
+                links[other].add(e["id"])
+    seen, queue = {entry_id}, [entry_id]
+    while queue:
+        for other in links[queue.pop()] - seen:
+            seen.add(other)
+            queue.append(other)
+    return [e for e in entries.values() if e["id"] in seen]  # stored order is chronological
 
 
 def get_entry(project_id: str, entry_id: str) -> Optional[Dict[str, Any]]:
@@ -467,7 +539,7 @@ def get_entry(project_id: str, entry_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _save_entries(project_id: str, entries: List[Dict[str, Any]]) -> None:
-    clean = [{k: v for k, v in e.items() if k not in ("status", "followed_by")} for e in entries]
+    clean = [{k: v for k, v in e.items() if k not in ("status", "followed_by", "superseded_by")} for e in entries]
     _write_json(_dir(project_id) / "entries.json", clean)
 
 
@@ -490,12 +562,24 @@ def add_entry(project_id: str, entry: Dict[str, Any]) -> Dict[str, Any]:
         raise ProjectError("Recommendations are captured from AI output; record your own decision instead.")
     if kind == "decision" and entry.get("owner_confirmed") is not True:
         raise ProjectError("A decision must be confirmed by the owner.")
+    if entry.get("decision_type") and (kind != "decision" or entry["decision_type"] not in DECISION_TYPES):
+        raise ProjectError("Only a decision can be final, conditional or delegated.")
+    if entry.get("decision_type") == "conditional" and not (entry.get("conditions") or "").strip():
+        raise ProjectError("Say what a conditional decision depends on.")
+    if entry.get("supersedes") and (author != "owner" or kind != "decision"):
+        raise ProjectError("Only a new owner decision can replace an earlier decision.")
     with _lock:
         if get_project(project_id) is None:
             raise ProjectError("Project not found")
         entries = _read_json(_dir(project_id) / "entries.json", [])
         if entry.get("based_on") and not any(e["id"] == entry["based_on"] for e in entries):
             raise ProjectError("The entry this is based on does not exist in this project.")
+        if entry.get("supersedes"):
+            old = next((e for e in entries if e["id"] == entry["supersedes"]), None)
+            if old is None or old["kind"] != "decision":
+                raise ProjectError("The decision being replaced does not exist in this project.")
+            if any(e.get("supersedes") == old["id"] for e in entries):
+                raise ProjectError("That decision was already replaced. Replace the newer one instead.")
         record = {"id": str(uuid.uuid4()), "created_at": _now(), **entry}
         entries.append(record)
         _save_entries(project_id, entries)
@@ -516,6 +600,21 @@ def update_entry(project_id: str, entry_id: str, changes: Dict[str, Any]) -> Opt
             entry["text"] = changes["text"]
         if "note" in changes:
             entry["note"] = changes["note"]
+        for field in DETAIL_FIELDS:
+            if field in changes and changes[field] != entry.get(field):
+                if entry["author"] != "owner":
+                    raise ProjectError("Only the note can be changed on an entry captured from AI output.")
+                if entry.get(field):
+                    entry.setdefault("history", []).append(
+                        {"field": field, "text": entry[field], "replaced_at": _now()})
+                entry[field] = changes[field]
+        if "resolved" in changes:
+            if entry["kind"] not in RESOLVABLE:
+                raise ProjectError("This kind of entry can't be marked resolved. Record a new decision instead.")
+            if changes["resolved"]:
+                entry.setdefault("resolved_at", _now())
+            else:
+                entry.pop("resolved_at", None)
         entry["updated_at"] = _now()
         _save_entries(project_id, entries)
         return get_entry(project_id, entry_id)
@@ -524,8 +623,8 @@ def update_entry(project_id: str, entry_id: str, changes: Dict[str, Any]) -> Opt
 def delete_entry(project_id: str, entry_id: str) -> bool:
     with _lock:
         entries = _read_json(_dir(project_id) / "entries.json", [])
-        if any(e.get("based_on") == entry_id for e in entries):
-            raise ProjectError("Other entries are based on this one. Delete those first.")
+        if any(entry_id in (e.get("based_on"), e.get("supersedes")) for e in entries):
+            raise ProjectError("Other entries are based on this one or replace it. Delete those first.")
         kept = [e for e in entries if e["id"] != entry_id]
         if len(kept) == len(entries):
             return False
@@ -548,6 +647,12 @@ def message_part_text(message: Dict[str, Any], part: Dict[str, Any]) -> Optional
     if kind == "stage3":
         s = message.get("stage3")
         return s and {"text": s["response"], "model": s["model"], "label": "Chairman synthesis"}
+    if kind == "research":
+        r = message.get("research")
+        return r and {"text": r["report"], "model": r["researcher"], "label": "Research report"}
+    if kind == "research_check":
+        r = (message.get("research") or {}).get("check") or {}
+        return {"text": r["response"], "model": r["model"], "label": "Research check"} if r.get("response") else None
     rounds = message.get("rounds") or []
     number = part.get("round")
     rnd = next((r for r in rounds if r.get("number") == number), None)

@@ -35,12 +35,14 @@ def get_conversation_path(conversation_id: str) -> str:
     return os.path.join(DATA_DIR, f"{conversation_id}.json")
 
 
-def create_conversation(conversation_id: str, project_id: Optional[str] = None) -> Dict[str, Any]:
+def create_conversation(conversation_id: str, project_id: Optional[str] = None, title: str = "New Conversation",
+                        consultation: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Create a new conversation.
 
     Args:
         conversation_id: Unique identifier for the conversation
+        consultation: The external assistant that asked, if any
 
     Returns:
         New conversation dict
@@ -50,9 +52,10 @@ def create_conversation(conversation_id: str, project_id: Optional[str] = None) 
     conversation = {
         "id": conversation_id,
         "created_at": datetime.utcnow().isoformat(),
-        "title": "New Conversation",
+        "title": title,
         "project_id": project_id,
-        "messages": []
+        "messages": [],
+        **({"consultation": consultation} if consultation else {}),
     }
 
     save_conversation(conversation)
@@ -123,6 +126,7 @@ def list_conversations() -> List[Dict[str, Any]]:
                 "title": data.get("title", "New Conversation"),
                 "message_count": len(data["messages"]),
                 "project_id": data.get("project_id"),
+                **({"consultation": data["consultation"]} if data.get("consultation") else {}),
             })
 
     # Sort by creation time, newest first
@@ -187,6 +191,31 @@ def add_assistant_message(
         })
 
         save_conversation(conversation)
+
+
+def delete_if_empty(conversation_id: str) -> None:
+    """Remove a conversation that never got a message (a consultation that was refused)."""
+    with _lock:
+        conversation = get_conversation(conversation_id)
+        if conversation is not None and not conversation["messages"]:
+            os.remove(get_conversation_path(conversation_id))
+
+
+def final_answer(message: Dict[str, Any]) -> str:
+    """The text that stands as the answer of a stored assistant message."""
+    for r in reversed(message.get("rounds") or []):
+        synthesis = r.get("synthesis") or {}
+        if synthesis.get("response") and not synthesis.get("error"):
+            return synthesis["response"]
+    stage3 = message.get("stage3") or {}
+    if stage3.get("response") and not stage3.get("error"):
+        return stage3["response"]
+    answers = message.get("stage1") or []
+    if len(answers) == 1:
+        return answers[0]["response"]
+    if answers:
+        return "\n\n".join(f"Answer {chr(65 + i)}:\n{r['response']}" for i, r in enumerate(answers))
+    return (message.get("research") or {}).get("report", "")
 
 
 def append_round(conversation_id: str, message_index: int, round_record: Dict[str, Any]):

@@ -74,12 +74,12 @@ def test_reasoning_raises_the_estimate(client):
     config = client.get("/api/settings").json()["configs"][0]
     client.put(f"/api/configs/{config['id']}", json={
         "name": config["name"], "council_models": config["council_models"],
-        "chairman_model": config["chairman_model"], "reasoning": {"anthropic/claude-opus-5.5": "medium"},
+        "chairman_model": config["chairman_model"], "reasoning": {"anthropic/claude-opus-5.6": "medium"},
     })
     with_reasoning = estimate(client, conv_id)["estimate"]
     assert with_reasoning["total_usd"] > base
     opus_s1 = next(i for i in with_reasoning["items"]
-                   if i["model"] == "anthropic/claude-opus-5.5" and i["stage"] == "stage1")
+                   if i["model"] == "anthropic/claude-opus-5.6" and i["stage"] == "stage1")
     assert opus_s1["max_output_tokens"] == 4096 + 8192
 
 
@@ -93,8 +93,8 @@ def test_estimate_is_an_upper_bound_of_counted_cost(client, provider):
 
 
 def test_variable_priced_model_blocks_paid_requests(client, provider):
-    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "google/gemini-4-argon"]
-                + [catalog_entry("google/gemini-4-argon", completion="-1")])
+    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "google/gemini-4-neon"]
+                + [catalog_entry("google/gemini-4-neon", completion="-1")])
     conv_id = new_conversation(client)
     assert estimate(client, conv_id)["blocked"]["code"] == "no_cost_bound"
     r = submit(client, conv_id)
@@ -219,8 +219,8 @@ def test_output_cap_setting_is_sent(client, provider):
 # ---- Recording actual costs ------------------------------------------------------
 
 def test_provider_reported_costs_recorded_by_model_stage_and_conversation(client, provider):
-    provider.costs = {"openai/gpt-6.3-astra": 0.01, "anthropic/claude-opus-5.5": 0.02,
-                      "google/gemini-4-argon": 0.005, TITLE_MODEL: 0.0001}
+    provider.costs = {"openai/gpt-6.3-astra": 0.01, "anthropic/claude-opus-5.6": 0.02,
+                      "google/gemini-4-neon": 0.005, TITLE_MODEL: 0.0001}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     cost_event = next(e for e in events if e["type"] == "cost")
@@ -258,37 +258,37 @@ def test_cost_computed_from_tokens_is_marked_estimated(client, provider):
 
 
 def test_missing_usage_is_counted_at_upper_bound(client, provider):
-    provider.behaviour["google/gemini-4-argon"] = "no_usage"
+    provider.behaviour["google/gemini-4-neon"] = "no_usage"
     conv_id = new_conversation(client)
     events_of(submit(client, conv_id))
     run = run_of(client, conv_id)
-    gem = [c for c in run["calls"] if c["model"] == "google/gemini-4-argon"]
+    gem = [c for c in run["calls"] if c["model"] == "google/gemini-4-neon"]
     assert all(c["category"] == "unconfirmed" and c["amount_usd"] == c["bound_usd"] for c in gem)
 
 
 # ---- Failures -----------------------------------------------------------------
 
 def test_failures_are_not_retried_and_are_counted_conservatively(client, provider):
-    provider.behaviour = {"anthropic/claude-opus-5.5": "http500", "google/gemini-4-argon": "timeout"}
+    provider.behaviour = {"anthropic/claude-opus-5.6": "http500", "google/gemini-4-neon": "timeout"}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     # Exactly one attempt per stage (original methodology asks every member
     # to rank in stage 2); nothing is retried
-    for model in ("anthropic/claude-opus-5.5", "google/gemini-4-argon"):
+    for model in ("anthropic/claude-opus-5.6", "google/gemini-4-neon"):
         reqs = provider.chat_requests(model)
         stage2 = [r for r in reqs if "FINAL RANKING" in r["messages"][-1]["content"]]
         assert len(reqs) == 2 and len(stage2) == 1
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
-    assert set(stage1["failed_models"]) == {"anthropic/claude-opus-5.5", "google/gemini-4-argon"}
+    assert set(stage1["failed_models"]) == {"anthropic/claude-opus-5.6", "google/gemini-4-neon"}
     run = run_of(client, conv_id)
     unknown = [c for c in run["calls"] if c["status"] == "unknown"]
-    assert {c["model"] for c in unknown} == {"anthropic/claude-opus-5.5", "google/gemini-4-argon"}
+    assert {c["model"] for c in unknown} == {"anthropic/claude-opus-5.6", "google/gemini-4-neon"}
     assert all(c["amount_usd"] == c["bound_usd"] > 0 for c in unknown)
     assert run["totals"]["unconfirmed"] == pytest.approx(sum(c["bound_usd"] for c in unknown))
 
 
 def test_rejected_request_counts_zero(client, provider):
-    provider.behaviour = {"anthropic/claude-opus-5.5": "http400"}
+    provider.behaviour = {"anthropic/claude-opus-5.6": "http400"}
     conv_id = new_conversation(client)
     events_of(submit(client, conv_id))
     run = run_of(client, conv_id)
@@ -307,11 +307,11 @@ def test_all_members_fail_skips_paid_stages_2_and_3(client, provider):
 
 
 def test_error_body_with_http_200_is_handled(client, provider):
-    provider.behaviour = {"google/gemini-4-argon": "error200"}
+    provider.behaviour = {"google/gemini-4-neon": "error200"}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
-    assert "google/gemini-4-argon" in stage1["failed_models"]
+    assert "google/gemini-4-neon" in stage1["failed_models"]
 
 
 def test_untracked_paid_call_is_refused(provider):

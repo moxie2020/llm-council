@@ -225,6 +225,8 @@ def test_default_perspectives_are_seeded(client):
     assert names == [
         "Corporate strategist", "Financial analyst", "Technical architect", "Legal and regulatory analyst",
         "Customer advocate", "Driver advocate", "Devil's advocate", "Security and abuse auditor",
+        "Chief of staff", "Vision and innovation advocate", "Business advocate", "Research analyst",
+        "Principal software architect", "Operations specialist", "Security and privacy advisor",
     ]
 
 

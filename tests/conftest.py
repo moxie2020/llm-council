@@ -13,6 +13,7 @@ os.environ["SESSION_SECRET"] = "test-secret"
 os.environ["OPENROUTER_API_KEY"] = "test-key"
 # Small free-space reserve so the suite runs on small CI disks
 os.environ["MIN_FREE_DISK_BYTES"] = str(1024 * 1024)
+os.environ["RESEARCH_CHECK_PAGES"] = "off"  # no test may open real web pages
 os.environ.pop("COUNCIL_MODELS", None)
 os.environ.pop("CHAIRMAN_MODEL", None)
 
@@ -32,7 +33,7 @@ from backend.config import SETTINGS_PATH, SPENDING_DB_PATH, TITLE_MODEL  # noqa:
 
 RealAsyncClient = httpx.AsyncClient
 
-PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.5", "google/gemini-4-argon"]
+PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.6", "google/gemini-4-neon"]
 
 
 def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015", request="0"):
@@ -168,7 +169,15 @@ def client(provider):
     _reset_state()
     c = TestClient(main.app)
     assert c.post("/login", data={"password": "test-password"}, follow_redirects=False).status_code == 303
+    # Most tests are about other things, so they run without reasoning, below
+    # the confirmation threshold. The shipped defaults are tested in test_intelligence.py.
+    use_plain_council()
     return c
+
+
+def use_plain_council():
+    config = settings_store.get_active_config()
+    settings_store.update_config(config["id"], {**config, "reasoning": {}})
 
 
 def new_conversation(client):

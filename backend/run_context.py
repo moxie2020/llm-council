@@ -9,14 +9,14 @@ from typing import Any, Optional
 
 current_run: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("current_run", default=None)
 
-# Project instructions + retrieved material for the run, added to every paid
+# Project instructions, retrieved material, earlier turns and research for the run, added to every paid
 # call except title generation. Set before the run's tracker is used so the
 # per-call cost bound (computed from the real messages) includes it.
 current_project_text: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "current_project_text", default=None
 )
 
-PROJECT_CONTEXT_HEADER = "=== PROJECT CONTEXT (from the owner's project workspace) ==="
+PROJECT_CONTEXT_HEADER = "=== PROJECT CONTEXT AND BACKGROUND (supplied by the application) ==="
 
 
 def with_project_context(messages, stage: str, text: Optional[str] = None):

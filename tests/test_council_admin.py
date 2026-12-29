@@ -92,15 +92,15 @@ def test_save_rejects_duplicates_and_stray_reasoning(client):
     assert dup.status_code == 422
     stray = client.post("/api/configs", json={
         "name": "S", "council_models": ["x-ai/grok-9"], "chairman_model": "x-ai/grok-9",
-        "reasoning": {"anthropic/claude-opus-5.5": "low"},
+        "reasoning": {"anthropic/claude-opus-5.6": "low"},
     })
     assert stray.status_code == 422
 
 
 def test_multiple_configs_save_activate_and_delete(client):
     created = client.post("/api/configs", json={
-        "name": "Lean", "council_models": ["x-ai/grok-9", "google/gemini-4-argon"],
-        "chairman_model": "anthropic/claude-opus-5.5", "reasoning": {"anthropic/claude-opus-5.5": "high"},
+        "name": "Lean", "council_models": ["x-ai/grok-9", "google/gemini-4-neon"],
+        "chairman_model": "anthropic/claude-opus-5.6", "reasoning": {"anthropic/claude-opus-5.6": "high"},
     })
     assert created.status_code == 200, created.text
     new_id = created.json()["config"]["id"]
@@ -142,7 +142,7 @@ def activate(client, **config):
 
 
 def test_run_uses_exactly_the_active_council_with_reasoning_and_caps(client, provider):
-    activate(client, name="Run", council_models=["anthropic/claude-opus-5.5", "google/gemini-4-argon"],
+    activate(client, name="Run", council_models=["anthropic/claude-opus-5.6", "google/gemini-4-neon"],
              chairman_model="openai/gpt-6.3-astra", reasoning={"openai/gpt-6.3-astra": "high"})
 
     conv_id = new_conversation(client)
@@ -152,12 +152,12 @@ def test_run_uses_exactly_the_active_council_with_reasoning_and_caps(client, pro
 
     council_calls = [r for r in provider.requests if "Title:" not in r["messages"][-1]["content"]]
     assert {r["model"] for r in council_calls} == {
-        "anthropic/claude-opus-5.5", "google/gemini-4-argon", "openai/gpt-6.3-astra"}
+        "anthropic/claude-opus-5.6", "google/gemini-4-neon", "openai/gpt-6.3-astra"}
     chair = provider.chat_requests("openai/gpt-6.3-astra")
     assert len(chair) == 1
     assert chair[0]["reasoning"] == {"effort": "high"}
-    assert chair[0]["max_tokens"] == 4096 + 16384  # stage-3 cap + high reasoning allowance
-    member = provider.chat_requests("google/gemini-4-argon")
+    assert chair[0]["max_tokens"] == 4096 + 12288  # stage-3 cap + high reasoning allowance
+    member = provider.chat_requests("google/gemini-4-neon")
     assert all("reasoning" not in r for r in member)
     assert sorted(r["max_tokens"] for r in member) == [2048, 4096]  # stage 2, stage 1
     # Every request carries an output cap and asks for usage accounting
@@ -172,28 +172,28 @@ def test_run_uses_exactly_the_active_council_with_reasoning_and_caps(client, pro
 
 
 def test_run_refuses_when_a_model_is_unavailable(client, provider):
-    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "anthropic/claude-opus-5.5"])
+    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "anthropic/claude-opus-5.6"])
     conv_id = new_conversation(client)
     r = submit(client, conv_id)
     assert r.status_code == 409
     detail = r.json()["detail"]
     assert detail["code"] == "model_unavailable"
-    assert "anthropic/claude-opus-5.5" in detail["message"] and "No substitute" in detail["message"]
+    assert "anthropic/claude-opus-5.6" in detail["message"] and "No substitute" in detail["message"]
     assert provider.requests == []
     conv = client.get(f"/api/conversations/{conv_id}").json()
     assert conv["messages"] == [] and conv["costs"] == []
 
 
 def test_failed_member_is_reported_not_replaced(client, provider):
-    activate(client, name="Flaky", council_models=["fail/broken", "google/gemini-4-argon"],
-             chairman_model="google/gemini-4-argon")
+    activate(client, name="Flaky", council_models=["fail/broken", "google/gemini-4-neon"],
+             chairman_model="google/gemini-4-neon")
     provider.behaviour["fail/broken"] = "http500"
     events = events_of(submit(client, new_conversation(client)))
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
     assert stage1["failed_models"] == ["fail/broken"]
-    assert [r["model"] for r in stage1["data"]] == ["google/gemini-4-argon"]
+    assert [r["model"] for r in stage1["data"]] == ["google/gemini-4-neon"]
     council_models = {r["model"] for r in provider.requests if "Title:" not in r["messages"][-1]["content"]}
-    assert council_models == {"fail/broken", "google/gemini-4-argon"}
+    assert council_models == {"fail/broken", "google/gemini-4-neon"}
 
 
 def test_run_blocked_when_price_list_unreachable(client, provider):

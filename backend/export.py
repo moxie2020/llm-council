@@ -14,7 +14,8 @@ from typing import Any, Dict, Iterator, List, Optional, TextIO
 from . import projects, storage
 
 EXPORT_FORMAT_VERSION = 1
-MODE_LABELS = {"single": "Single model", "comparison": "Comparison", "council": "Full council", "extended": "Extended council"}
+MODE_LABELS = {"single": "Single model", "comparison": "Comparison", "council": "Full council", "extended": "Extended council",
+               "brainstorm": "Brainstorm", "research": "Research"}
 
 
 def _now() -> str:
@@ -57,6 +58,16 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
             for s in m["context"]["sources"]:
                 lines.append(f"- [{s['label']}] {s['class']} — {s['title']}: {s['reference']}")
         lines.append("")
+        report = m.get("research")
+        if report:
+            lines += [f"### Web research — {report['researcher']} ({report['created_at'][:10]})", "", report["report"], ""]
+            for s in report["sources"]:
+                lines.append(f"- {s['url']} ({s.get('status', 'not_checked')}, "
+                             f"{'returned by the search' if s['from_search'] else 'not returned by the search'})")
+            lines += ["", *(f"> Source check: {n}" for n in report.get("notes") or []), ""]
+            check = report.get("check") or {}
+            if check.get("response"):
+                lines += [f"### Independent research check — {check['model']}", "", check["response"], ""]
         for r in m.get("stage1") or []:
             persp = r.get("perspective") or {}
             who = r["model"] + (f" (perspective: {persp.get('name')})" if persp.get("name") else "")
