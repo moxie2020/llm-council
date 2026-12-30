@@ -4,7 +4,7 @@ import random
 
 import pytest
 
-from backend import council, voting
+from backend import council, performance, voting
 from conftest import PREFERRED, ballot, events_of, new_conversation, new_key
 
 A, B, C = PREFERRED
@@ -203,3 +203,22 @@ def test_an_order_decided_by_single_judges_is_not_presented_as_a_consensus():
     results = answers(*four)
     more = voting.tally(results, evaluate(results, four, lambda e, m: m), four)
     assert more["sufficient"] and more["judges_per_pair"] == 2 and more["caution"] is None
+
+
+def test_judging_habits_are_measured_from_stored_ballots(monkeypatch):
+    def vote(first, second, winner, status="valid"):
+        """A ballot that showed `first` before `second`."""
+        loser = second if winner == first else first
+        return {"status": status, "codes": {"P-1": first, "P-2": second}, "tiers": [[winner], [loser]]}
+    long_short = [{"label": "X", "response": "x" * 500}, {"label": "Y", "response": "y" * 100}]
+    alike = [{"label": "X", "response": "x" * 105}, {"label": "Y", "response": "y" * 100}]
+    counts = {"order": [0, 0], "length": [0, 0]}
+    performance._count_habits({"stage1": long_short, "stage2": [vote("X", "Y", "X"), vote("Y", "X", "X"), vote("Y", "X", "Y"),
+                                                                vote("X", "Y", "X", status="invalid")]}, counts)
+    performance._count_habits({"stage1": alike, "stage2": [vote("X", "Y", "X")]}, counts)
+    performance._count_habits({"stage1": alike, "stage2": [{**vote("X", "Y", "X"), "tiers": [["X", "Y"]]}]}, counts)  # a tie says nothing
+    assert counts == {"order": [3, 4], "length": [2, 3]}
+    assert "Too few" in performance._habits(counts)["note"]
+    assert "influenced by the order" in performance._habits({"order": [70, 100], "length": [50, 100]})["note"]
+    assert "longer answers" in performance._habits({"order": [50, 100], "length": [80, 100]})["note"]
+    assert "Neither" in performance._habits({"order": [52, 100], "length": [55, 100]})["note"]

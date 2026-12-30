@@ -219,5 +219,5 @@ async def rate(conversation_id: str, index: int, body: RatingIn):
 
 
 @router.get("/performance")
-async def model_performance():
+def model_performance():  # not async: it reads every conversation, so it runs beside other requests
     return performance.report()
