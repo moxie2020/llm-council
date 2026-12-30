@@ -246,7 +246,7 @@ def test_project_context_is_sent_labelled_and_recorded(client, provider):
     # Same question outside any project costs less: the context is in the estimate
     plain = client.post("/api/conversations", json={}).json()["id"]
     est_plain = client.post(f"/api/conversations/{plain}/estimate", json={"content": "How should the night routing pilot run?"}).json()
-    assert est["estimate"]["total_usd"] > est_plain["estimate"]["total_usd"]
+    assert est["estimate"]["required_usd"] > est_plain["estimate"]["required_usd"]
     title_items = [i for i in est["estimate"]["items"] if i["stage"] == "title"]
     plain_title = [i for i in est_plain["estimate"]["items"] if i["stage"] == "title"]
     assert title_items[0]["input_tokens"] == plain_title[0]["input_tokens"]

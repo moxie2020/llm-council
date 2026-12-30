@@ -31,9 +31,6 @@ COUNCIL_MODELS = _env_list("COUNCIL_MODELS", [
     "google/gemini-4-neon",
 ])
 
-# The council this app shipped with before; used only to recognise an
-# installation that could be offered the updated council (never auto-switched).
-
 # Chairman model - synthesizes final response
 CHAIRMAN_MODEL = os.getenv("CHAIRMAN_MODEL", "").strip() or "openai/gpt-6.3-astra"
 
@@ -75,12 +72,28 @@ def seat_members(models: list[str]) -> list[str]:
 # Cheap, fast model used to title conversations
 TITLE_MODEL = os.getenv("TITLE_MODEL", "").strip() or "google/gemini-2.5-flash"
 
+# Model that passes a search query to the web search tool when a council member
+# looks something up. It writes nothing anyone reads: the results themselves go
+# to the member. Its price is part of every estimate.
+SEARCH_MODEL = os.getenv("SEARCH_MODEL", "").strip() or TITLE_MODEL
+
 # OpenRouter API endpoints
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 # Read-only balance endpoints (never used to purchase anything)
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+# Read-only record of one request, used to settle calls whose outcome was unknown
+OPENROUTER_GENERATION_URL = "https://openrouter.ai/api/v1/generation"
+
+# "deny" sends requests only to providers that say they don't keep or train on
+# prompts; a model without such a provider then refuses to run. Empty: the
+# privacy settings of the OpenRouter account decide.
+OPENROUTER_DATA_COLLECTION = os.getenv("OPENROUTER_DATA_COLLECTION", "").strip().lower()
+
+# Tell OpenRouter not to use a provider that charges more than the price list
+# the estimate was made with. Only turn off if it refuses requests for that reason.
+OPENROUTER_PRICE_CEILING = os.getenv("OPENROUTER_PRICE_CEILING", "true").strip().lower() not in ("0", "false", "no", "off")
 
 # How long the model catalog is cached, in seconds
 MODEL_CATALOG_TTL = int(os.getenv("MODEL_CATALOG_TTL", "900"))

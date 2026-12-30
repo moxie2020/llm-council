@@ -11,7 +11,7 @@ import re
 import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple, Union
 from xml.etree import ElementTree
 
 MAX_SOURCE_BYTES = 40 * 1024 * 1024
@@ -26,13 +26,13 @@ class Unreadable(ValueError):
     """No text could be taken from the file; the original is still stored."""
 
 
-def _pdf(path: Path) -> Tuple[Iterator[str], Dict[str, Any]]:
+def _pdf(path: Union[Path, io.BytesIO], max_pages: int = MAX_PAGES, max_seconds: float = MAX_SECONDS) -> Tuple[Iterator[str], Dict[str, Any]]:
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
 
     info: Dict[str, Any] = {"method": "text layer of the PDF"}
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(path if isinstance(path, io.BytesIO) else str(path))
         if reader.is_encrypted and not reader.decrypt(""):
             raise Unreadable("The PDF is password-protected.")
         count = len(reader.pages)
@@ -43,7 +43,7 @@ def _pdf(path: Path) -> Tuple[Iterator[str], Dict[str, Any]]:
     def lines():
         started = time.monotonic()
         for number in range(1, count + 1):
-            if number > MAX_PAGES or time.monotonic() - started > MAX_SECONDS:
+            if number > max_pages or time.monotonic() - started > max_seconds:
                 info["unread_pages"] += range(number, count + 1)
                 info["note"] = f"Reading stopped before page {number}: the file is too large or complex."
                 return
@@ -57,6 +57,15 @@ def _pdf(path: Path) -> Tuple[Iterator[str], Dict[str, Any]]:
             yield text or "(no readable text on this page)"
             yield ""
     return lines(), info
+
+
+def pdf_text(data: bytes) -> str:
+    """Text of a PDF found on the web, or "" if it holds none. Raises Unreadable."""
+    lines, info = _pdf(io.BytesIO(data), max_pages=200, max_seconds=20)
+    text = "\n".join(lines)
+    if info.get("note"):
+        text += f"\n[{info['note']}]"
+    return text if len(info["unread_pages"]) < info["pages"] else ""
 
 
 def _part(archive: zipfile.ZipFile, name: str) -> io.BytesIO:

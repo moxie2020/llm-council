@@ -89,26 +89,38 @@ BRAINSTORM_RULES = """You are one contributor to a brainstorm. Work independentl
 - Originality comes first: produce many different ideas, including unusual ones. Go past the obvious first answers.
 - Do not criticise, rank or rule out ideas, and do not hold one back because it may be impractical. Feasibility comes later.
 - Vary the approach: change the customer, the business model, the technology, the timescale, or reverse an assumption.
-- Give each idea a short name and two or three sentences. Mark anything that relies on a fact you have not verified.
+- Give each idea a short name and enough detail to picture it. Mark anything that relies on a fact you have not verified.
 - Do not invent facts, sources or quotes to support an idea.
 - Do not say which AI model, product or company you are: contributions are anonymous."""
 
-MEMBER_RULES = """You are one member of an advisory council. Answer the question independently and on its merits.
-- Do not fabricate facts, figures, quotes, sources or citations. Only name a source if you are confident it exists, and say when a claim needs verification.
-- State the key assumptions your answer depends on.
-- The final decision belongs to the human owner; give advice, not orders.
-- Do not say which AI model, product or company you are, or which role you were given: the council's deliberation is anonymous.
-- Never claim to have reviewed a whole repository, archive or document when you saw only parts of it. Say what you did not see."""
+# The same for everyone who answers: only what a capable model could not know, or must not get wrong
+_HONESTY = """- Do not fabricate facts, figures, quotes, sources or citations. Make clear what is well established, what is your own judgement and what still needs checking.
+- State the assumptions your answer depends on.
+- Never claim to have reviewed a whole repository, archive or document when you saw only parts of it. Say what you did not see.
+- Do not say which AI model, product or company you are, or which role you were given: answers are kept anonymous so that they are judged on their merits.
+- The final decision belongs to the human owner; give advice, not orders."""
 
-# Similar shape for every proposal, so that evaluators compare substance rather than presentation
+MEMBER_RULES = f"""You are one member of an advisory council. Several strong models answer the owner's question separately; the answers are then compared anonymously, and the best parts of each are combined. Your own independent thinking is what the council needs: go as deep as the question deserves, and say what others may miss, even if it is unusual or unwelcome.
+{_HONESTY}"""
+
+COMPARISON_RULES = f"""Several strong models answer the owner's question separately, and the owner reads the answers side by side. Give your own best answer, as deep as the question deserves, including what others may miss.
+{_HONESTY}"""
+
+SINGLE_RULES = f"""You are the owner's adviser. Give your best answer, as deep as the question deserves, and lead with what matters most to the decision.
+{_HONESTY}"""
+
+# Enough common ground for reviewers to compare substance; structure and length stay the member's choice
 PROPOSAL_FORM = """
-Unless the question is trivial, use these headings so that proposals can be compared fairly, and leave out any that don't apply:
-## Proposal
-## Key components
-(each idea that could stand on its own, one bullet each)
-## Evidence and reasoning
-## Assumptions and risks
-## What would change this view"""
+If the question calls for a proposal, reviewers will look for: the proposal itself, its key components (each idea that could stand on its own), the evidence and reasoning, the assumptions and risks, and what would change your view. Headings for these make answers easier to compare; add, merge or leave out whatever the question requires."""
+
+# How a model says that more investigation is worth paying for. Shown to the owner with its price, never run by itself.
+FURTHER = """If more investigation would probably change the recommendation or settle an important disagreement, add this block at the very end. Leave it out if the answer is good enough for the decision; do not propose it out of caution.
+
+FURTHER INVESTIGATION
+QUESTION: what to find out, as a question that can stand on its own
+VALUE: what it would settle, and how it could change the recommendation
+SOURCES: web, project material, or both
+RESOURCES: economy (a quick look), balanced (ordinary research), deep (extensive research and deliberation) or exceptional"""
 
 
 def perspective_text(perspective: Optional[Dict[str, Any]]) -> str:
@@ -118,19 +130,19 @@ def perspective_text(perspective: Optional[Dict[str, Any]]) -> str:
             "Stay within this perspective, but be honest when the evidence cuts against it.")
 
 
-def member_system_message(perspective: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    return {"role": "system", "content": MEMBER_RULES + perspective_text(perspective)}
+def member_system_message(perspective: Optional[Dict[str, Any]], rules: str = MEMBER_RULES) -> Dict[str, str]:
+    return {"role": "system", "content": rules + perspective_text(perspective)}
 
 
 def stage1_messages(user_query: str, perspective: Optional[Dict[str, Any]] = None,
                     mode: str = "council") -> List[Dict[str, str]]:
     """Messages for an independent answer: the question only, never other answers."""
-    if mode == "brainstorm":
-        return [{"role": "system", "content": BRAINSTORM_RULES + perspective_text(perspective)},
-                {"role": "user", "content": user_query}]
-    system = member_system_message(perspective)
+    system = member_system_message(perspective, {
+        "brainstorm": BRAINSTORM_RULES, "comparison": COMPARISON_RULES, "single": SINGLE_RULES}.get(mode, MEMBER_RULES))
     if mode in ("council", "extended"):
         system["content"] += "\n" + PROPOSAL_FORM
+    elif mode == "single":
+        system["content"] += "\n\n" + FURTHER
     return [system, {"role": "user", "content": user_query}]
 
 
@@ -154,9 +166,9 @@ def build_ranking_prompt(user_query: str, stage1_results: List[Dict[str, Any]], 
 === YOUR OWN PROPOSAL (for self-review only; it is not on the ballot) ===
 {own["response"]}""" if own else ""
     self_task = """
-5. Under SELF-REVIEW, criticise your own proposal honestly: its weakest point, and anything another proposal does better. This is not a vote.""" if own else ""
+If seeing the other proposals changes how you see your own, say how under SELF-REVIEW; it is not a vote. Otherwise leave that section out.""" if own else ""
     self_form = """SELF-REVIEW
-Two to four sentences on your own proposal.
+(only if you have something to say about your own proposal)
 
 """ if own else ""
     ranking = "\n".join(f"{i}. {c}" for i, c in enumerate(codes, 1))
@@ -169,24 +181,22 @@ The proposals are in random order under random codes. A code or a position means
 {proposals}{self_part}
 
 === YOUR TASK ===
-1. Review each proposal briefly: what is right, what is wrong, and which claims, figures or citations look unsupported or invented. Agreement between proposals is not evidence that they are right.
-2. Score each proposal from 1 (poor) to 5 (excellent) on: {', '.join(criteria)}.
-3. Judge the components, not only the whole. List the ideas worth attention, including any strong idea in an otherwise weak proposal. Rate each idea from 1 to 5, and say whether it should be combined (and with which proposal), conflicts with another, stands alone, or should be dropped.
-4. Rank the proposals from best to worst. If two are truly equal, put them on one line joined by "=". If you can't judge them, write ABSTAIN and the reason instead of a ranking.{self_task}
+Your review tells the chairman and the owner what to trust, what to combine and what to drop. For each proposal, say what is right, what is wrong or missing, and which claims, figures or citations look unsupported or invented. Agreement between proposals is not evidence that they are right; they may share a blind spot.
+Judge the ideas as well as the whole: a weak proposal can contain the best idea, and an unusual one deserves a fair hearing.{self_task}
 
-Keep the review under about 650 words in total, then finish with exactly this form:
+Finish with exactly this form, because a program reads it:
 
 {self_form}SCORES
 {codes[0]} | {' | '.join(f'{c} 3' for c in criteria)}
-(one line per proposal, with your own scores)
+(one line per proposal, with your own scores from 1 = poor to 5 = excellent)
 
 COMPONENTS
 {codes[0]} | short name of the idea | 4 | combine with {codes[-1]} | one-line reason
-(third column: your 1 to 5 rating; fourth: "combine with CODE", "conflicts with CODE", "standalone" or "drop")
+(one line per idea worth attention. Third column: your rating from 1 to 5. Fourth: "combine with CODE", "conflicts with CODE", "standalone" or "drop")
 
 FINAL RANKING
 {ranking}
-(replace this example order with yours, best first; every code exactly once; nothing after the last line)"""
+(replace this example with your order, best first, every code exactly once. Put proposals that are truly equal on one line, joined by "=". If you can't judge them, write ABSTAIN and the reason instead. Nothing after the last line.)"""
 
 
 # Model identities are withheld from every deliberation prompt (stage 2, the
@@ -220,6 +230,8 @@ def _votes_block(votes: Dict[str, Any]) -> str:
         lines += [f"- {r['label']}: preferred in {r['score']:.0%} of head-to-head comparisons" for r in votes["ranking"]]
     else:
         lines.append(f"- No valid ranking. {votes['reason']} Do not present any proposal as preferred by the council.")
+    if votes.get("caution"):
+        lines.append(f"- Caution: {votes['caution']}")
     return "\n".join(lines)
 
 
@@ -239,8 +251,7 @@ def _sections_spec(sections=None) -> str:
 
 
 CHAIRMAN_RULES = """Rules:
-- Consensus is not proof. Models can share training data and blind spots, so agreement is weak evidence. Judge claims by their reasoning and support, not by how many members hold them.
-- Peer rankings are the members' opinions, not measurements of correctness.
+- Consensus is not proof. Models can share training data and blind spots, so agreement is weak evidence. Judge claims by their reasoning and support, not by how many members hold them. Peer rankings are opinions, not measurements of correctness.
 - Never fabricate evidence, data, sources or citations. Use only what is in the material below and well-established knowledge. If a member cites a source, report it as "cited by Response X, not verified".
 - Preserve dissent. Present minority and low-ranked positions fairly and in their strongest form. Do not omit, soften or misrepresent a disagreement because most members took the other side.
 - A low rank does not make an idea wrong. Judge components on their own merit and use the best ones wherever they came from.
@@ -284,9 +295,11 @@ STAGE 2 - Peer Evaluations and Rankings:
 
 {CHAIRMAN_RULES}
 
-Structure your answer with exactly these Markdown headings, in this order, and fill every one (write "None identified." only if a section is genuinely empty):
+Use these Markdown headings, in this order. Give each the room it deserves: one line is enough where there is little to say, and the combined proposal should be complete enough to act on.
 
 {_sections_spec()}
+{FURTHER}
+
 Now write the synthesis:"""
 
 
@@ -322,10 +335,28 @@ Rules:
 - Never fabricate facts, sources or evidence.
 - The owner decides what to pursue.
 
-Structure your answer with exactly these Markdown headings, in this order:
+Use these Markdown headings, in this order:
 
 {_sections_spec(BRAINSTORM_SECTIONS)}
 Now organise the ideas:"""
+
+
+_FURTHER = re.compile(r"^\W*FURTHER INVESTIGATION\W*$", re.M)
+
+
+def parse_further(text: str) -> Optional[Dict[str, Any]]:
+    """The recommendation to investigate further, if the answer ends with one: {question, value, web, project, resources, start}."""
+    found = list(_FURTHER.finditer(text or ""))
+    if not found:
+        return None
+    fields = {m[1].lower(): " ".join(m[2].split()) for m in re.finditer(
+        r"^\W*(QUESTION|VALUE|SOURCES|RESOURCES)\W*:\W*(.*?)(?=^\W*(?:QUESTION|VALUE|SOURCES|RESOURCES)\W*:|\Z)", text[found[-1].end():], re.M | re.S)}
+    if len(fields.get("question", "")) < 10:
+        return None
+    sources, wanted = fields.get("sources", "").lower(), re.search(r"\b(economy|balanced|deep|exceptional)\b", fields.get("resources", "").lower())
+    both = "both" in sources
+    return {"question": fields["question"][:2000], "value": fields.get("value", "")[:1000], "web": both or "web" in sources,
+            "project": both or "project" in sources, "resources": wanted[1] if wanted else None, "start": found[-1].start()}
 
 
 def missing_sections(text: str, sections=None) -> List[str]:
@@ -437,7 +468,7 @@ Rules:
 - Never fabricate facts, sources or citations, and mark what needs verification.
 - You advise; the owner decides.
 
-Use exactly these Markdown headings, in this order:
+Use these Markdown headings, in this order; one line is enough where there is little to say:
 
 {_sections_spec(CHALLENGE_SECTIONS)}"""
 
@@ -474,12 +505,11 @@ async def _query_each(
     messages_for: Dict[str, List[Dict[str, str]]],
     reasoning: Optional[Dict[str, Dict[str, Any]]],
     stage: str,
-    searches: int = 0,
 ) -> Dict[str, Optional[Dict[str, Any]]]:
     """Query several models in parallel, each with its own messages."""
     reasoning = reasoning or {}
     responses = await asyncio.gather(*[
-        query_model(m, messages_for[m], reasoning=reasoning.get(m), stage=stage, searches=searches) for m in models
+        query_model(m, messages_for[m], reasoning=reasoning.get(m), stage=stage) for m in models
     ])
     return dict(zip(models, responses))
 
@@ -490,7 +520,6 @@ async def stage1_collect_responses(
     reasoning: Optional[Dict[str, Dict[str, Any]]] = None,
     perspectives: Optional[Dict[str, Dict[str, Any]]] = None,
     mode: str = "council",
-    searches: int = 0,
     investigate=None,
     done: Optional[Dict[str, Dict[str, Any]]] = None,
     on_result=lambda _r: None,
@@ -506,8 +535,8 @@ async def stage1_collect_responses(
 
     Returns:
         List of dicts with 'model', 'response' and, if assigned, 'perspective';
-        'sources' if it searched the web; 'truncated' if cut off at the cap;
-        'investigation' if it gathered evidence
+        'truncated' if cut off at the output limit; 'investigation' if it gathered
+        evidence; 'further' if it recommends more (single mode)
     """
     models = council_models or COUNCIL_MODELS
     perspectives, reasoning, results = perspectives or {}, reasoning or {}, dict(done or {})
@@ -517,14 +546,15 @@ async def stage1_collect_responses(
         if investigate:
             response = await investigate(model, messages, reasoning.get(model))
         else:
-            response = await query_model(model, messages, reasoning=reasoning.get(model), stage="stage1", searches=searches)
+            response = await query_model(model, messages, reasoning=reasoning.get(model), stage="stage1")
         if response is None:  # Only include successful responses
             return
         result = {"model": model, "response": response.get("content", "")}
         if perspectives.get(model):
             result["perspective"] = perspectives[model]
-        if searches:
-            result["sources"] = response.get("citations") or []
+        further = parse_further(result["response"]) if mode == "single" else None
+        if further:
+            result["further"] = further
         if response.get("truncated"):
             result["truncated"] = True
         if response.get("investigation"):
@@ -588,6 +618,9 @@ async def _chairman(prompt: str, chairman: str, reasoning, stage: str, sections=
     result = {"model": chairman, "response": text, "missing_sections": missing_sections(text, sections)}
     if response.get("truncated"):
         result["truncated"] = True
+    further = parse_further(text)
+    if further:
+        result["further"] = further
     return result
 
 
@@ -604,8 +637,9 @@ async def stage3_synthesize_final(
     Stage 3: Chairman writes the structured synthesis.
 
     Returns:
-        Dict with 'model', 'response' and 'missing_sections' (required
-        headings the chairman left out; reported, never retried)
+        Dict with 'model', 'response', 'missing_sections' (required headings the
+        chairman left out; reported, never retried) and, if the chairman
+        recommends more investigation, 'further'
     """
     if mode == "brainstorm":
         return await _chairman(build_brainstorm_prompt(user_query, stage1_results), chairman_model or CHAIRMAN_MODEL,

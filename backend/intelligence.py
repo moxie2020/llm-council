@@ -147,17 +147,27 @@ _SIGNALS = {
     "uncertainty": [
         r"\bshould (we|i)\b", r"\bwhat if\b", r"\brisk", r"\buncertain", r"\bforecast", r"\bpredict", r"\blikely\b",
         r"\bfuture\b", r"\bassum", r"\bviab", r"\bfeasib", r"\bbest (way|option|approach)\b", r"\bworth\b",
+        r"\bif (we|i)('re| are| am)? wrong\b", r"\bis it (legal|safe|wise|realistic|possible)\b", r"\b(un|not )(clear|sure)\b", r"\bconsequence",
     ],
     "financial": [
-        r"[$£€]\s?\d", r"\b\d+(\.\d+)?\s?(k|m|bn|million|billion)\b", r"\binvest", r"\bbudget", r"\bpric(e|ing)\b",
-        r"\brevenue", r"\bprofit", r"\bmargin", r"\bfund(ing|rais)", r"\bloan\b", r"\bcash ?flow", r"\bpay(roll|out)?\b",
+        r"[$£€]\s?\d", r"\b\d+(\.\d+)?\s?(k|m|bn|million|billion)\b", r"\binvest", r"\bbudget", r"\bpric(e|es|ed|ing)\b", r"\bcosts?\b",
+        r"\brevenue", r"\bprofit", r"\bmargin", r"\bfund(ing|rais)", r"\b(loan|debt|equity|valuation)\b", r"\bcash ?flow",
+        r"\bpay(roll|out)?\b|\bwages?\b|\bsalar",
     ],
     "strategic": [
-        r"\bstrateg", r"\bcompetit", r"\bexpan(d|sion)", r"\bacqui(re|sition)", r"\bpartner", r"\blaunch",
-        r"\bbusiness model", r"\bregulat", r"\blegal", r"\blicen[cs]", r"\blawsuit", r"\bhire\b|\bhiring\b",
-        r"\blong[- ]term", r"\bmarket\b", r"\bfranchis",
+        r"\bstrateg", r"\bcompetit", r"\bexpan(d|sion)", r"\bacqui(re|ring|sition)", r"\bpartner", r"\blaunch",
+        r"\bbusiness model", r"\bhire\b|\bhiring\b|\blay ?offs?\b", r"\blong[- ]term", r"\bmarkets?\b", r"\bfranchis",
+        r"\bmerg(e|er|ing)\b", r"\b(sell|close|shut down) (the|our|my) (company|business)\b",
+    ],
+    "legal": [
+        r"\b(il)?legal", r"\blaws?\b(?! of)|\b(un)?lawful", r"\bregulat", r"\blicen[cs]", r"\bcomplian", r"\bliab", r"\bcontract",
+        r"\blawsuit|\bsued?\b|\blitigat", r"\bpermits?\b", r"\btax(es|ation)?\b", r"\binsur", r"\bpenalt|\bfine[ds]\b", r"\b(mis)?classif",
+        r"\bsafety\b", r"\bprivacy\b|\bgdpr\b|\bccpa\b", r"\bpatent|\btrademark|\bintellectual property\b",
     ],
 }
+# One of these alone makes a decision hard to undo, however briefly it is asked
+_MAJOR = re.compile(r"\b(acqui(re|ring|sition)|merg(e|er|ing)|(sell|close|shut down) (the|our|my) (company|business)|bankrupt\w*|lawsuit|sued?"
+                    r"|misclassif\w*|lay ?offs?|raise (money|funding|capital))\b")
 
 
 def assess(question: str) -> Dict[str, int]:
@@ -173,16 +183,22 @@ def assess(question: str) -> Dict[str, int]:
         scores["complexity"] = min(3, scores["complexity"] + 1)
     if words > 250:
         scores["complexity"] = 3
+    if _MAJOR.search(text):
+        scores["strategic"] = 3
     return scores
+
+
+def stakes(scores: Dict[str, int]) -> int:
+    """How much hangs on the answer, 0-9."""
+    return scores["financial"] + scores["strategic"] + scores["legal"]
 
 
 def suggest_profile(scores: Dict[str, int]) -> Tuple[str, str]:
     """(profile, one-sentence reason) for an assessed question."""
     total = sum(scores.values())
-    stakes = scores["financial"] + scores["strategic"]
     raised = [name for name, v in scores.items() if v]
     why = f"signals: {', '.join(raised)}" if raised else "a simple question with no sign of high stakes"
-    if total >= 8 and stakes >= 4:
+    if total >= 8 and stakes(scores) >= 4:
         return "maximum", f"Demanding and high-stakes ({why})."
     if total >= 4:
         return "high", f"Complex or consequential ({why})."

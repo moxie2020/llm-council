@@ -184,8 +184,8 @@ async def download_packet(packet_id: str):
 # --- Interrupted runs --------------------------------------------------------------------------------
 
 @router.post("/conversations/{conversation_id}/resume/estimate")
-async def estimate_resume(conversation_id: str):
-    return await runs.estimate_resume(conversation_id)
+async def estimate_resume(conversation_id: str, body: Optional[runs.ExceptionRequest] = None):
+    return await runs.estimate_resume(conversation_id, body)
 
 
 @router.post("/conversations/{conversation_id}/resume")

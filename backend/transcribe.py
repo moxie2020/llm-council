@@ -83,7 +83,7 @@ async def run(project_id: str, document_id: str, idempotency_key: str, approved_
                 "model": p["model"], "pages_read": [n for n, _ in replies], "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             await asyncio.to_thread(knowledge.index_document, project_id, document_id)
             return {"pages_read": [n for n, _ in replies]}
-        return await runs._tracked(run_id, p["estimate"]["total_usd"], p["efforts"], emit, body)
+        return await runs._tracked(run_id, p["estimate"], p["efforts"], emit, body)
 
     result = await asyncio.shield(runs._launch(run_id, job)["task"])
     return {"pages_read": result.get("pages_read", []), "unsupported_pages": p["unsupported_pages"], "cost": result["metadata"]["cost"],

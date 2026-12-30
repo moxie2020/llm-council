@@ -22,7 +22,7 @@ def _no_tokens():
 
 def make(client, allowance=True, **more):
     if allowance:
-        set_limits(client, autonomous_daily_usd=3, autonomous_monthly_usd=10)
+        set_limits(client, autonomous_per_assignment_usd=2, autonomous_daily_usd=3, autonomous_monthly_usd=10)
     return client.post("/api/agents", json={"name": "Coder", **FULL, **more}).json()
 
 
@@ -125,7 +125,7 @@ def test_paid_consultations_are_off_until_the_owner_sets_an_allowance(client, pr
 
 
 @pytest.mark.parametrize("change,words", [
-    ({"per_request_usd": 0.001}, "per consultation"), ({"daily_usd": 0.001}, "This assistant's daily"),
+    ({"per_request_usd": 0.001}, "limit for one consultation"), ({"daily_usd": 0.001}, "This assistant's daily"),
     ({"monthly_usd": 0.001}, "This assistant's monthly")])
 def test_each_token_budget_is_enforced(client, provider, change, words):
     a = make(client, **change)
@@ -138,7 +138,7 @@ def test_shared_allowance_and_owner_approval_gate(client, provider):
     set_limits(client, autonomous_daily_usd=0.001)
     assert "all external assistants" in call(a["token"], "ask_model", question="Is this fine?")
     set_limits(client, autonomous_daily_usd=3, confirm_threshold_usd=0.01)
-    assert "owner's approval" in call(a["token"], "convene_council", question="Is this fine?")
+    assert "the owner must approve" in call(a["token"], "convene_council", question="Is this fine?")
     assert provider.requests == []
 
 
@@ -220,7 +220,7 @@ def test_current_protocol(client):
 def test_earlier_protocol_handshake(client):
     t = make(client)["token"]
     r = rpc(t, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}).json()["result"]
-    assert r["protocolVersion"] == "2025-06-18" and "optional" in r["instructions"]
+    assert r["protocolVersion"] == "2025-06-18" and "not owner decisions" in r["instructions"]
     http = TestClient(main.app)
     r = http.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers={"Authorization": f"Bearer {t}"})
     assert r.status_code == 202

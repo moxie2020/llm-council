@@ -65,7 +65,7 @@ def test_default_council_fits_the_existing_limits_but_needs_confirmation(shipped
     assert (limits["confirm_threshold_usd"], limits["per_request_limit_usd"], limits["daily_limit_usd"],
             limits["monthly_limit_usd"]) == (1.0, 5.0, 5.0, 25.0)
     assert e["blocked"] is None and e["requires_confirmation"]
-    assert e["estimate"]["total_usd"] < 5
+    assert e["estimate"]["required_usd"] < e["estimate"]["total_usd"] <= 5
 
 
 def test_maximum_council_is_blocked_not_downgraded(shipped, provider):
@@ -100,7 +100,7 @@ def test_estimate_shows_reasoning_share_and_rises_with_effort(shipped):
     for p in ("economy", "balanced", "high"):
         e = estimate(shipped, mode="single", single_model=OPUS, profile=p)["estimate"]
         assert 0 < e["reasoning_usd"] < e["total_usd"]
-        totals.append(e["total_usd"])
+        totals.append(e["required_usd"])
     assert totals == sorted(totals) and len(set(totals)) == 3
 
 
@@ -154,7 +154,7 @@ def test_automatic_profile_steps_down_to_fit_limits_and_discloses_it(shipped):
     chosen = e["council"]["auto_profile"]
     assert chosen["profile"] == "maximum" and chosen["used"] != "maximum"
     assert e["blocked"] is None
-    assert any("exceed your spending limits" in w for w in e["warnings"])
+    assert any("there isn't enough money available for it" in w for w in e["warnings"])
 
 
 # --- Cost bound details ---
@@ -289,7 +289,7 @@ def test_follow_up_sees_earlier_answer_without_identities(client, provider):
     system = provider.requests[0]["messages"][0]["content"]
     assert Q in system and "EARLIER IN THIS CONVERSATION" in system
     alone = estimate(client, conv, content="And in winter?", mode="single", include_history=False)
-    assert e["estimate"]["total_usd"] > alone["estimate"]["total_usd"]
+    assert e["estimate"]["required_usd"] > alone["estimate"]["required_usd"]
 
 
 # --- Migration of saved settings ---

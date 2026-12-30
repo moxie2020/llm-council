@@ -27,6 +27,14 @@ def is_secret_path(path: str) -> bool:
     return bool(_SECRET_DIR & set(p.parts[:-1])) or bool(_SECRET_FILE.match(p.name) and not _EXAMPLE.search(p.name))
 
 
+_LABELS = re.compile(r"\[(?=[ES]\d)([ES\d,;\s–-]{2,80})\]")
+
+
+def old_labels(text: str) -> str:
+    """Evidence and excerpt labels in an earlier answer, renamed so they can't be taken for the ones given out in this run."""
+    return _LABELS.sub(lambda m: f"[earlier {m[1].lower()}]", text)
+
+
 def redact(text: str) -> str:
     """Text with anything that looks like a credential withheld. Stored originals are never changed."""
     for pattern in _VALUES:

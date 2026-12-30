@@ -18,15 +18,26 @@ current_project_text: contextvars.ContextVar[Optional[str]] = contextvars.Contex
 
 PROJECT_CONTEXT_HEADER = "=== PROJECT CONTEXT AND BACKGROUND (supplied by the application) ==="
 
+# Calls that only serve the app: they get no project material and no reasoning setting
+NO_CONTEXT_STAGES = ("title", "search")
+
+# The share of the run's money a model's lookups draw on (see spending.RunTracker.open_pot)
+current_pot: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar("current_pot", default=None)
+
 
 def with_project_context(messages, stage: str, text: Optional[str] = None):
-    """Messages with the project text merged into the system message (or a new one first)."""
+    """
+    Messages with the project text at the start of the system message (or in a
+    new one). First, because models use long material best when the instructions
+    follow it, and because every step of a run then begins with the same text,
+    which providers re-read at a lower price.
+    """
     text = current_project_text.get() if text is None else text
-    if not text or stage == "title":
+    if not text or stage in NO_CONTEXT_STAGES:
         return messages
     block = f"{PROJECT_CONTEXT_HEADER}\n{text}"
     if messages and messages[0].get("role") == "system":
         first = dict(messages[0])
-        first["content"] = f"{first['content']}\n\n{block}"
+        first["content"] = f"{block}\n\n=== YOUR TASK ===\n{first['content']}"
         return [first, *messages[1:]]
     return [{"role": "system", "content": block}, *messages]

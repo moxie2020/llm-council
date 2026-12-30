@@ -82,6 +82,8 @@ PROJECT_SETTINGS: Dict[str, Any] = {
     # Sources the owner authorised for this project, read-only: {"github": [{"repo", "branch"}], "google_drive": [{"id", "name"}]}
     "connections": {"github": [], "google_drive": []},
     "investigation": "auto",  # auto | none | quick | standard | deep
+    "approach": None,      # research approach: economical | hybrid | independent
+    "resources": None,     # resource profile: economy | balanced | deep | exceptional
 }
 
 _lock = threading.RLock()

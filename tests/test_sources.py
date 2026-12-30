@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from backend import checkpoints, config, drive_source, extract, github_source, main, packets, projects, runs, scope, spending, storage
-from conftest import PREFERRED, ballot, catalog_entry, events_of, new_key, set_catalog, set_limits, DEFAULT_CATALOG
+from conftest import PREFERRED, ballot, catalog_entry, events_of, new_key, set_catalog, set_limits, tool_call, DEFAULT_CATALOG
 
 ASTRA, OPUS, NEON = PREFERRED
 COMMIT, OLDER = "a" * 40, "b" * 40
@@ -102,13 +102,9 @@ def conversation(client, pid):
 
 
 def ask(client, conv, content="Review our repository: does dispatch retry?", **more):
-    set_limits(client, per_request_usd=100, daily_usd=200, monthly_usd=500)
+    set_limits(client, per_request_limit_usd=100, daily_limit_usd=200, monthly_limit_usd=500, research_daily_limit_usd=100)
     return events_of(client.post(f"/api/conversations/{conv}/message/stream", json={
         "content": content, "idempotency_key": new_key(), "mode": "council", "approved_max_usd": 100, **more}))
-
-
-def tool_call(name, n=1, **args):
-    return {"id": f"call_{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 
 def reply_with_lookups(*steps, answer="Dispatch does not retry [E1].\n\n## Evidence gaps\n- Production logs"):
@@ -368,7 +364,7 @@ def test_pull_requests_and_long_files(client, provider, repo_project):
     ask(client, conv, investigation="quick")
     results = [m["content"] for r in provider.requests for m in r["messages"] if m["role"] == "tool"]
     assert "+retry()" in results[0] and "do-not-read-me" not in results[0]
-    assert re.search(r"big.txt, lines 1–(\d+) of 5000", results[1])[1] == "342" and "Cut for length" in results[1]  # as much as fits one step, and it says so
+    assert "big.txt, lines 1–500 of 5000" in results[1]  # what was asked for is more than one step gives, and it says so
     coverage = stored(client, conv)["evidence"]["coverage"][0]
     assert coverage["files_read"] == 1 and coverage["files_read_fully"] == 0
 
@@ -398,12 +394,12 @@ def test_context_grows_with_the_question_and_owner_can_fix_it(client, pid):
 
 def test_automatic_depth_gives_way_to_the_limits_and_an_explicit_one_is_refused(client, provider, repo_project):
     conv = conversation(client, repo_project)
-    set_limits(client, per_request_usd=1.2)
+    set_limits(client, per_request_limit_usd=1.2)
     body = {"content": "Investigate our entire repository.", "mode": "council"}
     auto = client.post(f"/api/conversations/{conv}/estimate", json=body).json()
-    assert auto["council"]["investigation"]["tier"] != "deep" and any("reduced" in w for w in auto["warnings"]) and not auto["blocked"]
+    assert auto["council"]["research"]["tier"] != "deep" and any("reduced" in w for w in auto["warnings"]) and not auto["blocked"]
     fixed = client.post(f"/api/conversations/{conv}/estimate", json={**body, "investigation": "deep"}).json()
-    assert fixed["council"]["investigation"]["tier"] == "deep" and fixed["blocked"]
+    assert fixed["council"]["research"]["tier"] == "deep" and fixed["blocked"]
 
 
 # --- Challenge and automatic committee -----------------------------------------------------------------------

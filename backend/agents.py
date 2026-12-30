@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import uuid
@@ -31,6 +32,8 @@ TOKEN_PREFIX = "council_"
 CALLS_PER_HOUR = 200          # any tool
 CONSULTATIONS_PER_HOUR = 10   # paid tools
 DUPLICATE_HOURS = 24
+SIMILAR = 0.6                 # share of words in common that makes two questions parts of one job
+UNNAMED = "agent-open:"       # assignments an assistant gave no name
 
 _lock = threading.RLock()
 
@@ -161,6 +164,34 @@ def rate_problem(agent: Dict[str, Any], paid: bool) -> Optional[str]:
         active = conn.execute("SELECT count(*) FROM runs WHERE source = ? AND status = 'active'",
                               (f"agent:{agent['id']}",)).fetchone()[0]
         return "Another consultation is still running. Wait for its result before starting a new one." if active else None
+
+
+def _words(text: str) -> set:
+    return set(re.findall(r"\w{3,}", text[:500].lower()))
+
+
+def assignment(agent: Dict[str, Any], project_id: Optional[str], name: Optional[str], question: str) -> str:
+    """
+    The assignment a consultation counts towards; all its parts share one allowance.
+    The same name always means the same assignment. Without a name it is what this
+    assistant was doing in the same project during the last day, and a question much
+    like a recent one joins that one's assignment whatever it is called, so
+    splitting or rewording a job doesn't multiply the money for it.
+    """
+    source, wanted = f"agent:{agent['id']}", _words(question)
+    with spending.connection() as conn:
+        recent = conn.execute(
+            "SELECT a.detail, r.assignment_id, r.project_id FROM agent_activity a JOIN runs r ON r.conversation_id = a.conversation_id"
+            " WHERE a.agent_id = ? AND a.outcome = 'started' AND a.created_at >= ? AND r.source = ? ORDER BY a.id DESC",
+            (agent["id"], _since(DUPLICATE_HOURS), source)).fetchall()
+    for row in recent:
+        words = _words(row["detail"])
+        if row["project_id"] == project_id and wanted and len(wanted & words) >= SIMILAR * len(wanted | words):
+            return row["assignment_id"]
+    if name:
+        return f"{source}:{hashlib.sha256(f'{project_id}|{chr(32).join(name.lower().split())}'.encode()).hexdigest()[:16]}"
+    unnamed = next((r["assignment_id"] for r in recent if r["project_id"] == project_id and r["assignment_id"].startswith(UNNAMED)), None)
+    return unnamed or f"{UNNAMED}{uuid.uuid4()}"
 
 
 def find_duplicate(agent: Dict[str, Any], fingerprint: str) -> Optional[str]:

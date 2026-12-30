@@ -131,18 +131,18 @@ def test_retrieved_excerpts_are_fenced_with_an_unguessable_marker(client):
 
 def test_settings_without_configs_are_repaired_not_overwritten(client):
     settings_store.load()
-    settings_store.update_spending_limits({"daily_usd": 4})  # makes sure a file exists
+    settings_store.update_spending_limits({"daily_limit_usd": 4})  # makes sure a file exists
     data = json.loads(Path(config.SETTINGS_PATH).read_text())
     data["configs"] = []
-    data["spending"]["daily_usd"] = 3.21
+    data["spending"]["daily_limit_usd"] = 3.21
     data["perspectives"].append({"id": "custom-x", "name": "Auditor", "instructions": "Check sums.", "builtin": False})
     Path(config.SETTINGS_PATH).write_text(json.dumps(data))
     repaired = settings_store.load()
     assert repaired["configs"], "a usable council is restored"
-    assert repaired["spending"]["daily_usd"] == 3.21
+    assert repaired["spending"]["daily_limit_usd"] == 3.21
     assert any(p["id"] == "custom-x" for p in repaired["perspectives"])
     backups = list(Path(config.SETTINGS_PATH).parent.glob(Path(config.SETTINGS_PATH).name + ".*.bak"))
-    assert backups and json.loads(backups[-1].read_text())["configs"] == []
+    assert any(json.loads(b.read_text())["configs"] == [] for b in backups)
 
 
 def test_one_corrupt_conversation_does_not_hide_the_others(client):

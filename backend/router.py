@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .config import base_model
-from .intelligence import assess
+from .intelligence import assess, stakes
 
 _RESEARCH = re.compile(
     r"\b(research|investigate|look into|dig into|find (?:sources|evidence|out)|fact[- ]?check|verify (?:whether|that|if)"
@@ -25,6 +25,13 @@ _OVERLOOKED = re.compile(r"\b(?:opportunit(?:y|ies)|ideas?|possibilit(?:y|ies))\
 _CURRENT = re.compile(
     r"\b(latest|currently|current (?:price|pricing|rate|rates|law|rules|version|status)|as of (?:today|now)|today'?s|"
     r"this (?:week|month|year)|recent(?:ly)?|news|up[- ]to[- ]date)\b", re.I)
+# Rules, prices and what others do change, and models remember them from some time ago
+_OUTSIDE = re.compile(
+    r"\b(?:laws?\b(?! of)|legal(?:ly)?\b|illegal\b|regulat\w*|licen[cs]\w*|permits?\b|statut\w*|tax(?:es|ation)?\b|competitors?\b"
+    r"|market (?:size|share|rates?|prices?)\b|how much (?:is|are|does|do)\b[^.?!]{1,80}\b(?:cost|charge|pay)"
+    r"|(?:costs?|price[sd]?|rates?|open|available|worth|weather)\b[^.?!]{0,60}\b(?:today|now|at the moment)\b)", re.I)
+_DECISION = re.compile(r"\b(?:should|shall|can|may|could) (?:we|i)\b|\bis it (?:legal|safe|wise|worth|realistic)\b|\bdo we (?:need|have) to\b"
+                       r"|\b(?:decide|recommend|evaluate|assess)\b", re.I)
 _WEB = re.compile(r"\b(web|online|internet|sources|competitors?|market|latest)\b", re.I)
 _COUNCIL = re.compile(r"\b(full council|whole council|convene|entire council|council'?s (?:view|opinion|advice)|deliberate)\b", re.I)
 _EXTENDED = re.compile(r"\b(rebut\w*|reconsider\w*|cross[- ]examin\w*|debate (?:this|it)|extended (?:council|deliberation))\b", re.I)
@@ -48,23 +55,33 @@ _PROFILES = [
     (re.compile(r"\b(balanced intelligence)\b", re.I), "balanced"),
     (re.compile(r"\b(quick(?:ly)? answer|briefly|economy|cheap(?:ly|est)?(?: as possible)? answer)\b", re.I), "economy"),
 ]
-# Everyday names -> what must appear in the model ID
-_NICKNAMES = {
-    "gemini": "gemini", "neon": "neon", "google": "google/", "claude": "claude", "opus": "opus", "sonnet": "sonnet",
-    "anthropic": "anthropic/", "gpt": "gpt", "chatgpt": "gpt", "astra": "astra", "openai": "openai/", "grok": "grok",
-}
-_ADDRESS = re.compile(r"\b(?:ask|have|get|let|want|use|tell|need)\s+(?:only\s+|just\s+)?(\w+)\b", re.I)
+# Everyday names -> what must appear in the model ID. Company names are left out: "ask Google" may well mean the company
+_NICKNAMES = {"gemini": "gemini", "neon": "neon", "claude": "claude", "opus": "opus", "sonnet": "sonnet", "gpt": "gpt", "chatgpt": "gpt",
+              "astra": "astra", "grok": "grok"}
+_NAME = rf"({'|'.join(_NICKNAMES)})(?:[- ]?(?:\d[\d.]*\d|\d|neon|opus|sonnet|astra|pro))*\b"
+# An instruction to this council, not a question about a model ("should we use Claude or GPT?")
+_ADDRESS = re.compile(
+    r"(?:^|[.!?;:,\n]\s*|\b(?:please|then|and|can you|could you|would you|i want you to)\s+)(?:please\s+)?"
+    rf"(?:ask|have|get|let|tell|use)\s+(?:only\s+|just\s+)?{_NAME}(?=\s*(?:$|[,:?.!]|(?!or\b|and\b|vs\b|versus\b)[a-z]))"
+    rf"|(?:^|[.!?\n]\s*){_NAME}(?=\s*[,:])"
+    rf"|\bi(?:'d like|’d like| would like| want| need)\s+{_NAME}(?=\s+to\b)"
+    rf"|\bwhat (?:does|would|do)\s+{_NAME}\s+(?:think|say|make of|recommend|advise|suggest)\b", re.I)
 
 CHALLENGE_ROLE = "devils-advocate"
 
 
 def named_model(question: str, known: List[str]) -> Optional[str]:
     """A model the owner addresses by name ("ask Opus ..."), among the models in use here."""
-    for m in _ADDRESS.finditer(question):
-        part = _NICKNAMES.get(m[1].lower())
-        if part:
-            return next((base_model(k) for k in known if part in k.lower()), None)
-    return None
+    m = _ADDRESS.search(question)
+    part = _NICKNAMES[next(g for g in m.groups() if g).lower()] if m else None
+    return next((base_model(k) for k in known if part in k.lower()), None) if part else None
+
+
+def needs_web(question: str) -> bool:
+    """Whether the answer depends on information outside the models and the owner's own material."""
+    if _OWN_SOURCES.search(question) and not _WEB.search(question):
+        return False
+    return any(p.search(question) for p in (_CURRENT, _RESEARCH, _OUTSIDE))
 
 
 def named_role(question: str, perspectives: List[Dict[str, Any]]) -> Optional[str]:
@@ -117,12 +134,11 @@ def pick_roles(question: str, members: List[str], perspectives: List[Dict[str, A
 
 def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
           perspectives: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """{'mode', 'model', 'role', 'research', 'profile', 'reason'} for an automatic question."""
+    """{'mode', 'model', 'role', 'profile', 'reason'} for an automatic question."""
     known = [*specialists.values(), *config["council_models"], config["chairman_model"]]
     model, role = named_model(question, known), named_role(question, perspectives)
     profile = next((p for pattern, p in _PROFILES if pattern.search(question)), None)
-    plan = {"model": model, "role": role, "research": "none", "profile": profile}
-    wants_research = bool(_RESEARCH.search(question))
+    plan = {"model": model, "role": role, "profile": profile}
 
     def pick(mode: str, reason: str, **more: Any) -> Dict[str, Any]:
         return {**plan, "mode": mode, "reason": reason, **more}
@@ -130,8 +146,7 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
     if _EXTENDED.search(question):
         return pick("extended", "You asked for rebuttal or reconsideration.", model=None, role=None)
     if _COUNCIL.search(question):
-        return pick("council", "You asked for the council.", model=None, role=None,
-                    research="brief" if wants_research else "none")
+        return pick("council", "You asked for the council.", model=None, role=None)
     if _COMPARE.search(question):
         return pick("comparison", "You asked for several independent answers.", model=None, role=None)
     if _BRAINSTORM.search(question):
@@ -146,20 +161,17 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
             return pick("single", "You asked this model to examine your own material.")
         return pick("council", "You asked to examine your own material, so several models investigate it independently.", role=None)
     if _ALTERNATIVES.search(question) and not model:
-        return pick("council", "You asked to weigh alternatives, which benefits from independent proposals and blind evaluation.", role=None,
-                    research="brief" if wants_research or _CURRENT.search(question) else "none")
-    if wants_research:
-        return pick("research", "You asked for research.", research="independent", role=None)
+        return pick("council", "You asked to weigh alternatives, which benefits from independent proposals and blind evaluation.", role=None)
+    if model and _RESEARCH.search(question):
+        return pick("research", "You asked this model to research.", role=None)
     if model:
         return pick("single", "You asked for this model by name.")
 
-    current = bool(_CURRENT.search(question))
-    research = "brief" if current else "none"
-    note = " It depends on current information, so the web is searched first." if current else ""
     scores = assess(question)
-    if role is None and (sum(scores.values()) >= 5 or scores["financial"] + scores["strategic"] >= 4):
-        return pick("council", "Consequential and complex enough to benefit from independent answers and peer review."
-                    + note, research=research)
+    weighty = sum(scores.values()) >= 5 or stakes(scores) >= 4 or (stakes(scores) >= 3 and _DECISION.search(question))
+    if role is None and weighty:
+        return pick("council", "Consequential and complex enough to benefit from independent answers and peer review.")
+    if _RESEARCH.search(question):
+        return pick("research", "You asked for research.", role=None)
     field = "engineering" if _ENGINEERING.search(question) else "strategy"
-    return pick("single", f"A single {'engineering' if field == 'engineering' else 'general'} opinion should be enough." + note,
-                model=specialists[field], research=research)
+    return pick("single", f"A single {'engineering' if field == 'engineering' else 'general'} opinion should be enough.", model=specialists[field])

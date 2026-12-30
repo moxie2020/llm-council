@@ -1,32 +1,35 @@
-"""Spending controls: cost estimation, reservations, limits and the cost ledger.
+"""Spending controls: limits, reservations, the ledger, and the gate every paid call passes.
 
-How a council run is paid for:
+How a run is paid for:
 
-1. ``estimate_run`` works out a conservative *upper bound* for every call the
-   run can make (all stages, reasoning allowance, chairman, title), using the
-   live OpenRouter price list and the output-token caps that are also sent as
-   ``max_tokens``. If any price is unknown, no bound exists and the run is
-   blocked (``CostBoundError``).
-2. ``reserve`` atomically checks the per-request, daily and monthly limits
-   (counting other runs' reservations) and records the reservation. It runs
+1. ``estimates.py`` works out what the run needs, could use and usually costs.
+   If any price is unknown, nothing is run.
+2. ``reserve`` atomically checks every limit that applies (one assignment, day,
+   month, project, research, external assistants), counting what other runs
+   still hold, and records the reservation: the approved maximum. It runs
    inside a SQLite ``BEGIN IMMEDIATE`` transaction behind a process lock, so
    concurrent submissions cannot both squeeze under a limit.
 3. During the run, ``RunTracker`` is consulted before every paid call: it
-   computes the call's bound from the real prompt and refuses the call if the
-   reservation cannot cover it. Unused budget is returned as calls finish.
+   computes the call's worst case from the real prompt and refuses the call if
+   what is left of the approved maximum cannot cover it. Money a step didn't
+   need is available to the steps after it, and in the end nobody's.
 4. After each call the provider-reported cost (``usage.cost``) is stored.
    Calls whose outcome is unknown (timeouts, server errors, interruptions)
-   stay counted at their upper bound.
+   stay counted at their worst case until ``reconcile`` can settle them.
+
+An assignment is a question with everything later paid for because of it:
+rounds, finishing an interrupted run, further investigation. The limit for one
+assignment covers all of it, so splitting work up doesn't get around the limit.
 
 Nothing here can buy credits: the only OpenRouter account endpoints used are
-read-only balance lookups.
+read-only lookups.
 """
 
 import asyncio
 import json
-import math
 import sqlite3
 from contextlib import contextmanager
+import statistics
 import threading
 import time
 import uuid
@@ -37,63 +40,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
-from . import models_catalog, settings_store, voting
+from . import models_catalog, settings_store
 from .config import (
-    OPENROUTER_API_KEY,
-    OPENROUTER_CREDITS_URL,
-    OPENROUTER_KEY_URL,
-    SPENDING_DB_PATH,
-    TITLE_MODEL,
-    WEB_SEARCH_MAX_PRICE_USD,
-    base_model,
+    OPENROUTER_API_KEY, OPENROUTER_CREDITS_URL, OPENROUTER_GENERATION_URL, OPENROUTER_KEY_URL, SPENDING_DB_PATH,
+    WEB_SEARCH_MAX_PRICE_USD, base_model,
 )
-from .council import (
-    ROUND_KINDS, build_brainstorm_prompt, build_chairman_prompt, build_challenge_prompt, build_ranking_prompt,
-    build_title_prompt, round_messages, stage1_messages,
+from .estimates import (  # noqa: F401  (re-exported: callers and tests reach them here)
+    GROUP, SAFETY_MARGIN, STAGES, CostBoundError, affordable_output, call_bound, estimate_calls, estimate_round,
+    estimate_run, estimate_tokens, group_of, groups_of, messages_tokens, output_cap, output_room, price_for, rates, required,
 )
-from .intelligence import CHAIRMAN_KEY
-from .openrouter import SEARCH_RESULTS, json_tokens
-from .run_context import with_project_context  # noqa: F401  (current_run re-exported for callers)
-
-# Extra output tokens allowed when a reasoning effort is set for a model.
-# Reasoning tokens are billed as output and count against max_tokens.
-REASONING_ALLOWANCE = {
-    "none": 0, "minimal": 1024, "low": 2048, "medium": 8192, "high": 12288, "xhigh": 32768, "max": 49152,
-}
-
-# Input tokens are estimated from characters, so their cost gets a wide margin.
-# Output is capped exactly by max_tokens; its margin only covers a provider
-# charging somewhat more than the listed price.
-SAFETY_MARGIN = 1.25
-OUTPUT_MARGIN = 1.1
-
-# Models billed at a higher rate once the prompt passes a size: (input tokens,
-# input multiplier, output multiplier). The catalog lists only the base price.
-LONG_CONTEXT_PRICING = {"openai/gpt-6.3-astra": (272_000, 2.0, 1.5)}
-
-# Tokens of page text assumed per web search result fed back to the model
-SEARCH_RESULT_TOKENS = 2000
-
-# Per-message framing tokens added on top of the text estimate.
-MESSAGE_OVERHEAD_TOKENS = 32
-
-# When earlier answers are pasted into later prompts, our character-based
-# token estimate of that text can exceed the token count it was generated
-# with (writer and reader tokenizers differ). Budget for that.
-REUSED_TEXT_FACTOR = 1.5
-
-STAGES = ("research", "research_check", "investigate", "stage1", "stage2", "stage3", "challenge", *ROUND_KINDS,
-          "round_synthesis", "transcribe", "title")
-
-# Which output cap (spending limits key prefix) each stage uses
-CAP_KEY = {**{kind: "round" for kind in ROUND_KINDS}, "round_synthesis": "stage3", "research_check": "research", "investigate": "stage1",
-           "challenge": "stage1", "transcribe": "stage1"}
-
-# Calls made by the chairman, whose effort can differ from the same model's as a member
-CHAIR_STAGES = ("stage3", "round_synthesis")
-
-class CostBoundError(Exception):
-    """A safe upper bound on cost cannot be established; nothing may be sent."""
+from .resources import EXCEPTION_CEILING_USD
+from .run_context import current_pot, with_project_context
 
 
 class SpendingBlocked(Exception):
@@ -108,350 +65,6 @@ class SpendingBlocked(Exception):
 
     def detail(self) -> Dict[str, Any]:
         return {"code": self.code, "message": self.message, **self.extra}
-
-
-# ---------------------------------------------------------------------------
-# Estimation
-# ---------------------------------------------------------------------------
-
-def estimate_tokens(text: str) -> int:
-    """
-    Conservative token estimate without a tokenizer.
-
-    English averages ~4 characters per token; we assume 3. Non-ASCII text
-    (CJK, emoji, accents) is counted at one token per UTF-8 byte, which no
-    byte-level tokenizer can exceed: an emoji is up to 4 tokens, not 1.
-    """
-    if not text:
-        return 0
-    ascii_chars = len(text.encode("ascii", "ignore"))
-    return math.ceil(ascii_chars / 3) + len(text.encode("utf-8", "surrogatepass")) - ascii_chars
-
-
-def price_for(model_id: str) -> Dict[str, float]:
-    """USD per 1M input/output tokens and per-request fee, or CostBoundError."""
-    model = models_catalog.get_model(model_id)
-    if model is None:
-        raise CostBoundError(
-            f"{model_id} is not in the OpenRouter price list, so its cost can't be bounded."
-        )
-    pricing = model["pricing"]
-    if pricing.get("prompt") is None or pricing.get("completion") is None or pricing.get("request") is None:
-        raise CostBoundError(
-            f"{model_id} has variable pricing on OpenRouter, so its cost can't be bounded."
-        )
-    output = max(pricing["completion"], pricing.get("internal_reasoning") or 0.0)
-    price = {"input": pricing["prompt"], "output": output, "request": pricing["request"]}
-    if base_model(model_id) in LONG_CONTEXT_PRICING:
-        price["long_context"] = LONG_CONTEXT_PRICING[base_model(model_id)]
-    return price
-
-
-def output_cap(limits: Dict[str, Any], stage: str, effort: Optional[str], model: Optional[str] = None) -> int:
-    """max_tokens for a call: the stage cap plus any reasoning allowance, within the model's own maximum."""
-    cap = int(limits[f"{CAP_KEY.get(stage, stage)}_max_tokens"])
-    if stage != "title" and effort in REASONING_ALLOWANCE:
-        cap += REASONING_ALLOWANCE[effort]
-    entry = models_catalog.get_model(model) if model else None
-    limit = (entry or {}).get("max_output_tokens")
-    return min(cap, int(limit)) if limit else cap
-
-
-def call_bound(price: Dict[str, float], input_tokens: int, max_output_tokens: int, searches: int = 0) -> float:
-    """
-    Upper bound in USD for one call. With web search the model may be run once
-    per search plus once to answer, each time re-reading the results so far
-    and able to write up to the output cap, so every such turn is counted.
-    """
-    turns = searches + 1
-    results = SEARCH_RESULTS * SEARCH_RESULT_TOKENS
-    total_in = turns * input_tokens + results * searches * (searches + 1) // 2
-    total_out = turns * max_output_tokens
-    rate_in, rate_out = price["input"], price["output"]
-    if price.get("long_context"):
-        threshold, in_x, out_x = price["long_context"]
-        if input_tokens + results * searches > threshold:
-            rate_in, rate_out = rate_in * in_x, rate_out * out_x
-    return round(
-        total_in * rate_in * SAFETY_MARGIN / 1_000_000 + total_out * rate_out * OUTPUT_MARGIN / 1_000_000
-        + turns * price["request"] * SAFETY_MARGIN + searches * WEB_SEARCH_MAX_PRICE_USD, 6)
-
-
-# Charged for one picture in a prompt. Providers count between a few hundred and a few thousand.
-IMAGE_TOKENS = 6000
-
-
-def messages_tokens(messages: List[Dict[str, Any]]) -> int:
-    total = MESSAGE_OVERHEAD_TOKENS
-    for m in messages:
-        content = m.get("content") or ""
-        if isinstance(content, list):
-            total += sum(IMAGE_TOKENS if p.get("type") == "image_url" else estimate_tokens(p.get("text") or "") for p in content)
-        else:
-            total += estimate_tokens(content)
-        # Lookups asked for, and reasoning handed back to the provider that wrote it
-        total += sum(json_tokens(m[k]) for k in ("tool_calls", "reasoning_details") if m.get(k))
-        total += 8 if m.get("role") == "tool" else 0
-    return total
-
-
-async def _require_catalog() -> Dict[str, Any]:
-    catalog = await models_catalog.get_catalog()
-    if not catalog["available"]:
-        raise CostBoundError(
-            "The OpenRouter price list could not be loaded, so a safe cost limit can't be "
-            "worked out. No paid request was sent."
-        )
-    return catalog
-
-
-class _Plan:
-    """Itemised upper bound for a set of calls."""
-
-    def __init__(self, reasoning: Dict[str, str], project_text: Optional[str] = None, extra_tokens: int = 0):
-        self.limits = settings_store.get_spending_limits()
-        self.reasoning = reasoning or {}
-        # Project context is sent with every call except the title
-        self.project_tokens = (
-            estimate_tokens(with_project_context([], "stage1", project_text)[0]["content"]) + MESSAGE_OVERHEAD_TOKENS
-            if project_text else 0
-        ) + extra_tokens
-        self.items: List[Dict[str, Any]] = []
-        self.notes: List[str] = []
-
-    def effort(self, model: str, stage: str) -> Optional[str]:
-        if stage == "title":
-            return None
-        if stage in CHAIR_STAGES and CHAIRMAN_KEY in self.reasoning:
-            return self.reasoning[CHAIRMAN_KEY]
-        return self.reasoning.get(model)
-
-    def cap(self, model: str, stage: str) -> int:
-        return output_cap(self.limits, stage, self.effort(model, stage), model)
-
-    def reused(self, stage: str) -> int:
-        """
-        Budgeted tokens when this stage's (not yet written) answer is pasted
-        into a later prompt. Only the visible answer is pasted, never the
-        hidden reasoning. Should an answer be longer still, the bound
-        computed from the real prompt (RunTracker) decides whether it fits.
-        """
-        return math.ceil(output_cap(self.limits, stage, None) * REUSED_TEXT_FACTOR)
-
-    def add(self, model: str, stage: str, input_tokens: int, searches: int = 0) -> None:
-        price = price_for(model)
-        max_out = self.cap(model, stage)
-        if stage != "title":
-            input_tokens += self.project_tokens
-        item = {
-            "model": base_model(model),
-            "member": model,
-            "stage": stage,
-            "effort": self.effort(model, stage),
-            "input_tokens": input_tokens,
-            "max_output_tokens": max_out,
-            "max_cost_usd": call_bound(price, input_tokens, max_out, searches),
-        }
-        if searches:
-            item["searches"] = searches
-        self.items.append(item)
-
-    def add_investigation(self, model: str, input_tokens: int, tier: Dict[str, int]) -> float:
-        """
-        Money for one member's lookups: the worst case of a first step plus an
-        ordinary cost for further ones. The tool loop never starts a step it
-        can't pay for out of this, so the sum stays a true upper bound.
-        Returns what the member may spend in all, its answer included.
-        """
-        from .investigate import STEP_TOKENS, TOOLS_TOKENS, TYPICAL_OUTPUT
-
-        price, first_out = price_for(model), self.cap(model, "investigate")
-        input_tokens += self.project_tokens + TOOLS_TOKENS
-        amount = call_bound(price, input_tokens, first_out)
-        amount += tier["extra"] * call_bound(price, input_tokens + tier["evidence"] // 2, TYPICAL_OUTPUT)
-        self.items.append({
-            "model": base_model(model), "member": model, "stage": "investigate", "effort": self.effort(model, "investigate"),
-            "input_tokens": input_tokens, "max_output_tokens": first_out, "max_cost_usd": round(amount, 6),
-        })
-        self.add(model, "stage1", input_tokens - self.project_tokens + max(tier["evidence"], first_out + STEP_TOKENS))
-        return round(amount + self.items[-1]["max_cost_usd"], 6)
-
-    def add_title(self, content: str) -> bool:
-        """Optional: skipped rather than unbounded."""
-        try:
-            self.add(TITLE_MODEL, "title", estimate_tokens(build_title_prompt(content)) + MESSAGE_OVERHEAD_TOKENS)
-            return True
-        except CostBoundError as e:
-            self.notes.append(f"The conversation title will not be generated: {e}")
-            return False
-
-    def result(self, catalog: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
-        total = round(sum(i["max_cost_usd"] for i in self.items), 6)
-        by_model: Dict[str, float] = {}
-        by_stage: Dict[str, float] = {}
-        for i in self.items:
-            by_model[i["model"]] = round(by_model.get(i["model"], 0) + i["max_cost_usd"], 6)
-            by_stage[i["stage"]] = round(by_stage.get(i["stage"], 0) + i["max_cost_usd"], 6)
-        reasoning_usd = 0.0
-        for i in self.items:
-            allowance = i["max_output_tokens"] - output_cap(self.limits, i["stage"], None)
-            if allowance > 0:
-                rate = price_for(i["model"])["output"]
-                reasoning_usd += allowance * (i.get("searches", 0) + 1) * rate * OUTPUT_MARGIN / 1_000_000
-        research_usd = sum(i["max_cost_usd"] for i in self.items if i.get("searches"))
-        return {
-            "total_usd": total,
-            "items": self.items,
-            "by_model": [{"model": m, "max_cost_usd": c} for m, c in by_model.items()],
-            "by_stage": [{"stage": s, "max_cost_usd": c} for s, c in by_stage.items()],
-            # Parts of the total, for display: hidden reasoning, and calls that search the web
-            "reasoning_usd": round(min(reasoning_usd, total), 6),
-            "research_usd": round(research_usd, 6),
-            "investigation_usd": round(sum(i["max_cost_usd"] for i in self.items if i["stage"] == "investigate"), 6),
-            "safety_margin": SAFETY_MARGIN,
-            "notes": self.notes,
-            "price_list_fetched_at": catalog.get("fetched_at"),
-            **extra,
-        }
-
-
-def _blank_results(models: List[str], perspectives: Dict[str, Any]) -> List[Dict[str, Any]]:
-    out = []
-    for m in models:
-        r = {"model": m, "response": ""}
-        if perspectives.get(m):
-            r["perspective"] = perspectives[m]
-        out.append(r)
-    return out
-
-
-# Tokens allowed for the evidence pack built from a research report: the
-# report itself plus its source list and checks (see research.evidence_text)
-EVIDENCE_OVERHEAD_TOKENS = 3000
-
-
-async def estimate_run(
-    content: str,
-    members: List[str],
-    chairman: Optional[str],
-    efforts: Dict[str, str],
-    include_title: bool,
-    mode: str = "council",
-    perspectives: Optional[Dict[str, Any]] = None,
-    project_text: Optional[str] = None,
-    research: Optional[Dict[str, Any]] = None,
-    investigation: Optional[Dict[str, int]] = None,
-    no_tools: Optional[List[str]] = None,
-    challenger: Optional[str] = None,
-    progress: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """
-    Upper-bound cost of a run in the given mode, itemised by model and stage.
-    `research` = {"researcher", "checker", "searches", "member_searches"};
-    `investigation` = a tier from investigate.TIERS if members look things up
-    (except those in `no_tools`);
-    `progress` = what an interrupted run already has ("report", "stage1",
-    "stage2", "stage3"), which is then not paid for again.
-    """
-    from .research import check_messages, research_messages
-
-    catalog = await _require_catalog()
-    perspectives = perspectives or {}
-    research, progress = research or {}, progress or {}
-    pots: Dict[str, float] = {}
-    searches = int(research.get("searches") or 0)
-    plan = _Plan(efforts, project_text)
-
-    if research.get("researcher") and not progress.get("report"):
-        plan.add(research["researcher"], "research", messages_tokens(research_messages(content)), searches)
-        evidence = plan.reused("research") + EVIDENCE_OVERHEAD_TOKENS
-        if research.get("checker"):
-            plan.add(research["checker"], "research_check",
-                     messages_tokens(check_messages(content, "")) + evidence, searches)
-            evidence += plan.reused("research_check")
-        if mode != "research":
-            plan.project_tokens += evidence  # every later call reads the evidence
-
-    if mode != "research":
-        # Stage 1: every answering model sees the question (and its own perspective)
-        from .investigate import RULES
-        done = {r["model"] for r in progress.get("stage1") or []}
-        for model in members if not progress.get("stage1_done") else []:
-            if model in done:
-                continue
-            tokens = messages_tokens(stage1_messages(content, perspectives.get(model), mode))
-            if investigation and model not in (no_tools or []):
-                pots[model] = plan.add_investigation(model, tokens + estimate_tokens(RULES) + 1000, investigation)
-            else:
-                plan.add(model, "stage1", tokens, int(research.get("member_searches") or 0))
-        if investigation:
-            plan.project_tokens += investigation["shared"] + 1500  # later calls also read what members found
-
-    if mode in ("council", "extended", "brainstorm"):
-        blank1 = _blank_results(members, perspectives)
-        voting.label_responses(blank1)
-        reused1 = plan.reused("stage1") * len(members)
-        if mode == "brainstorm":
-            template = build_brainstorm_prompt(content, blank1)
-            if not progress.get("stage3"):
-                plan.add(chairman, "stage3", estimate_tokens(template) + MESSAGE_OVERHEAD_TOKENS + reused1)
-        else:
-            # Stage 2: every member reads all answers (each at most its output cap)
-            papers = voting.ballot_papers(members, blank1)
-            for model in members if progress.get("stage2") is None else []:
-                if papers[model]["codes"]:
-                    template2 = build_ranking_prompt(content, blank1, model, papers[model])
-                    plan.add(model, "stage2", estimate_tokens(template2) + MESSAGE_OVERHEAD_TOKENS + reused1)
-            # Stage 3: the chairman reads all answers and all evaluations
-            blank2 = [{"model": m, "ranking": ""} for m in members]
-            template3 = build_chairman_prompt(content, blank1, blank2, votes=voting.tally(blank1, [], members))
-            reused2 = plan.reused("stage2") * len(members) + 60 * len(members)  # and a line of the vote count each
-            if not progress.get("stage3"):
-                plan.add(chairman, "stage3", estimate_tokens(template3) + MESSAGE_OVERHEAD_TOKENS + reused1 + reused2)
-            if challenger:
-                plan.add(challenger, "challenge", estimate_tokens(build_challenge_prompt(content, blank1, ""))
-                         + MESSAGE_OVERHEAD_TOKENS + reused1 + plan.reused("stage3"))
-
-    title_enabled = plan.add_title(content) if include_title else False
-    return plan.result(catalog, title_enabled=title_enabled, mode=mode, investigation_budgets=pots)
-
-
-async def estimate_calls(calls: List[tuple], efforts: Dict[str, str]) -> Dict[str, Any]:
-    """Upper bound for a fixed list of (model, stage, messages)."""
-    catalog = await _require_catalog()
-    plan = _Plan(efforts)
-    for model, stage, messages in calls:
-        plan.add(model, stage, messages_tokens(messages))
-    return plan.result(catalog, title_enabled=False)
-
-
-async def estimate_round(
-    kind: str,
-    content: str,
-    stage1_results: List[Dict[str, Any]],
-    stage2_results: List[Dict[str, Any]],
-    rounds: List[Dict[str, Any]],
-    previous_synthesis: str,
-    chairman: str,
-    reasoning: Dict[str, str],
-    project_text: Optional[str] = None,
-    metadata: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """
-    Upper bound for one more round. Everything already written is known
-    exactly; only this round's new outputs are budgeted at their caps.
-    """
-    catalog = await _require_catalog()
-    plan = _Plan(reasoning, project_text)
-    members = [r["model"] for r in stage1_results]
-    for model in members:
-        msgs = round_messages(kind, content, model, stage1_results, stage2_results, rounds, metadata)
-        plan.add(model, kind, messages_tokens(msgs))
-    blank_round = {"kind": kind, "responses": [{"model": m, "response": ""} for m in members]}
-    template = build_chairman_prompt(content, stage1_results, stage2_results, [*rounds, blank_round], previous_synthesis)
-    reused = plan.reused(kind) * len(members)
-    plan.add(chairman, "round_synthesis", estimate_tokens(template) + MESSAGE_OVERHEAD_TOKENS + reused)
-    return plan.result(catalog, title_enabled=False, mode="extended", round_kind=kind)
 
 
 # ---------------------------------------------------------------------------
@@ -475,7 +88,9 @@ CREATE TABLE IF NOT EXISTS runs (
     error TEXT,
     kind TEXT,                       -- operating mode, or the kind of round
     project_id TEXT,                 -- project the question was asked in
-    source TEXT                      -- owner | agent:<token id>
+    source TEXT,                     -- owner | agent:<token id>
+    assignment_id TEXT,              -- the first run of the assignment this belongs to
+    exception_usd REAL               -- the owner's one-time approval, if it went above the limits
 );
 CREATE TABLE IF NOT EXISTS calls (
     id TEXT PRIMARY KEY,
@@ -490,7 +105,11 @@ CREATE TABLE IF NOT EXISTS calls (
     completion_tokens INTEGER,
     reasoning_tokens INTEGER,
     effort TEXT,                     -- reasoning effort sent, if any
-    searches INTEGER,                -- web searches reported (or allowed, until known)
+    max_tokens INTEGER,              -- most output it was allowed
+    searches INTEGER,                -- web searches reported (or allowed, until known); NULL: could not search
+    cached_tokens INTEGER,           -- part of the prompt re-read from the provider's cache
+    served_model TEXT,               -- the model that answered, as reported
+    provider TEXT,                   -- the company that ran it
     generation_id TEXT,
     http_status INTEGER,
     error TEXT,
@@ -532,7 +151,9 @@ def _connect() -> sqlite3.Connection:
         # Columns added since the first version; older databases gain them here
         for table, column, kind in (
             ("runs", "kind", "TEXT"), ("runs", "project_id", "TEXT"), ("runs", "source", "TEXT"),
-            ("calls", "effort", "TEXT"), ("calls", "searches", "INTEGER"),
+            ("runs", "assignment_id", "TEXT"), ("runs", "exception_usd", "REAL"),
+            ("calls", "effort", "TEXT"), ("calls", "searches", "INTEGER"), ("calls", "max_tokens", "INTEGER"),
+            ("calls", "cached_tokens", "INTEGER"), ("calls", "served_model", "TEXT"), ("calls", "provider", "TEXT"),
         ):
             columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
@@ -552,8 +173,16 @@ def connection():
             conn.close()
 
 
+# What a call counts against limits: nothing if it was never billed, its cost once known, else its worst case
+_CALL_AMOUNT = ("CASE WHEN status IN ('rejected', 'blocked') THEN 0 WHEN status = 'ok' AND cost_usd IS NOT NULL THEN cost_usd"
+                " ELSE bound_usd END")
+# A run still going holds its whole reservation
+_RUN_AMOUNT = (f"MAX(CASE WHEN status = 'active' THEN reserved_usd ELSE 0 END,"
+               f" (SELECT COALESCE(SUM({_CALL_AMOUNT}), 0) FROM calls WHERE run_id = runs.id))")
+
+
 def _call_amount(call: sqlite3.Row) -> float:
-    """What a call counts against limits."""
+    """The same rule as _CALL_AMOUNT, for a loaded row."""
     if call["status"] in ("rejected", "blocked"):
         return 0.0
     if call["status"] == "ok" and call["cost_usd"] is not None:
@@ -591,142 +220,169 @@ def _period_starts(tz_name: str, now: Optional[datetime] = None) -> Dict[str, st
     return {"day": to_utc(day), "week": to_utc(week), "month": to_utc(month)}
 
 
+def _total(conn: sqlite3.Connection, where: str, params: tuple) -> float:
+    return round(conn.execute(f"SELECT COALESCE(SUM({_RUN_AMOUNT}), 0) FROM runs WHERE {where}", params).fetchone()[0], 6)
+
+
 def _total_since(conn: sqlite3.Connection, since: str, where: str = "", params: tuple = ()) -> float:
     """Committed spend since a time, optionally for one project or source only."""
-    total = 0.0
-    for run in conn.execute(f"SELECT * FROM runs WHERE created_at >= ? {where}", (since, *params)).fetchall():
-        calls = conn.execute("SELECT * FROM calls WHERE run_id = ?", (run["id"],)).fetchall()
-        total += _run_amount(run, calls)
-    return round(total, 6)
+    return _total(conn, f"created_at >= ? {where}", (since, *params))
+
+
+def _assignment_total(conn: sqlite3.Connection, assignment_id: Optional[str]) -> float:
+    """What an assignment has taken so far: the first run and everything paid for because of it."""
+    if not assignment_id:
+        return 0.0
+    return _total(conn, "COALESCE(assignment_id, id) = ?", (assignment_id,))
+
+
+def assignment_spend(assignment_id: Optional[str]) -> float:
+    """What an assignment has taken so far."""
+    if not assignment_id:
+        return 0.0
+    with connection() as conn:
+        return _assignment_total(conn, assignment_id)
 
 
 def _research_since(conn: sqlite3.Connection, since: str) -> float:
     """Spend on calls that could search the web, counting what running jobs still hold for them."""
     total = 0.0
-    for run in conn.execute("SELECT * FROM runs WHERE created_at >= ?", (since,)).fetchall():
-        calls = conn.execute(
-            "SELECT * FROM calls WHERE run_id = ? AND searches IS NOT NULL", (run["id"],)).fetchall()
-        spent = sum(_call_amount(c) for c in calls)
+    for run in conn.execute("SELECT id, status, estimate_json FROM runs WHERE created_at >= ?", (since,)).fetchall():
+        spent = conn.execute(f"SELECT COALESCE(SUM({_CALL_AMOUNT}), 0) FROM calls WHERE run_id = ? AND searches IS NOT NULL",
+                             (run["id"],)).fetchone()[0]
         if run["status"] == "active":
             spent = max(spent, json.loads(run["estimate_json"]).get("research_usd") or 0.0)
         total += spent
     return round(total, 6)
 
 
-def _over(code: str, what: str, amount: float, spent: float, limit: float, estimate, advice: str = "") -> SpendingBlocked:
-    return SpendingBlocked(
-        code, f"{what}: ${spent:.2f} of ${limit:.2f} used. This run could cost up to ${amount:.2f}, which would "
-              f"exceed it.{' ' + advice if advice else ''}", estimate=estimate)
+# ---------------------------------------------------------------------------
+# Limits
+# ---------------------------------------------------------------------------
 
+def _limits_for(conn: sqlite3.Connection, limits: Dict[str, Any], project_id: Optional[str], project_budget: Optional[Dict[str, Any]],
+                source: str, agent_budget: Optional[Dict[str, Any]], assignment_id: Optional[str]) -> List[Dict[str, Any]]:
+    """Every limit that applies to a run right now, in the order in which they are explained."""
+    starts = _period_starts(limits["timezone"])
+    done = _assignment_total(conn, assignment_id)
+    found: List[Dict[str, Any]] = []
 
-def _scoped_problem(conn, starts: Dict[str, str], estimate: Dict[str, Any], limits: Dict[str, Any],
-                    project_id: Optional[str], project_budget: Optional[Dict[str, Any]],
-                    source: str, agent_budget: Optional[Dict[str, Any]]) -> Optional[SpendingBlocked]:
-    """Budgets that apply on top of the overall limits: research, project, external assistants."""
-    amount = estimate["total_usd"]
-    research = estimate.get("research_usd") or 0.0
-    if research:
-        spent = _research_since(conn, starts["day"])
-        if spent + research > limits["research_daily_limit_usd"]:
-            return _over("research_limit", "Today's web research budget", research, spent,
-                         limits["research_daily_limit_usd"], estimate, "Turn research off for this question, or change "
-                         "the research limit in Spending.")
+    def add(code: str, what: str, limit: float, spent: float, **extra: Any) -> None:
+        found.append({"code": code, "what": what, "limit_usd": limit, "spent_usd": spent, "left_usd": round(limit - spent, 6), **extra})
+
+    add("per_request_limit", "The limit for one assignment", limits["per_request_limit_usd"], done)
+    add("daily_limit", "Today's spending", limits["daily_limit_usd"], _total_since(conn, starts["day"]))
+    add("monthly_limit", "This month's spending", limits["monthly_limit_usd"], _total_since(conn, starts["month"]))
     for period, name in (("day", "daily"), ("month", "monthly")):
         cap = (project_budget or {}).get(f"{name}_usd")
         if project_id and cap is not None:
-            spent = _total_since(conn, starts[period], "AND project_id = ?", (project_id,))
-            if spent + amount > cap:
-                return _over(f"project_{name}_budget", f"This project's {name} budget", amount, spent, cap, estimate)
+            add(f"project_{name}_budget", f"This project's {name} budget", cap,
+                _total_since(conn, starts[period], "AND project_id = ?", (project_id,)))
     if source.startswith("agent:"):
-        agent_budget = agent_budget or {}
-        caps = {"day": ("daily", limits["autonomous_daily_usd"]), "month": ("monthly", limits["autonomous_monthly_usd"])}
-        if any(cap <= 0 for _, cap in caps.values()):
-            return SpendingBlocked(
-                "autonomous_disabled", "Paid consultations by external assistants are off. The owner turns them on by "
-                "setting a daily and a monthly allowance in the app (Spending, Edit limits).", status=403)
-        if amount > (agent_budget.get("per_request_usd") or 0.0):
-            return SpendingBlocked(
-                "agent_request_limit", f"This consultation could cost up to ${amount:.2f}; this assistant may spend at "
-                f"most ${agent_budget.get('per_request_usd') or 0.0:.2f} per consultation.", estimate=estimate)
-        for period, (name, cap) in caps.items():
-            spent = _total_since(conn, starts[period], "AND source LIKE 'agent:%'")
-            if spent + amount > cap:
-                return _over(f"autonomous_{name}_limit", f"The {name} allowance for all external assistants", amount,
-                             spent, cap, estimate)
-            own = agent_budget.get(f"{name}_usd") or 0.0
-            spent = _total_since(conn, starts[period], "AND source = ?", (source,))
-            if spent + amount > own:
-                return _over(f"agent_{name}_limit", f"This assistant's {name} allowance", amount, spent, own, estimate)
-        if limits["always_confirm"] or amount > limits["confirm_threshold_usd"]:
-            # The owner's approval gate is not something an assistant can pass
-            return SpendingBlocked(
-                "owner_approval_required", f"This consultation could cost up to ${amount:.2f}, above the amount that "
-                f"needs the owner's approval (${limits['confirm_threshold_usd']:.2f}). Ask the owner to run it in the "
-                "app, or request something smaller.", status=403, estimate=estimate)
-    return None
+        own = agent_budget or {}
+        agents = "AND source LIKE 'agent:%'"
+        add("autonomous_assignment_limit", "The allowance for one assignment by an external assistant",
+            limits["autonomous_per_assignment_usd"], done, status=402)
+        if limits["autonomous_daily_usd"] is not None:
+            add("autonomous_daily_limit", "The daily allowance for all external assistants", limits["autonomous_daily_usd"],
+                _total_since(conn, starts["day"], agents))
+        add("autonomous_monthly_limit", "The monthly allowance for all external assistants", limits["autonomous_monthly_usd"],
+            _total_since(conn, starts["month"], agents))
+        add("agent_request_limit", "This assistant's limit for one consultation", own.get("per_request_usd") or 0.0, done)
+        for period, name in (("day", "daily"), ("month", "monthly")):
+            add(f"agent_{name}_limit", f"This assistant's {name} allowance", own.get(f"{name}_usd") or 0.0,
+                _total_since(conn, starts[period], "AND source = ?", (source,)))
+        # The owner's approval gate is not something an assistant can pass
+        add("owner_approval_required", "The amount above which the owner must approve",
+            0.0 if limits["always_confirm"] else limits["confirm_threshold_usd"], done, status=403)
+    return found
 
 
-def preview_problem(estimate: Dict[str, Any], project_id: Optional[str] = None,
-                    project_budget: Optional[Dict[str, Any]] = None, source: str = "owner",
-                    agent_budget: Optional[Dict[str, Any]] = None) -> Optional[SpendingBlocked]:
-    """The rule that would block this estimate right now (confirmation aside), or None. Reserves nothing."""
+def autonomous_on(limits: Dict[str, Any]) -> bool:
+    """External assistants may spend only once the owner has set an amount per assignment and a monthly allowance."""
+    daily = limits["autonomous_daily_usd"]
+    return limits["autonomous_per_assignment_usd"] > 0 and limits["autonomous_monthly_usd"] > 0 and (daily is None or daily > 0)
+
+
+ADVICE = {
+    "per_request_limit": "Choose a smaller resource profile, a lower intelligence level, a smaller mode or fewer models, or raise the limit in Spending.",
+    "research_limit": "Turn research off for this question, or change the research limit in Spending.",
+    "owner_approval_required": "Ask the owner to run it in the app, or request something smaller.",
+}
+
+
+def _blocked(limit: Dict[str, Any], amount: float, estimate: Optional[Dict[str, Any]]) -> SpendingBlocked:
+    used = f"${limit['spent_usd']:.2f} of ${limit['limit_usd']:.2f} used" if limit["spent_usd"] else f"${limit['limit_usd']:.2f}"
+    return SpendingBlocked(
+        limit["code"], f"{limit['what']}: {used}. This needs up to ${amount:.2f}, which would exceed it. Nothing was changed or sent. "
+                       f"{ADVICE.get(limit['code'], '')}".strip(), status=limit.get("status", 402), estimate=estimate)
+
+
+def _research_limit(conn: sqlite3.Connection, limits: Dict[str, Any]) -> Dict[str, Any]:
+    cap, spent = limits["research_daily_limit_usd"], _research_since(conn, _period_starts(limits["timezone"])["day"])
+    return {"code": "research_limit", "what": "Today's web research budget", "limit_usd": cap, "spent_usd": spent,
+            "left_usd": round(cap - spent, 6)}
+
+
+def _exceeded(conn: sqlite3.Connection, estimate: Dict[str, Any], limits: Dict[str, Any], applicable: List[Dict[str, Any]]) -> List[tuple]:
+    """(limit, amount) for every limit this estimate would break."""
+    amount = estimate["total_usd"]
+    broken = [(l, amount) for l in applicable if amount > l["left_usd"] + 1e-9]
+    if estimate.get("research_usd"):
+        research = _research_limit(conn, limits)
+        if estimate["research_usd"] > research["left_usd"] + 1e-9:
+            broken.append((research, estimate["research_usd"]))
+    return broken
+
+
+def allowance(project_id: Optional[str] = None, project_budget: Optional[Dict[str, Any]] = None, source: str = "owner",
+              agent_budget: Optional[Dict[str, Any]] = None, assignment_id: Optional[str] = None,
+              exception_usd: Optional[float] = None) -> Dict[str, Any]:
+    """
+    The most a run could be approved for right now: {"usd", "code" and "what"
+    of the limit that sets it, "research_usd" left for web research today}.
+    """
     limits = settings_store.get_spending_limits()
-    starts = _period_starts(limits["timezone"])
-    with _lock:
-        conn = _connect()
-        try:
-            return check_limits(
-                estimate["total_usd"], limits, _total_since(conn, starts["day"]), _total_since(conn, starts["month"]),
-                None, estimate, check_confirmation=False,
-            ) or _scoped_problem(conn, starts, estimate, limits, project_id, project_budget, source, agent_budget)
-        finally:
-            conn.close()
+    with connection() as conn:
+        tightest = min(_limits_for(conn, limits, project_id, project_budget, source, agent_budget, assignment_id), key=lambda l: l["left_usd"])
+        research = _research_limit(conn, limits)["left_usd"]
+    if exception_usd is not None and source == "owner" and limits["exceptions_enabled"]:
+        return {"usd": exception_usd, "code": "exception", "what": "The one-time approval", "research_usd": exception_usd}
+    return {"usd": max(0.0, tightest["left_usd"]), "code": tightest["code"], "what": tightest["what"], "research_usd": max(0.0, research)}
 
 
-def check_limits(
-    amount: float,
-    limits: Dict[str, Any],
-    day_spent: float,
-    month_spent: float,
-    approved_max_usd: Optional[float],
-    estimate: Optional[Dict[str, Any]] = None,
-    check_confirmation: bool = True,
-    force_confirmation: bool = False,
-) -> Optional[SpendingBlocked]:
-    """The first spending rule a run of `amount` would break, or None."""
-    if amount > limits["per_request_limit_usd"]:
-        return SpendingBlocked(
-            "per_request_limit",
-            f"This run could cost up to ${amount:.2f}, above your per-request limit of "
-            f"${limits['per_request_limit_usd']:.2f}. Nothing was changed or sent: choose a lower intelligence "
-            "profile, a smaller mode or fewer models, or raise the limit in Spending.",
-            estimate=estimate,
-        )
-    if day_spent + amount > limits["daily_limit_usd"]:
-        return SpendingBlocked(
-            "daily_limit",
-            f"Today's spending is ${day_spent:.2f} of ${limits['daily_limit_usd']:.2f}. This run could "
-            f"cost up to ${amount:.2f}, which would exceed the daily limit.",
-            estimate=estimate,
-        )
-    if month_spent + amount > limits["monthly_limit_usd"]:
-        return SpendingBlocked(
-            "monthly_limit",
-            f"This month's spending is ${month_spent:.2f} of ${limits['monthly_limit_usd']:.2f}. This run "
-            f"could cost up to ${amount:.2f}, which would exceed the monthly limit.",
-            estimate=estimate,
-        )
-    needs_confirmation = (
-        force_confirmation or limits["always_confirm"] or amount > limits["confirm_threshold_usd"]
-    )
-    if check_confirmation and needs_confirmation and (
-        approved_max_usd is None or approved_max_usd + 1e-9 < amount
-    ):
-        return SpendingBlocked(
-            "confirmation_required",
-            f"This run could cost up to ${amount:.2f}. Please confirm before it is sent.",
-            status=409, estimate=estimate,
-        )
+def problems(estimate: Dict[str, Any], project_id: Optional[str] = None, project_budget: Optional[Dict[str, Any]] = None,
+             source: str = "owner", agent_budget: Optional[Dict[str, Any]] = None, assignment_id: Optional[str] = None) -> List[SpendingBlocked]:
+    """Every rule that would block this estimate right now (confirmation aside). Reserves nothing."""
+    limits = settings_store.get_spending_limits()
+    if source.startswith("agent:") and not autonomous_on(limits):
+        return [_autonomous_off()]
+    with connection() as conn:
+        applicable = _limits_for(conn, limits, project_id, project_budget, source, agent_budget, assignment_id)
+        return [_blocked(l, amount, estimate) for l, amount in _exceeded(conn, estimate, limits, applicable)]
+
+
+def preview_problem(estimate: Dict[str, Any], *args: Any, **kwargs: Any) -> Optional[SpendingBlocked]:
+    """The first rule that would block this estimate, or None."""
+    return next(iter(problems(estimate, *args, **kwargs)), None)
+
+
+def _autonomous_off() -> SpendingBlocked:
+    return SpendingBlocked(
+        "autonomous_disabled", "Paid consultations by external assistants are off. The owner turns them on by setting an amount per "
+        "assignment and a monthly allowance in the app (Spending, Edit limits).", status=403)
+
+
+def exception_problem(exception_usd: float, amount: float, source: str = "owner") -> Optional[SpendingBlocked]:
+    """Whether a one-time approval above the limits can stand. It is the owner's alone, stated as an amount, and capped."""
+    if source != "owner":
+        return SpendingBlocked("owner_approval_required", "Only the owner can approve spending above the limits, in the app.", status=403)
+    if not settings_store.get_spending_limits()["exceptions_enabled"]:
+        return SpendingBlocked("exceptions_off", "One-time approvals above the limits are turned off. You can allow them in Spending, Edit limits.")
+    if exception_usd > EXCEPTION_CEILING_USD:
+        return SpendingBlocked("exception_too_large", f"A one-time approval can cover at most ${EXCEPTION_CEILING_USD:.0f}.")
+    if amount > exception_usd + 1e-9:
+        return SpendingBlocked("exception_too_small", f"This needs up to ${amount:.2f}, more than the ${exception_usd:.2f} approved.", status=409)
     return None
 
 
@@ -742,9 +398,13 @@ def reserve(
     project_budget: Optional[Dict[str, Any]] = None,
     source: str = "owner",
     agent_budget: Optional[Dict[str, Any]] = None,
+    assignment_id: Optional[str] = None,
+    exception_usd: Optional[float] = None,
 ) -> str:
     """
     Atomically apply every spending rule and reserve the estimate.
+    `assignment_id`: the assignment this run continues. `exception_usd`: the
+    owner's one-time approval to go above the ordinary limits, up to this amount.
     Returns the new run id, or raises SpendingBlocked.
     """
     limits = settings_store.get_spending_limits()
@@ -770,22 +430,31 @@ def reserve(
                     "conversation_busy", "The council is already working on this conversation.",
                     status=409, run_id=busy["id"],
                 )
-            starts = _period_starts(limits["timezone"])
-            problem = check_limits(
-                amount, limits, _total_since(conn, starts["day"]), _total_since(conn, starts["month"]),
-                approved_max_usd, estimate, force_confirmation=force_confirmation,
-                # An assistant can't confirm on the owner's behalf; its own gate is in _scoped_problem
-                check_confirmation=not source.startswith("agent:"),
-            ) or _scoped_problem(conn, starts, estimate, limits, project_id, project_budget, source, agent_budget)
-            if problem:
-                raise problem
+            is_agent = source.startswith("agent:")
+            if is_agent and not autonomous_on(limits):
+                raise _autonomous_off()
+            applicable = _limits_for(conn, limits, project_id, project_budget, source, agent_budget, assignment_id)
+            broken = _exceeded(conn, estimate, limits, applicable)
+            if exception_usd is not None:
+                problem = exception_problem(exception_usd, amount, source)
+                if problem:
+                    raise problem
+            elif broken:
+                raise _blocked(*broken[0], estimate)
+            # An assistant can't confirm on the owner's behalf; for it, the threshold is a limit like the others
+            over = amount + _assignment_total(conn, assignment_id) > limits["confirm_threshold_usd"] + 1e-9
+            if not is_agent and (force_confirmation or exception_usd is not None or limits["always_confirm"] or over) and (
+                    approved_max_usd is None or approved_max_usd + 1e-9 < amount):
+                raise SpendingBlocked(
+                    "confirmation_required", f"This run could cost up to ${amount:.2f}. Please confirm before it is sent.",
+                    status=409, estimate=estimate)
             run_id = str(uuid.uuid4())
             conn.execute(
                 "INSERT INTO runs (id, idempotency_key, conversation_id, config_name, status, created_at,"
-                " reserved_usd, estimate_json, kind, project_id, source)"
-                " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)",
+                " reserved_usd, estimate_json, kind, project_id, source, assignment_id, exception_usd)"
+                " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_id, idempotency_key, conversation_id, config_name, _now(), amount, json.dumps(estimate), kind,
-                 project_id, source),
+                 project_id, source, assignment_id or run_id, exception_usd if broken else None),
             )
             conn.execute("COMMIT")
             return run_id
@@ -841,34 +510,123 @@ def recover_interrupted() -> int:
 # Per-run tracking of paid calls
 # ---------------------------------------------------------------------------
 
+class Purse:
+    """Money that paid calls draw on: the run's, or the part set aside for one model's lookups and answer."""
+
+    def __init__(self, usd: float, web: bool = False):
+        self.remaining = usd
+        self.web = web        # its lookups may search the web, so it counts as web research
+        self.open = True
+
+
 class PaidCall:
-    def __init__(self, call_id: str, bound: float, price: Dict[str, float], max_tokens: int):
+    def __init__(self, call_id: str, bound: float, price: Dict[str, Any], input_tokens: int, max_tokens: int, purse: Purse, research: bool):
         self.id = call_id
         self.bound = bound
         self.price = price
+        self.input_tokens = input_tokens
         self.max_tokens = max_tokens
+        self.purse = purse
+        self.research = research
+
+
+# A call that can't get its planned output any more still runs with this share of it; with less, an answer would be cut off
+LEAST_SHARE = 0.5
+
+
+def _output_for(price: Dict[str, Any], tokens: int, planned: int, room: int, share: float, left: float, cached: bool) -> int:
+    """A call's output limit: what its share of the money pays for, up to `room`. Less than planned only if money is short."""
+    if call_bound(price, tokens, planned, 0, cached) <= share + 1e-9:
+        return max(planned, min(room, affordable_output(price, tokens, share, cached)))
+    for usd in (share, left):
+        fits = affordable_output(price, tokens, usd, cached)
+        if fits >= planned * LEAST_SHARE:
+            return min(planned, fits)
+    return planned  # refused by the check that follows
 
 
 class RunTracker:
-    """Gatekeeper for every paid call in one council run."""
+    """
+    Gatekeeper for every paid call in one run.
 
-    def __init__(self, run_id: str, reserved_usd: float, reasoning: Dict[str, str]):
+    `planned` are the steps of the run's estimate. Each step may use its own
+    worst case plus a fair part of the money that no planned step needs, in
+    proportion to what it could use. So an answer isn't cut off while money is
+    idle, and an early step can't use up what later ones need.
+    """
+
+    def __init__(self, run_id: str, reserved_usd: float, reasoning: Dict[str, str],
+                 planned: Optional[List[Dict[str, Any]]] = None, research_usd: Optional[float] = None):
         self.run_id = run_id
-        self.remaining = reserved_usd
+        self.purse = Purse(reserved_usd)
         self.reasoning = reasoning or {}
         self.limits = settings_store.get_spending_limits()
-        self._lock = threading.Lock()
         self.refused: List[Dict[str, str]] = []
+        self._lock = threading.RLock()
+        self._planned = [i for i in planned or [] if {"member", "room_usd", "likely_usd"} <= set(i)]
+        self._order = {g: n for n, g in enumerate(dict.fromkeys(group_of(i["stage"]) for i in self._planned))}
+        self._research_left = float("inf") if research_usd is None else research_usd
 
-    def quote(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str], extra_tokens: int = 0) -> Dict[str, Any]:
+    @property
+    def remaining(self) -> float:
+        return self.purse.remaining
+
+    def _claim(self, member: str, stage: str) -> Optional[float]:
+        """What a planned step may use now, taking it off the plan. None if it wasn't planned."""
+        group = group_of(stage)
+        own = next((p for name in (member, base_model(member)) for p in self._planned
+                    if group_of(p["stage"]) == group and p["member"] == name), None)
+        if own is None:
+            return None
+        self._planned.remove(own)
+        if group != "title":  # which runs beside the first step
+            self._planned = [p for p in self._planned if self._order[group_of(p["stage"])] >= self._order[group]]
+        beside = [p for p in self._planned if group_of(p["stage"]) in (group, "title")]
+        worst, others = own["max_cost_usd"], sum(p["max_cost_usd"] for p in beside)
+        if self.remaining < worst + others:  # earlier steps took more than expected: share what is there
+            return max(0.0, self.remaining) * worst / (worst + others)
+        later = [p for p in self._planned if p not in beside]
+        spare = self.remaining - worst - max(others, sum(p["likely_usd"] for p in [own, *beside]) + required(groups_of(later)) - worst)
+        use = lambda p: p["room_usd"] - p["max_cost_usd"]
+        wanted = use(own) + sum(use(p) for p in self._planned)
+        return worst + (spare * use(own) / wanted if spare > 0 and wanted > 0 else 0.0)
+
+    @contextmanager
+    def pot(self, member: str, stage: str, web: bool = False):
+        """
+        Set one model's part of the money aside for its lookups and the answer
+        that follows, so members working at the same time don't take it from
+        each other. What it doesn't use goes back to the run.
+        """
+        with self._lock:
+            share = self._claim(member, stage)
+            usd = max(0.0, min(self.remaining, self.remaining if share is None else share))
+            self.purse.remaining -= usd
+            pot = Purse(usd, web)
+        token = current_pot.set(pot)
+        try:
+            yield pot
+        finally:
+            current_pot.reset(token)
+            with self._lock:
+                self.purse.remaining += pot.remaining
+                pot.remaining, pot.open = 0.0, False
+
+    def quote(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str], extra_tokens: int = 0,
+              cached: bool = False) -> Dict[str, Any]:
         """Worst case of a possible call, project context included. Reserves nothing."""
         max_tokens = output_cap(self.limits, stage, effort or self.reasoning.get(model), base_model(model))
         tokens = messages_tokens(with_project_context(messages, stage)) + extra_tokens
-        return {"usd": call_bound(price_for(model), tokens, max_tokens), "max_tokens": max_tokens, "input_tokens": tokens}
+        return {"usd": call_bound(price_for(model), tokens, max_tokens, cached=cached), "max_tokens": max_tokens, "input_tokens": tokens}
 
-    def begin_call(self, model: str, stage: str, messages: List[Dict[str, Any]],
-                   effort: Optional[str] = None, searches: int = 0, extra_tokens: int = 0) -> Optional[PaidCall]:
-        """Reserve budget for a call. Returns None (and records why) if it must not be sent."""
+    def begin_call(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str] = None, searches: int = 0,
+                   extra_tokens: int = 0, cached: bool = False, keep_usd: Optional[float] = None) -> Optional[PaidCall]:
+        """
+        Reserve money for a call and fix its output limit. Returns None (and
+        records why) if it must not be sent. `keep_usd`: money of its pot this
+        call must leave for what follows; a lookup turn given this may write as
+        much as an answer, because the model may well answer in that turn.
+        """
         member, model = model, base_model(model)
         try:
             price = price_for(model)
@@ -876,40 +634,56 @@ class RunTracker:
             self._record_blocked(model, stage, str(e))
             return None
         effort = effort or self.reasoning.get(member)
-        max_tokens = output_cap(self.limits, stage, effort, model)
-        bound = call_bound(price, messages_tokens(messages) + extra_tokens, max_tokens, searches)
+        tokens = messages_tokens(messages) + extra_tokens
+        planned = output_cap(self.limits, stage, effort, model)
+        pot = current_pot.get()
+        pot = pot if pot is not None and pot.open else None
+        purse = pot or self.purse
+        research = bool(searches) or bool(pot and pot.web)
         with self._lock:
-            if bound > self.remaining + 1e-9:
-                reason = (f"Skipped: could cost up to ${bound:.4f}, more than the ${self.remaining:.4f} "
-                          "left in this run's reservation.")
-                self._record_blocked(model, stage, reason)
+            share = purse.remaining if pot else self._claim(member, stage)
+            left = min(purse.remaining, self._research_left) if research else purse.remaining
+            left -= keep_usd or 0.0
+            max_tokens = planned
+            if not searches:
+                roomy = share is not None and self.limits["flexible_output"] and (stage not in GROUP or keep_usd is not None)
+                room = output_room(planned, stage, effort, model) if roomy else planned
+                context = (models_catalog.get_model(model) or {}).get("context_length")
+                if context:  # question and answer share it
+                    room = min(room, max(planned, int(context) - tokens))
+                max_tokens = _output_for(price, tokens, planned, room, min(left, left if share is None else share), left, cached)
+            bound = call_bound(price, tokens, max_tokens, searches, cached)
+            if bound > left + 1e-9:
+                short = research and self._research_left < purse.remaining
+                self._record_blocked(model, stage, (
+                    f"Skipped: could cost up to ${bound:.4f}, more than the ${max(0.0, left):.4f} "
+                    f"left {'for web research' if short else 'of the amount approved for this run'}."))
                 return None
-            self.remaining -= bound
+            purse.remaining -= bound
+            if research:
+                self._research_left -= bound
         call_id = str(uuid.uuid4())
-        with _lock:
-            conn = _connect()
-            try:
-                conn.execute(
-                    "INSERT INTO calls (id, run_id, model, stage, status, bound_usd, created_at, effort, searches)"
-                    " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-                    (call_id, self.run_id, model, stage, bound, _now(), effort, searches or None),
-                )
-            finally:
-                conn.close()
-        return PaidCall(call_id, bound, price, max_tokens)
+        with connection() as conn:
+            conn.execute(
+                "INSERT INTO calls (id, run_id, model, stage, status, bound_usd, created_at, effort, searches, max_tokens)"
+                " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                (call_id, self.run_id, model, stage, bound, _now(), effort, searches if research else None, max_tokens),
+            )
+        return PaidCall(call_id, bound, price, tokens, max_tokens, purse, research)
 
     def _record_blocked(self, model: str, stage: str, reason: str) -> None:
         self.refused.append({"model": model, "stage": stage, "reason": reason})
-        with _lock:
-            conn = _connect()
-            try:
-                conn.execute(
-                    "INSERT INTO calls (id, run_id, model, stage, status, bound_usd, error, created_at, finished_at)"
-                    " VALUES (?, ?, ?, ?, 'blocked', 0, ?, ?, ?)",
-                    (str(uuid.uuid4()), self.run_id, model, stage, reason, _now(), _now()),
-                )
-            finally:
-                conn.close()
+        with connection() as conn:
+            conn.execute(
+                "INSERT INTO calls (id, run_id, model, stage, status, bound_usd, error, created_at, finished_at)"
+                " VALUES (?, ?, ?, ?, 'blocked', 0, ?, ?, ?)",
+                (str(uuid.uuid4()), self.run_id, model, stage, reason, _now(), _now()),
+            )
+
+    def note_generation(self, call: PaidCall, generation_id: str) -> None:
+        """The provider's id for a request, stored while it runs: if the outcome never arrives, its cost can be looked up."""
+        with connection() as conn:
+            conn.execute("UPDATE calls SET generation_id = ? WHERE id = ?", (generation_id, call.id))
 
     def finish_call(
         self,
@@ -919,42 +693,45 @@ class RunTracker:
         http_status: Optional[int] = None,
         error: Optional[str] = None,
         generation_id: Optional[str] = None,
+        served_model: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> float:
         """
-        Record the outcome and return what it counts against the reservation. status: 'ok' (response received), 'rejected'
-        (provider refused before generating; not billed) or 'unknown'.
+        Record the outcome and return what it counts against the approved maximum. status: 'ok' (response received),
+        'rejected' (provider refused before generating; not billed) or 'unknown'.
         """
         cost = source = None
-        prompt_tokens = completion_tokens = reasoning_tokens = searches = None
+        prompt_tokens = completion_tokens = reasoning_tokens = cached_tokens = searches = None
         if usage:
             prompt_tokens = usage.get("prompt_tokens")
             completion_tokens = usage.get("completion_tokens")
             reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
-            found = (usage.get("server_tool_use") or {}).get("web_search_requests")
-            searches = found if isinstance(found, int) else None
+            cached_tokens = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+            searches = _searches_reported(usage)
             if isinstance(usage.get("cost"), (int, float)):
                 cost, source = float(usage["cost"]), "provider"
+                if usage.get("is_byok"):  # with an own provider key, that provider bills the rest directly
+                    upstream = (usage.get("cost_details") or {}).get("upstream_inference_cost")
+                    cost += float(upstream) if isinstance(upstream, (int, float)) else 0.0
             elif isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
-                cost = (prompt_tokens * call.price["input"] + completion_tokens * call.price["output"]) / 1_000_000
+                rate_in, rate_out = rates(call.price, prompt_tokens)
+                cost = (prompt_tokens * rate_in + completion_tokens * rate_out) / 1_000_000
                 cost += (searches or 0) * WEB_SEARCH_MAX_PRICE_USD
                 cost, source = round(cost + call.price["request"], 8), "computed"
 
-        with _lock:
-            conn = _connect()
-            try:
-                conn.execute(
-                    "UPDATE calls SET status = ?, cost_usd = ?, cost_source = ?, prompt_tokens = ?,"
-                    " completion_tokens = ?, reasoning_tokens = ?, generation_id = ?, http_status = ?,"
-                    " error = ?, finished_at = ?, searches = COALESCE(?, searches) WHERE id = ?",
-                    (status, cost, source, prompt_tokens, completion_tokens, reasoning_tokens,
-                     generation_id, http_status, error, _now(), searches, call.id),
-                )
-            finally:
-                conn.close()
+        with connection() as conn:
+            conn.execute(
+                "UPDATE calls SET status = ?, cost_usd = ?, cost_source = ?, prompt_tokens = ?,"
+                " completion_tokens = ?, reasoning_tokens = ?, cached_tokens = ?, generation_id = COALESCE(?, generation_id),"
+                " http_status = ?, error = ?, finished_at = ?, searches = COALESCE(?, searches), served_model = ?, provider = ?"
+                " WHERE id = ?",
+                (status, cost, source, prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens,
+                 generation_id, http_status, error, _now(), searches, served_model, provider, call.id),
+            )
 
-        # Return unused budget so later stages can use it. A call that cost
-        # more than its bound uses up the excess too, so the run as a whole
-        # stays within its reservation (later calls are refused instead).
+        # Unused money returns for later steps. A call that cost more than its
+        # bound uses up the excess too, so the run as a whole stays within what
+        # was approved (later calls are refused instead).
         if status == "rejected":
             counted = 0.0
         elif status == "ok" and cost is not None:
@@ -962,8 +739,18 @@ class RunTracker:
         else:
             counted = call.bound
         with self._lock:
-            self.remaining += call.bound - counted
+            (call.purse if call.purse.open else self.purse).remaining += call.bound - counted
+            if call.research:
+                self._research_left += call.bound - counted
         return counted
+
+
+def _searches_reported(usage: Dict[str, Any]) -> Optional[int]:
+    for key in ("server_tool_use_details", "server_tool_use"):
+        found = (usage.get(key) or {}).get("web_search_requests")
+        if isinstance(found, int):
+            return found
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -971,12 +758,12 @@ class RunTracker:
 # ---------------------------------------------------------------------------
 
 def _load_runs(conn: sqlite3.Connection, where: str = "", params: tuple = ()) -> List[Dict[str, Any]]:
+    """Runs, newest first, with their calls."""
     runs = conn.execute(f"SELECT * FROM runs {where} ORDER BY created_at DESC, rowid DESC", params).fetchall()
-    out = []
-    for run in runs:
-        calls = conn.execute("SELECT * FROM calls WHERE run_id = ? ORDER BY created_at", (run["id"],)).fetchall()
-        out.append({"run": run, "calls": calls})
-    return out
+    calls: Dict[str, List[sqlite3.Row]] = {run["id"]: [] for run in runs}
+    for call in conn.execute(f"SELECT * FROM calls WHERE run_id IN (SELECT id FROM runs {where}) ORDER BY created_at, rowid", params):
+        calls[call["run_id"]].append(call)
+    return [{"run": run, "calls": calls[run["id"]]} for run in runs]
 
 
 def _empty_totals() -> Dict[str, float]:
@@ -1000,7 +787,7 @@ def _add_run(totals: Dict[str, float], run: sqlite3.Row, calls: List[sqlite3.Row
 
 
 def _round(d: Dict[str, float]) -> Dict[str, float]:
-    return {k: round(v, 6) for k, v in d.items()}
+    return {k: round(v, 6) if isinstance(v, float) else v for k, v in d.items()}
 
 
 def run_summary(run: sqlite3.Row, calls: List[sqlite3.Row]) -> Dict[str, Any]:
@@ -1028,6 +815,9 @@ def run_summary(run: sqlite3.Row, calls: List[sqlite3.Row]) -> Dict[str, Any]:
         "created_at": run["created_at"],
         "finished_at": run["finished_at"],
         "reserved_usd": run["reserved_usd"],
+        "assignment_id": run["assignment_id"] or run["id"],
+        "exception_usd": run["exception_usd"],
+        "typical_usd": json.loads(run["estimate_json"]).get("typical_usd"),
         "totals": _round(totals),
         "by_model": [{"model": k, **_round(v)} for k, v in by_model.items()],
         "by_stage": [{"stage": k, **_round(v)} for k, v in by_stage.items()],
@@ -1038,7 +828,8 @@ def run_summary(run: sqlite3.Row, calls: List[sqlite3.Row]) -> Dict[str, Any]:
             "cost_usd": c["cost_usd"], "cost_source": c["cost_source"],
             "prompt_tokens": c["prompt_tokens"], "completion_tokens": c["completion_tokens"],
             "reasoning_tokens": c["reasoning_tokens"], "error": c["error"],
-            "effort": c["effort"], "searches": c["searches"],
+            "effort": c["effort"], "searches": c["searches"], "max_tokens": c["max_tokens"],
+            "cached_tokens": c["cached_tokens"], "served_model": c["served_model"], "provider": c["provider"],
         } for c in calls],
     }
 
@@ -1051,6 +842,11 @@ def runs_for_conversation(conversation_id: str) -> List[Dict[str, Any]]:
         finally:
             conn.close()
     return [run_summary(r["run"], r["calls"]) for r in reversed(rows)]
+
+
+def is_active(conversation_id: str) -> bool:
+    with connection() as conn:
+        return conn.execute("SELECT 1 FROM runs WHERE conversation_id = ? AND status = 'active' LIMIT 1", (conversation_id,)).fetchone() is not None
 
 
 def get_run(run_id: str) -> Optional[Dict[str, Any]]:
@@ -1160,7 +956,59 @@ def summary(titles: Optional[Dict[str, str]] = None, breakdown_period: str = "mo
             key=lambda x: x["last_run_at"], reverse=True,
         )[:100],
         "recent_runs": [run_summary(r["run"], r["calls"]) for r in rows[:20]],
+        "accuracy": _accuracy([r for r in rows if r["run"]["created_at"] >= since]),
+        # Calls still counted at their worst case because their outcome never arrived
+        "unsettled": sum(1 for r in rows for c in r["calls"] if c["status"] == "unknown" and c["generation_id"]),
     }
+
+
+LEARN_FROM = 40       # latest finished runs of a kind that are compared
+LEARN_AFTER = 5       # fewer say too little
+
+
+def experience(kind: str) -> Optional[Dict[str, Any]]:
+    """
+    How the first guess of a usual cost compared with what this app's own
+    finished runs of a kind really cost: {"factor", "runs"}, or None while there
+    are too few. Only the "usually about" figure follows it, never a limit.
+    """
+    with connection() as conn:
+        rows = conn.execute(
+            f"SELECT estimate_json, {_RUN_AMOUNT} AS spent FROM runs WHERE kind = ? AND status = 'completed'"
+            " AND NOT EXISTS (SELECT 1 FROM calls WHERE run_id = runs.id AND status IN ('unknown', 'blocked'))"
+            " ORDER BY created_at DESC LIMIT ?", (kind, LEARN_FROM)).fetchall()
+    guesses = [(json.loads(r["estimate_json"]).get("typical_base_usd"), r["spent"]) for r in rows]
+    ratios = [spent / guess for guess, spent in guesses if guess and spent]
+    if len(ratios) < LEARN_AFTER:
+        return None
+    return {"factor": round(min(5.0, max(0.2, statistics.median(ratios))), 3), "runs": len(ratios)}
+
+
+def with_experience(estimate: Dict[str, Any], kind: str) -> Dict[str, Any]:
+    """The estimate with its usual cost corrected by experience(). What is reserved stays as it was."""
+    known = experience(kind)
+    factor = known["factor"] if known else 1.0
+    scaled = lambda rows: [{**r, "typical_usd": round(r["typical_usd"] * factor, 6)} for r in rows]  # noqa: E731
+    return {**estimate, "typical_base_usd": estimate["typical_usd"], "typical_runs": known["runs"] if known else 0,
+            "typical_usd": min(estimate["total_usd"], round(estimate["typical_usd"] * factor, 6)),
+            "by_model": scaled(estimate["by_model"]), "by_stage": scaled(estimate["by_stage"]),
+            "reasoning_usd": round(estimate["reasoning_usd"] * factor, 6)}
+
+
+def _accuracy(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Approved, expected and actual cost of finished runs, so the owner can judge the estimates."""
+    out = {"runs": 0, "approved_usd": 0.0, "expected_usd": 0.0, "actual_usd": 0.0, "over_approved": 0}
+    for r in rows:
+        expected = json.loads(r["run"]["estimate_json"]).get("typical_usd")
+        if r["run"]["status"] != "completed" or not expected:
+            continue
+        spent = _run_amount(r["run"], r["calls"])
+        out["runs"] += 1
+        out["approved_usd"] += r["run"]["reserved_usd"]
+        out["expected_usd"] += expected
+        out["actual_usd"] += spent
+        out["over_approved"] += spent > r["run"]["reserved_usd"] + 1e-6
+    return _round(out)
 
 
 def limit_status() -> Dict[str, Any]:
@@ -1178,6 +1026,7 @@ def limit_status() -> Dict[str, Any]:
             conn.close()
     return {
         "research_day_spent_usd": research, "research_daily_limit_usd": limits["research_daily_limit_usd"],
+        "autonomous_on": autonomous_on(limits), "autonomous_per_assignment_usd": limits["autonomous_per_assignment_usd"],
         "autonomous_day_spent_usd": agents["day"], "autonomous_daily_usd": limits["autonomous_daily_usd"],
         "autonomous_month_spent_usd": agents["month"], "autonomous_monthly_usd": limits["autonomous_monthly_usd"],
         "day_spent_usd": day, "daily_limit_usd": limits["daily_limit_usd"],
@@ -1207,7 +1056,7 @@ async def get_balance(force: bool = False) -> Dict[str, Any]:
             return _balance_cache["value"]
         result: Dict[str, Any] = {
             "available": False, "credits_remaining_usd": None, "total_credits_usd": None,
-            "key_limit_remaining_usd": None, "key_limit_usd": None, "error": None,
+            "key_limit_remaining_usd": None, "key_limit_usd": None, "key_day_usd": None, "key_month_usd": None, "error": None,
             "checked_at": _now(),
         }
         if not OPENROUTER_API_KEY:
@@ -1235,6 +1084,11 @@ async def get_balance(force: bool = False) -> Dict[str, Any]:
                             result["key_limit_remaining_usd"] = round(data["limit_remaining"], 6)
                         if isinstance(data.get("limit"), (int, float)):
                             result["key_limit_usd"] = round(data["limit"], 6)
+                        # What OpenRouter itself counted for this key, in UTC days and months
+                        for period, field in (("day", "usage_daily"), ("month", "usage_monthly")):
+                            if isinstance(data.get(field), (int, float)):
+                                own_key = data.get(f"byok_{field}")
+                                result[f"key_{period}_usd"] = round(data[field] + (own_key if isinstance(own_key, (int, float)) else 0.0), 6)
                     except Exception as e:
                         errors.append(f"key: {type(e).__name__}")
             except Exception as e:
@@ -1246,3 +1100,67 @@ async def get_balance(force: bool = False) -> Dict[str, Any]:
                 result["error"] = "OpenRouter balance unavailable (" + ", ".join(errors) + ")"
         _balance_cache.update(value=result, at=time.time())
         return result
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation (read-only lookups, only when the owner asks)
+# ---------------------------------------------------------------------------
+
+RECONCILE_CALLS = 60
+
+
+async def _generation(client: httpx.AsyncClient, generation_id: str) -> Optional[Dict[str, Any]]:
+    """OpenRouter's own record of one request, or None if it has none (yet)."""
+    r = await client.get(OPENROUTER_GENERATION_URL, params={"id": generation_id}, headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"})
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    data = r.json().get("data") or {}
+    return data if isinstance(data.get("total_cost"), (int, float)) else None
+
+
+async def reconcile() -> Dict[str, Any]:
+    """
+    Settle calls that are still counted at their worst case, by asking
+    OpenRouter what each really cost, and compare the ledger with OpenRouter's
+    own totals for the key. Sends no model request and costs nothing.
+    """
+    result: Dict[str, Any] = {"settled": 0, "released_usd": 0.0, "not_found": 0, "error": None, "ledger": None, "provider": None}
+    if not OPENROUTER_API_KEY:
+        return {**result, "error": "OPENROUTER_API_KEY is not set"}
+    with connection() as conn:
+        open_calls = conn.execute(
+            "SELECT calls.id, generation_id, bound_usd FROM calls JOIN runs ON runs.id = run_id WHERE runs.status != 'active'"
+            " AND generation_id IS NOT NULL AND (calls.status = 'unknown' OR (calls.status = 'ok' AND cost_usd IS NULL))"
+            " ORDER BY calls.created_at DESC LIMIT ?", (RECONCILE_CALLS,)).fetchall()
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            for call in open_calls:
+                found = await _generation(client, call["generation_id"])
+                if found is None:
+                    result["not_found"] += 1
+                    continue
+                cost = float(found["total_cost"])
+                upstream = found.get("upstream_inference_cost")
+                if found.get("is_byok") and isinstance(upstream, (int, float)):
+                    cost += float(upstream)
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE calls SET status = 'ok', cost_usd = ?, cost_source = 'provider', prompt_tokens = COALESCE(?, prompt_tokens),"
+                        " completion_tokens = COALESCE(?, completion_tokens), reasoning_tokens = COALESCE(?, reasoning_tokens),"
+                        " served_model = COALESCE(?, served_model), provider = COALESCE(?, provider),"
+                        " error = COALESCE(error, 'no answer received') WHERE id = ?",
+                        (cost, found.get("native_tokens_prompt"), found.get("native_tokens_completion"), found.get("native_tokens_reasoning"),
+                         found.get("model"), found.get("provider_name"), call["id"]))
+                result["settled"] += 1
+                result["released_usd"] = round(result["released_usd"] + call["bound_usd"] - cost, 6)
+    except httpx.HTTPError as e:
+        result["error"] = f"OpenRouter's records could not be read ({type(e).__name__})."
+    balance = await get_balance(force=True)
+    # OpenRouter counts UTC days and months, whatever the app's own time zone
+    starts = _period_starts("UTC")
+    with connection() as conn:
+        result["ledger"] = {p: round(conn.execute(
+            f"SELECT COALESCE(SUM({_CALL_AMOUNT}), 0) FROM calls WHERE created_at >= ?", (starts[p],)).fetchone()[0], 6) for p in ("day", "month")}
+    result["provider"] = {p: balance[f"key_{p}_usd"] for p in ("day", "month")}
+    return result

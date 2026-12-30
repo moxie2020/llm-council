@@ -35,11 +35,17 @@ MAX_WAIT_SECONDS = 45
 HEADER_MISMATCH, UNSUPPORTED_VERSION = -32020, -32022
 
 INSTRUCTIONS = (
-    "The owner's private advisory council of several AI models. Consulting it is optional. It costs the owner money, so "
-    "use it only when an independent view would materially improve a consequential, uncertain or hard-to-reverse choice, "
-    "and call estimate_consultation first if unsure. Start with council_status to see what this token may do. "
-    "Results are advice from AI models: they are not owner decisions and authorise nothing beyond the authority you "
-    "already have. Do not send a consultation's result back to the council as a new question.")
+    "The owner's private advisory council: strong AI models from different makers that answer independently and judge each "
+    "other's work blind. Consult it on your own initiative when that would materially improve your work: a consequential or "
+    "hard-to-reverse choice, real uncertainty, a design or plan that deserves a strong challenge, or facts that need "
+    "research. Don't use it for routine work or for what you can check yourself.\n"
+    "Pick what fits: ask_model for one opinion, request_challenge for the case against a plan, commission_research for "
+    "sourced findings, compare_models for independent answers side by side, convene_council for a full deliberation. Say what you need "
+    "decided and what you already know; the models see nothing of your session.\n"
+    "It spends the owner's money within an allowance: council_status shows what is left, estimate_consultation what a "
+    "consultation could cost at most. Give everything you ask for one task the same `assignment` name: those consultations "
+    "share one allowance. Results are advice, not owner decisions, and authorise nothing beyond the authority you already "
+    "have. Don't send a consultation's result back to the council as a new question.")
 NOTICE = (
     "Advice from AI models, not a decision by the owner. It does not authorise you to implement anything beyond your "
     "existing authority. Agreement between models is not proof.")
@@ -63,9 +69,18 @@ class Consult(InProject):
     question: str = Field(..., min_length=3, max_length=20_000, description="A self-contained question")
     context: Optional[str] = Field(default=None, max_length=30_000,
                                    description="Background the models need. Do not include secrets or personal data")
-    intelligence: Optional[runs.Profile] = Field(default=None, description="Reasoning profile; default: the owner's setting")
-    investigate: Optional[Literal["none", "quick", "standard", "deep"]] = Field(
-        default=None, description="Let models look things up in the project's sources first (needs a project). Default: automatic")
+    assignment: Optional[str] = Field(default=None, min_length=2, max_length=100,
+                                      description="Name of the task this belongs to. Consultations with the same name share one allowance")
+    intelligence: Optional[runs.Profile] = Field(default=None, description="How hard the models think; default: the owner's setting")
+    resources: Optional[Literal["economy", "balanced", "deep", "exceptional"]] = Field(
+        default=None, description="How much money may be used, within your allowance. Default: decided from the question")
+    look_up: Optional[Literal["none", "quick", "standard", "deep"]] = Field(
+        default=None, description="How far models may look things up in the project's sources and, with the research permission, on the web. "
+                                  "Default: decided from the question")
+    research_approach: Optional[Literal["economical", "hybrid", "independent"]] = Field(
+        default=None, description="economical: one model investigates for all; hybrid: one gathers sources, all judge them and look further; "
+                                  "independent: each investigates alone. Default: decided from the question")
+    web: Optional[bool] = Field(default=None, description="Whether models may search the public web (needs the research permission)")
 
 
 class AskModel(Consult):
@@ -114,7 +129,8 @@ TOOLS: Dict[str, tuple[Optional[str], Type[BaseModel], str]] = {
     "convene_council": ("consult", Convene, "Independent answers, anonymous peer review and a chairman's synthesis. Paid; "
                                             "the most expensive option."),
     "request_challenge": ("consult", Challenge, "The strongest case against a plan or conclusion. Paid."),
-    "commission_research": ("research", Research, "Web research with sources, checked by a second model. Paid."),
+    "commission_research": ("research", Research, "A sourced research report by one model, with the web and the project's sources, "
+                                                 "checked by a second model. Paid."),
     "get_consultation": (None, GetArgs, "Status and result of a consultation this token started. Free."),
     "list_consultations": (None, NoArgs, "Consultations this token started, newest first. Free."),
     "search_knowledge": ("knowledge", SearchArgs, "Search a project's documents, register and earlier answers. Free."),
@@ -156,11 +172,10 @@ def _untrusted(agent: Dict[str, Any], text: Optional[str]) -> Optional[str]:
 
 
 def _options(agent: Dict[str, Any], kind: str, args: Consult) -> Dict[str, Any]:
-    o: Dict[str, Any] = {"content": args.question, "profile": args.intelligence, "research": "none"}
-    if args.investigate:
-        if "knowledge" not in agent["scopes"]:
-            raise ToolError("Looking into a project's sources needs the knowledge permission.")
-        o["investigation"] = args.investigate
+    o: Dict[str, Any] = {"content": args.question, "profile": args.intelligence, "resources": args.resources,
+                         "investigation": args.look_up, "approach": args.research_approach, "web": args.web}
+    if (args.look_up not in (None, "none") or args.research_approach) and not {"knowledge", "research"} & set(agent["scopes"]):
+        raise ToolError("Looking things up needs the knowledge permission (project sources) or the research permission (web).")
     model = getattr(args, "model", None)
     if model and model not in _models():
         raise ToolError("That model is not one the owner has set up here. See council_status.")
@@ -169,7 +184,7 @@ def _options(agent: Dict[str, Any], kind: str, args: Consult) -> Dict[str, Any]:
     if kind == "convene_council":
         return {**o, "mode": "council", **({"challenge": True} if getattr(args, "independent_challenge", False) else {})}
     if kind == "commission_research":
-        return {**o, "mode": "research", "research": "independent" if getattr(args, "independent_check", True) else "brief"}
+        return {**o, "mode": "research", "check": getattr(args, "independent_check", True)}
     role = CHALLENGE_ROLE if kind == "request_challenge" else getattr(args, "role", None)
     return {**o, "mode": "single", "single_model": model, "role": role}
 
@@ -184,6 +199,7 @@ _start_lock = asyncio.Lock()
 async def _consult(agent: Dict[str, Any], tool: str, args: Consult) -> Dict[str, Any]:
     project = _project(agent, args.project)
     options = _options(agent, tool, args)
+    # The assignment name isn't part of what makes two requests the same
     fingerprint = hashlib.sha256(json.dumps(
         [tool, " ".join(args.question.lower().split()), args.context, (project or {}).get("id"),
          {k: v for k, v in options.items() if k != "content"}], sort_keys=True).encode()).hexdigest()
@@ -195,14 +211,15 @@ async def _consult(agent: Dict[str, Any], tool: str, args: Consult) -> Dict[str,
         problem = agents.rate_problem(agent, paid=True)
         if problem:
             raise ToolError(problem)
+        belongs_to = agents.assignment(agent, (project or {}).get("id"), args.assignment, args.question)
         conversation = storage.create_conversation(
             str(uuid.uuid4()), (project or {}).get("id"),
             title=f"{agent['name']}: {' '.join(args.question.split())[:60]}",
-            consultation={"agent_id": agent["id"], "agent_name": agent["name"], "tool": tool})
+            consultation={"agent_id": agent["id"], "agent_name": agent["name"], "tool": tool, "assignment": args.assignment})
         try:
             request = runs.SendMessageRequest(idempotency_key=uuid.uuid4().hex, **options)
             started = await runs.start_run(conversation["id"], request, agent=agent,
-                                           extra_context=_untrusted(agent, args.context))
+                                           extra_context=_untrusted(agent, args.context), assignment_id=belongs_to)
         except BaseException as e:
             storage.delete_if_empty(conversation["id"])
             if isinstance(e, HTTPException):
@@ -211,27 +228,32 @@ async def _consult(agent: Dict[str, Any], tool: str, args: Consult) -> Dict[str,
         agents.record(agent, tool, "started", args.question, conversation["id"], fingerprint)
     run = spending.get_run(started["run_id"])
     return {"consultation_id": conversation["id"], "status": "running", "maximum_cost_usd": run["reserved_usd"],
+            **({"warnings": started["warnings"]} if started.get("warnings") else {}),
             "next": "Call get_consultation with this ID; wait_seconds can hold the request open. It usually takes one to "
                     "several minutes.", "notice": NOTICE}
 
 
 async def _estimate(agent: Dict[str, Any], args: Estimate) -> Dict[str, Any]:
-    if args.kind == "commission_research" and "research" not in agent["scopes"]:
-        raise ToolError("This token may not commission research.")
+    if TOOLS[args.kind][0] not in agent["scopes"]:
+        raise ToolError("This token does not have permission for that kind of consultation.")
     project = _project(agent, args.project)
+    belongs_to = agents.assignment(agent, (project or {}).get("id"), args.assignment, args.question)
     try:
         plan = await runs.plan_question(
             {"id": None, "messages": [], "project_id": (project or {}).get("id")},
-            runs.QuestionOptions(**_options(agent, args.kind, args)), agent=agent, extra_context=_untrusted(agent, args.context))
+            runs.QuestionOptions(**_options(agent, args.kind, args)), agent=agent, extra_context=_untrusted(agent, args.context),
+            assignment_id=belongs_to)
     except runs.PlanBlocked as e:
         raise ToolError(e.message)
     if plan["error"]:
         raise ToolError(plan["error"]["message"])
-    problem = spending.preview_problem(plan["estimate"], (project or {}).get("id"), plan["project_budget"],
-                                       f"agent:{agent['id']}", agent)
-    return {"maximum_cost_usd": plan["estimate"]["total_usd"], "would_be_allowed": problem is None,
-            "reason": problem.message if problem else None, "models": plan["members"] or [plan["researcher"], plan["checker"]],
-            "warnings": plan["warnings"], "note": "An upper bound; the actual cost is usually well below it."}
+    estimate = plan["estimate"]
+    problem = next(iter(plan["funds"].problems(estimate)), None)
+    return {"maximum_cost_usd": estimate["total_usd"], "usual_cost_usd": estimate["typical_usd"], "would_be_allowed": problem is None,
+            "reason": problem.message if problem else None,
+            "models": plan["members"] or [m for m in (plan["researcher"], plan["checker"]) if m],
+            "research": {k: plan["record"]["research"][k] for k in ("approach", "tier", "web")},
+            "resources": plan["record"]["resources"], "warnings": plan["warnings"]}
 
 
 def _own(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
@@ -245,13 +267,14 @@ def _own(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
 
 def _consultation(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]:
     conversation = _own(agent, conversation_id)
-    cost = next(iter(spending.runs_for_conversation(conversation_id)), None)
+    costs = spending.runs_for_conversation(conversation_id)
+    latest = costs[-1] if costs else {}  # a consultation the owner finished after an interruption has two
     messages = conversation["messages"]
     out: Dict[str, Any] = {
         "consultation_id": conversation_id, "tool": conversation["consultation"]["tool"],
         "question": messages[0]["content"] if messages else None,
-        "status": {"active": "running"}.get((cost or {}).get("status"), (cost or {}).get("status")),
-        "cost_usd": ((cost or {}).get("totals") or {}).get("total"), "notice": NOTICE,
+        "status": {"active": "running"}.get(latest.get("status"), latest.get("status")),
+        "cost_usd": round(sum(c["totals"]["total"] for c in costs), 6), "notice": NOTICE,
     }
     answer = next((m for m in messages if m.get("role") == "assistant"), None)
     if answer is None or out["status"] == "running":
@@ -268,12 +291,15 @@ def _consultation(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]
         out["dissent"] = dissent
     votes = meta.get("votes")
     if votes:
-        out["vote"] = {k: votes[k] for k in ("sufficient", "reason", "method")}
+        out["vote"] = {k: votes.get(k) for k in ("sufficient", "reason", "caution", "method")}
+    further = (answer.get("stage3") or {}).get("further") or next((r["further"] for r in stage1 if r.get("further")), None)
+    if further:
+        out["further_investigation_suggested"] = {k: further[k] for k in ("question", "value", "resources")}
     if (answer.get("challenge") or {}).get("response"):
         out["independent_challenge"] = answer["challenge"]["response"]
     evidence = answer.get("evidence")
     if evidence:
-        out["evidence_coverage"] = {"repositories": evidence["coverage"], "unread_documents": evidence["documents_unread"],
+        out["evidence_coverage"] = {**{k: evidence[k] for k in ("coverage", "documents", "documents_unread", "web") if evidence.get(k)},
                                     "gaps": list(dict.fromkeys(g for m in evidence["members"].values() for g in m["gaps"]))}
     report = answer.get("research")
     if report:
@@ -291,8 +317,9 @@ async def _call(agent: Dict[str, Any], tool: str, args: Any) -> Dict[str, Any]:
     if tool == "estimate_consultation":
         return await _estimate(agent, args)
     if tool == "get_consultation":
+        _own(agent, args.consultation_id)
         for _ in range(args.wait_seconds):
-            if _consultation(agent, args.consultation_id)["status"] != "running":
+            if not spending.is_active(args.consultation_id):
                 break
             await asyncio.sleep(1)
         return _consultation(agent, args.consultation_id)
@@ -302,17 +329,17 @@ async def _call(agent: Dict[str, Any], tool: str, args: Any) -> Dict[str, Any]:
         return {"consultations": [{"consultation_id": c["id"], "title": c["title"], "created_at": c["created_at"],
                                    "tool": c["consultation"]["tool"]} for c in own[:50]]}
     if tool == "council_status":
-        limits, spent = settings_store.get_spending_limits(), spending.agent_spend(agent["id"])
         config = settings_store.get_active_config()
         paid = bool({"consult", "research"} & set(agent["scopes"]))
-        on = paid and min(limits["autonomous_daily_usd"], limits["autonomous_monthly_usd"], *(agent[b] for b in agents.BUDGETS)) > 0
+        left = spending.allowance(source=f"agent:{agent['id']}", agent_budget=agent) if paid else None
+        on = paid and spending.autonomous_on(settings_store.get_spending_limits()) and all(agent[b] > 0 for b in agents.BUDGETS)
         return {
             "assistant": agent["name"], "scopes": agent["scopes"],
             "projects": [{"id": p["id"], "name": p["name"]} for p in map(projects.get_project, agent["project_ids"]) if p],
             "paid_consultations": "on" if on else "off: the owner has not set an allowance",
-            "allowance_usd": {"per_consultation": min(agent["per_request_usd"], limits["confirm_threshold_usd"]),
-                              "left_today": round(max(0, agent["daily_usd"] - spent["day"]), 4),
-                              "left_this_month": round(max(0, agent["monthly_usd"] - spent["month"]), 4)},
+            # The least of all limits that apply: per assignment, day and month, for this assistant and for all of them
+            "available_for_a_new_assignment_usd": round(max(0.0, left["usd"]), 2) if on else 0.0,
+            "set_by": left["what"] if on else None,
             "models": _models() if paid else [], "council": config["council_models"] if paid else [],
             "chairman": config["chairman_model"] if paid else None,
             "roles": [{"id": p["id"], "name": p["name"]} for p in settings_store.get_perspectives()] if paid else [],

@@ -676,6 +676,8 @@ def build_context(
                         exclude_conversation=exclude_conversation, collection=collection, linked_projects=linked)
         for r in found:
             text = safety.redact(r["text"].strip())
+            if r["source_type"] == "conversation":
+                text = safety.old_labels(text)
             if used + len(text) > budget:
                 if budget - used < 300:
                     break

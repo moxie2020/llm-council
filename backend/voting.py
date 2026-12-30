@@ -58,15 +58,17 @@ def criteria_for(question: str, limit: int = 6) -> List[str]:
 
 # --- Concealing authorship ---------------------------------------------------------------
 
-_PRODUCTS = (r"Claude(?: \w+ ?[\d.]*)?|ChatGPT|GPT[- ]?\d[\w.\-]*(?: \w+)?|Gemini(?: [\d.]+(?: \w+)?)?|Grok(?:[- ]?\d+)?|Llama(?:[- ]?\d+)?"
-             r"|Mistral|DeepSeek")
-_MAKERS = r"Anthropic|OpenAI|Google(?: DeepMind)?|xAI|Meta(?: AI)?|Mistral AI"
+# Only plain statements of who is writing are withheld. An answer about these products keeps every word of its content.
+_PRODUCTS = (r"(?:Claude(?: (?:Opus|Sonnet|Haiku|Fable|Mythos))?|ChatGPT|GPT|Gemini|Grok|Llama|Mistral|DeepSeek)(?:[- ]?\d[\d.]*\w?)?"
+             r"(?: (?:Astra|Neon|Pro|Flash|Ultra|Mini|Nano|Turbo))?")
+_MAKERS = r"(?:Anthropic|OpenAI|Google(?: DeepMind)?|xAI|Meta(?: AI)?|Mistral AI|DeepSeek)"
+_AI = r"(?:an? )?(?:(?:AI|large language|language) )?(?:model|assistant|AI)"
+_MADE = rf"(?:made|built|created|developed|trained) by {_MAKERS}"
 _IDENTITY = [
-    re.compile(rf"\b(I am|I'm|I’m|my name is)\s+(?:an? )?[^.\n]{{0,30}}?\b(?:{_PRODUCTS})\b(?:,? (?:made|built|created|developed|trained) by "
-               rf"(?:{_MAKERS}))?", re.I),
-    re.compile(rf"\b(I am|I'm|I’m|I was)\s+[^.\n]{{0,40}}?\b(?:made|built|created|developed|trained) by (?:{_MAKERS})\b", re.I),
-    re.compile(rf"\b(as)\s+(?:an? )?(?:(?:AI|large language|language) (?:model|assistant)[^.\n,]{{0,30}}?\b(?:{_PRODUCTS}|{_MAKERS})\b"
-               rf"|(?:{_PRODUCTS})(?=,))", re.I),
+    re.compile(rf"\b(I am|I'm|I’m|my name is) (?:{_AI} (?:called|named|based on) |{_MAKERS}['’]s )?{_PRODUCTS}\b(?!['’])"
+               rf"(?:,? (?:{_AI} )?{_MADE})?", re.I),
+    re.compile(rf"\b(I am|I'm|I’m|I was) (?:{_AI} )?{_MADE}\b", re.I),
+    re.compile(rf"\b(as) (?:{_AI} (?:called |named |(?:from|by) {_MAKERS}|{_MADE}))?(?:{_PRODUCTS})?(?<!as )(?=, (?:I|my)\b)", re.I),
 ]
 
 
@@ -77,8 +79,9 @@ def conceal(result: Dict[str, Any]) -> str:
         text = pattern.sub(lambda m: f"{m[1]} [identity withheld]", text)
     role = (result.get("perspective") or {}).get("name")
     if role:
-        name = re.escape(role).replace("'", "['’]")
-        text = re.sub(rf"\b(as|speaking as|in my role as)\s+(?:the|an?|your)\s+(?:council['’]s\s+)?{name}\b", r"\1 [role withheld]", text, flags=re.I)
+        name = r"(?:the|an?|your) (?:council['’]s )?" + re.escape(role).replace("'", "['’]")
+        text = re.sub(rf"\b(speaking as|in my role as) {name}\b|\b(as) {name}(?=,? I\b)",
+                      lambda m: f"{m[1] or m[2]} [role withheld]", text, flags=re.I)
     return re.sub(r"\bmy (?:assigned )?(?:perspective|role)\b", "my view", text, flags=re.I)
 
 
@@ -230,16 +233,21 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
 
     share: Dict[tuple, float] = {}
     judges: Dict[str, set] = {label: set() for label in author}
+    per_pair: List[int] = []
     unjudged = []
     for x, y in combinations(sorted(author), 2):
         won = total = 0.0
+        pair = set()
         for b in counted:
             place = {label: i for i, tier in enumerate(b["tiers"]) for label in tier}
             if x in place and y in place:
                 total += b["weight"]
                 won += b["weight"] * (0.5 if place[x] == place[y] else float(place[x] < place[y]))
-                for label in (x, y):
-                    judges[label].add(base_model(b["model"]))
+                pair.add(base_model(b["model"]))
+        for label in (x, y):
+            judges[label] |= pair
+        if author[x] != author[y]:
+            per_pair.append(len(pair))
         if total:
             share[x, y], share[y, x] = won / total, 1 - won / total
         else:
@@ -275,6 +283,12 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
             r["tied"] = sum(1 for o in ranked if o["score"] == r["score"]) > 1
             r["rankings_count"] = len(r["positions"])
 
+    fewest = min(per_pair, default=0)
+    caution = None
+    if ranked and fewest == 1:
+        caution = ("At least one comparison was decided by a single independent model, so this order is a few separate opinions, not a consensus. "
+                   "With three distinct models every pair has only one neutral judge; a fourth distinct model gives each pair two.")
+
     criteria: Dict[str, Dict[str, List[int]]] = {}
     components = []
     for e in evaluations:
@@ -286,7 +300,8 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
         components += [{**c, "by": e["model"]} for c in e.get("components") or []]
     components.sort(key=lambda c: (-c["rating"], c["label"]))
     return {
-        "method": METHOD, "sufficient": reason is None, "reason": reason, "independent_voters": voters,
+        "method": METHOD, "sufficient": reason is None, "reason": reason, "caution": caution, "judges_per_pair": fewest,
+        "independent_voters": voters,
         "distinct_models": len(set(author.values())), "seats": len(evaluators), "ballots": ballots, "ranking": ranked,
         "criteria": {label: {n: round(sum(v) / len(v), 2) for n, v in c.items()} for label, c in criteria.items()},
         "components": components,

@@ -39,6 +39,23 @@ def _per_request(value: Any) -> Optional[float]:
     return None if price < 0 else price
 
 
+def _overrides(pricing: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Conditional prices, reduced to what a cost bound needs: from how many prompt
+    tokens they apply ("above", 0 = possibly always, e.g. at certain hours) and
+    the prices then in force.
+    """
+    out = []
+    for o in pricing.get("overrides") or []:
+        if not isinstance(o, dict):
+            continue
+        prices = {name: _per_million(o[key]) for name, key in (
+            ("prompt", "prompt"), ("completion", "completion"), ("cache_write", "input_cache_write")) if o.get(key) is not None}
+        if prices:
+            out.append({"above": int(o.get("min_prompt_tokens") or 0), **prices})
+    return out
+
+
 def _efforts(raw: Dict[str, Any], params: List[str]) -> Optional[List[str]]:
     """
     Reasoning effort levels the catalog lists for a model, lowest first.
@@ -72,6 +89,11 @@ def _normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
             "internal_reasoning": _per_million(pricing.get("internal_reasoning")),
             # Flat fee per request, in USD (not per token)
             "request": _per_request(pricing.get("request")),
+            # Re-read and first-time storage of a cached prompt, where the provider prices them
+            "cache_read": _per_million(pricing.get("input_cache_read")),
+            "cache_write": _per_million(pricing.get("input_cache_write")),
+            # Dearer prices under conditions, usually very long prompts
+            "overrides": _overrides(pricing),
         },
         "supports_reasoning": "reasoning" in params or "include_reasoning" in params,
         "efforts": _efforts(raw, params),

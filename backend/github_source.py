@@ -18,7 +18,8 @@ import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -31,6 +32,7 @@ MAX_FILE_BYTES = 1024 * 1024
 MAX_UNPACKED_BYTES = 400 * 1024 * 1024
 MAX_FILES = 60_000
 KEEP_SNAPSHOTS = 3
+MAX_LIST_PAGES = 10
 _locks: Dict[str, asyncio.Lock] = {}
 _app_tokens: Dict[str, tuple] = {}
 
@@ -113,16 +115,25 @@ async def list_repositories() -> List[Dict[str, Any]]:
     """Repositories the server's connection can read. Nothing is used until the owner adds it to a project."""
     keep = lambda r: {"repo": r["full_name"], "private": r["private"], "default_branch": r["default_branch"],  # noqa: E731
                       "description": (r.get("description") or "")[:200], "pushed_at": r.get("pushed_at")}
+
+    async def pages(path: str, token: str, key: Optional[str] = None, **params: Any) -> List[Dict[str, Any]]:
+        found: List[Dict[str, Any]] = []
+        for page in range(1, MAX_LIST_PAGES + 1):
+            data = (await _send("GET", path, token, params={"per_page": 100, "page": page, **params})).json()
+            rows = data[key] if key else data
+            found += rows
+            if len(rows) < 100:
+                break
+        return found
+
     if configured() != "app":
-        repos = (await _send("GET", "/user/repos", await _token(), params={"per_page": 100, "sort": "pushed"})).json()
-        return [keep(r) for r in repos]
+        return [keep(r) for r in await pages("/user/repos", await _token(), sort="pushed")]
     out = []
     app = await _token()
-    for inst in (await _send("GET", "/app/installations", app, params={"per_page": 100})).json():
+    for inst in await pages("/app/installations", app):
         token = (await _send("POST", f"/app/installations/{inst['id']}/access_tokens", app,
                              json={"permissions": {"metadata": "read"}})).json()["token"]
-        page = (await _send("GET", "/installation/repositories", token, params={"per_page": 100})).json()
-        out += [keep(r) for r in page["repositories"]]
+        out += [keep(r) for r in await pages("/installation/repositories", token, "repositories")]
     return out
 
 
@@ -240,9 +251,14 @@ def forget(repo: str) -> None:
         path.unlink(missing_ok=True)
 
 
-def _rows(db_path: Path, sql: str, params: tuple = ()) -> List[tuple]:
+def _each(db_path: Path, sql: str, params: tuple = ()) -> Iterator[tuple]:
+    """Rows one at a time: file texts must not all be in memory at once."""
     with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as db:
-        return db.execute(sql, params).fetchall()
+        yield from db.execute(sql, params)
+
+
+def _rows(db_path: Path, sql: str, params: tuple = ()) -> List[tuple]:
+    return list(_each(db_path, sql, params))
 
 
 def files(db_path: Path) -> List[Dict[str, Any]]:
@@ -265,7 +281,7 @@ def search(db_path: Path, query: str, folder: str = "", limit: int = 40) -> Dict
     where = "text IS NOT NULL AND substr(path, 1, ?) = ?"
     base = (len(prefix), prefix)
     hits, more = [], False
-    for path, text in _rows(db_path, f"SELECT path, text FROM files WHERE {where} AND text LIKE ? ESCAPE '\\' ORDER BY path",
+    for path, text in _each(db_path, f"SELECT path, text FROM files WHERE {where} AND text LIKE ? ESCAPE '\\' ORDER BY path",
                             (*base, like(query))):
         for number, line in enumerate(text.split("\n"), 1):
             if query.lower() in line.lower():
@@ -313,6 +329,39 @@ async def compare(repo: str, base: str, head: str) -> Dict[str, Any]:
     return {"base": c["base_commit"]["sha"], "head": (c["commits"][-1] if c["commits"] else c["base_commit"])["sha"],
             "ahead_by": c["ahead_by"], "behind_by": c["behind_by"], "commits": [_commit(x) for x in c["commits"][-50:]],
             "files": [_change(f) for f in c.get("files") or []]}
+
+
+async def branches(repo: str) -> Dict[str, Any]:
+    """{"names", "more"}: the repository's branches."""
+    names: List[str] = []
+    for page in range(1, 4):
+        found = await _get(repo, "/branches", per_page=100, page=page)
+        names += [b["name"] for b in found]
+        if len(found) < 100:
+            return {"names": names, "more": False}
+    return {"names": names, "more": True}
+
+
+async def read_at(repo: str, path: str, ref: str) -> Dict[str, Any]:
+    """{"commit", "text"}: one file as it is on another branch, tag or commit than the snapshot."""
+    path = path.strip("/")
+    if safety.is_secret_path(path):
+        raise SourceError(f"“{path}” can't be read: withheld: this kind of file usually holds credentials.")
+    if not path or ".." in path.split("/"):
+        raise SourceError("Not a valid path.")
+    commit = (await resolve(repo, ref))["commit"]
+    found = await _get(repo, f"/contents/{quote(path)}", ref=commit)
+    if not isinstance(found, dict) or found.get("type") != "file":
+        raise SourceError(f"“{path}” is not a file at that version.")
+    if found.get("encoding") != "base64" or found.get("size", 0) > MAX_FILE_BYTES:
+        raise SourceError(f"“{path}” is too large to read at another version.")
+    try:
+        data = base64.b64decode(found["content"])
+        if b"\x00" in data[:8192]:
+            raise ValueError("binary")
+        return {"commit": commit, "text": safety.redact(data.decode("utf-8"))}
+    except ValueError:  # UnicodeDecodeError is one too
+        raise SourceError(f"“{path}” is not a text file.")
 
 
 async def pull_requests(repo: str, state: str = "all") -> List[Dict[str, Any]]:

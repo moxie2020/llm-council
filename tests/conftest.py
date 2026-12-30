@@ -83,8 +83,9 @@ def set_catalog_down():
 
 class FakeOpenRouter:
     """
-    Mock OpenRouter HTTP API. Per-model behaviour:
+    Mock OpenRouter HTTP API; answers are streamed when asked for, as the real one does. Per-model behaviour:
     ok (default) | truncated | http403 | no_cost | no_usage | http500 | http400 | timeout | hang | error200
+    | busy (429 once, then ok) | broken (the stream stops half-way) | refusal | other_model
     """
 
     def __init__(self):
@@ -101,10 +102,16 @@ class FakeOpenRouter:
         self.web = None
         self.outside = []
         # Pages the search tool reports for calls that have web search
-        self.citations = [{"url": "https://regulator.example/rules", "title": "Rules"}]
+        self.citations = [{"url": "https://regulator.example/rules", "title": "Rules", "content": "Operators need a licence."}]
+        self.generations = {}  # what /generation says about a request, by its id
+        self.turned_away = set()
 
     def chat_requests(self, model=None):
         return [r for r in self.requests if model is None or r["model"] == model]
+
+    def searches(self):
+        """The words of every web search made, in order."""
+        return [r["messages"][-1]["content"].split("\n\n", 1)[1] for r in self.requests if is_search(r)]
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -118,7 +125,11 @@ class FakeOpenRouter:
         if path.endswith("/key"):
             if not self.balance_ok:
                 return httpx.Response(500, json={})
-            return httpx.Response(200, json={"data": {"limit": None, "limit_remaining": None, "usage": 7.5}})
+            return httpx.Response(200, json={"data": {
+                "limit": None, "limit_remaining": None, "usage": 7.5, "usage_daily": 0.5, "usage_monthly": 3.0}})
+        if path.endswith("/generation"):
+            found = self.generations.get(request.url.params["id"])
+            return httpx.Response(200, json={"data": found}) if found else httpx.Response(404, json={"error": {"message": "not found"}})
         if not path.endswith("/chat/completions"):
             return httpx.Response(404)
 
@@ -138,9 +149,12 @@ class FakeOpenRouter:
             return httpx.Response(403, json={"error": {"message": "Your organization is not approved for this model"}})
         if kind == "http400":
             return httpx.Response(400, json={"error": {"message": "bad request"}})
+        if kind == "busy" and model not in self.turned_away:
+            self.turned_away.add(model)
+            return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}}, headers={"retry-after": "0"})
 
         prompt = body["messages"][-1]["content"]
-        custom = self.responder(body) if self.responder else None
+        custom = self.responder(body) if self.responder and not is_search(body) else None
         extra = {}
         if isinstance(custom, dict):  # a whole assistant message, e.g. with tool calls
             custom, extra = custom.get("content") or "", custom
@@ -161,18 +175,55 @@ class FakeOpenRouter:
             usage = None
         if kind == "error200":
             return httpx.Response(200, json={"error": {"message": "provider error"}, "usage": usage})
-        payload = {"id": "gen-123", "choices": [{"message": {"content": content}}]}
-        payload["choices"][0]["message"].update({k: v for k, v in extra.items() if k != "content"})
+        message = {"content": content, **{k: v for k, v in extra.items() if k != "content"}}
         if any(t["type"] != "function" for t in body.get("tools") or []):
-            payload["choices"][0]["message"]["annotations"] = [
-                {"type": "url_citation", "url_citation": c} for c in self.citations]
+            message["annotations"] = [{"type": "url_citation", "url_citation": c} for c in self.citations]
             if usage:
-                usage["server_tool_use"] = {"web_search_requests": 2}
-        if kind == "truncated":
-            payload["choices"][0]["finish_reason"] = "length"
+                usage["server_tool_use_details"] = {"web_search_requests": 1}
+        if kind == "refusal":
+            message = {"content": "", "refusal": "I can't help with that."}
+        payload = {"id": f"gen-{len(self.requests)}", "model": "other/model-1" if kind == "other_model" else f"{model}-20261201", "provider": "Test",
+                   "choices": [{"message": message, "finish_reason": "length" if kind == "truncated" else
+                                "tool_calls" if message.get("tool_calls") else "stop"}]}
         if usage:
             payload["usage"] = usage
-        return httpx.Response(200, json=payload)
+        if not body.get("stream"):
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=streamed(payload, broken=kind == "broken"))
+
+
+def is_search(body):
+    return any(t["type"] == "openrouter:web_search" for t in body.get("tools") or [])
+
+
+def streamed(payload, broken=False):
+    """A complete answer cut into the pieces in which OpenRouter streams it."""
+    base = {k: payload[k] for k in ("id", "model", "provider")}
+    choice = payload["choices"][0]
+    message, content = choice["message"], choice["message"].get("content") or ""
+    middle = len(content) // 2
+    deltas = [{"role": "assistant", "content": ""}]
+    for i, d in enumerate(message.get("reasoning_details") or []):
+        text = d.get("text")
+        if isinstance(text, str) and len(text) > 1:  # the signature comes last, as from Anthropic
+            deltas.append({"reasoning_details": [{"index": i, "type": d["type"], "format": d.get("format"), "text": text[:1]}]})
+            d = {**d, "text": text[1:]}
+        deltas.append({"reasoning_details": [{"index": i, **d}]})
+    deltas += [{"content": part} for part in (content[:middle], content[middle:]) if part]
+    for i, c in enumerate(message.get("tool_calls") or []):
+        args = c["function"]["arguments"]
+        deltas.append({"tool_calls": [{"index": i, "id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": ""}}]})
+        deltas += [{"tool_calls": [{"index": i, "function": {"arguments": part}}]} for part in (args[:5], args[5:]) if part]
+    deltas += [{k: message[k]} for k in ("refusal", "annotations") if message.get(k)]
+    chunks = [{**base, "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
+    if broken:
+        chunks = chunks[:2]
+    else:
+        chunks.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}]})
+        if payload.get("usage"):
+            chunks.append({**base, "choices": [], "usage": payload["usage"]})
+    lines = [": OPENROUTER PROCESSING", *(f"data: {json.dumps(c)}" for c in chunks), *([] if broken else ["data: [DONE]"])]
+    return "\n\n".join(lines).encode() + b"\n\n"
 
 
 @pytest.fixture
@@ -212,6 +263,10 @@ def client(provider):
 def use_plain_council():
     config = settings_store.get_active_config()
     settings_store.update_config(config["id"], {**config, "reasoning": {}})
+
+
+def tool_call(name, n=1, **args):
+    return {"id": f"call_{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 
 def new_conversation(client):

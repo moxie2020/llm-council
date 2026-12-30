@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse, Response
 from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Dict, Any, Optional, Literal
 from html import escape
 import os
@@ -23,9 +23,9 @@ from starlette.concurrency import run_in_threadpool
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup, runs, \
-    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, sources_api
+    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, resources, sources_api
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
-from .runs import MODEL_ID_RE, Effort, EstimateRequest, Profile, RoundRequest, RunRoundRequest, SendMessageRequest, start_run as _start_run  # noqa: F401
+from .planning import MODEL_ID_RE, Approach, Depth, Effort, EstimateRequest, Profile, Resources, RoundRequest, RunRoundRequest, SendMessageRequest
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -214,6 +214,11 @@ async def logout():
     return response
 
 
+class Strict(BaseModel):
+    """Settings and limits: a misspelled or outdated field is refused, not silently ignored."""
+    model_config = ConfigDict(extra="forbid")
+
+
 class CreateConversationRequest(BaseModel):
     """Request to create a new conversation, optionally inside a project."""
     project_id: Optional[str] = None
@@ -224,7 +229,7 @@ class PerspectiveIn(BaseModel):
     instructions: str = Field(..., min_length=1, max_length=4000)
 
 
-class SpendingLimitsIn(BaseModel):
+class SpendingLimitsIn(Strict):
     confirm_threshold_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     per_request_limit_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     daily_limit_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
@@ -237,9 +242,18 @@ class SpendingLimitsIn(BaseModel):
     round_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     title_max_tokens: Optional[int] = Field(default=None, ge=10, le=200)
     research_max_tokens: Optional[int] = Field(default=None, ge=1024, le=64_000)
-    research_max_searches: Optional[int] = Field(default=None, ge=1, le=10)
+    # Answers may run past the planned length while there is approved money left, instead of being cut off
+    flexible_output: Optional[bool] = None
     research_daily_limit_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
-    # Allowance for all external assistants together; 0 = no paid consultations
+    # What each resource profile may use on one assignment
+    resource_economy_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_balanced_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_deep_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_exceptional_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    # Whether the owner may approve single assignments above the limits
+    exceptions_enabled: Optional[bool] = None
+    # Allowance for all external assistants together; 0 = no paid consultations. No daily part = only the other two apply
+    autonomous_per_assignment_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     autonomous_daily_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     autonomous_monthly_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
 
@@ -282,13 +296,14 @@ class CouncilConfigIn(BaseModel):
     perspectives: Dict[str, str] = Field(default_factory=dict)
 
 
-class UiPrefsIn(BaseModel):
+class UiPrefsIn(Strict):
     theme: Optional[Literal["system", "light", "dark"]] = None
     expand_stages: Optional[Literal["final_only", "all"]] = None
     default_mode: Optional[Literal[
         "auto", "single", "comparison", "council", "extended", "brainstorm", "research"]] = None
     # "default" = whatever the project or council says
     default_profile: Optional[Literal["default", "auto", "economy", "balanced", "high", "maximum"]] = None
+    default_resources: Optional[Resources] = None
 
 
 class SpecialistsIn(BaseModel):
@@ -586,10 +601,18 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     return await asyncio.shield(started["task"])
 
 
+# Long steps can be silent for minutes; phones and proxies drop a connection on which nothing arrives
+KEEP_ALIVE_SECONDS = 15
+
+
 def _sse(queue: asyncio.Queue) -> StreamingResponse:
     async def event_generator():
         while True:
-            event = await queue.get()
+            try:
+                event = await asyncio.wait_for(queue.get(), KEEP_ALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield ": still working\n\n"
+                continue
             if event is None:
                 break
             yield f"data: {json.dumps(event)}\n\n"
@@ -621,7 +644,7 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
 @app.post("/api/conversations/{conversation_id}/rounds/estimate")
 async def estimate_round(conversation_id: str, request: RoundRequest):
     """Cost of one more deliberation round. Always needs confirmation."""
-    return await runs.estimate_round(conversation_id, request.kind)
+    return await runs.estimate_round(conversation_id, request)
 
 
 @app.post("/api/conversations/{conversation_id}/rounds/stream")
@@ -641,17 +664,17 @@ class ProjectIn(BaseModel):
     instructions: str = Field(default="", max_length=projects.MAX_INSTRUCTIONS)
 
 
-class RetrievalIn(BaseModel):
+class RetrievalIn(Strict):
     enabled: Optional[bool] = None
     max_context_chars: Optional[int] = Field(default=None, ge=1000, le=200_000)  # null = automatic
 
 
-class ProjectBudgetIn(BaseModel):
+class ProjectBudgetIn(Strict):
     daily_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
     monthly_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
 
 
-class ProjectPatch(BaseModel):
+class ProjectPatch(Strict):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     description: Optional[str] = Field(default=None, max_length=2000)
     instructions: Optional[str] = Field(default=None, max_length=projects.MAX_INSTRUCTIONS)
@@ -664,7 +687,9 @@ class ProjectPatch(BaseModel):
     budget: Optional[ProjectBudgetIn] = None
     # Other projects whose material may be used here (the owner's authorisation, one way)
     linked_projects: Optional[List[str]] = Field(default=None, max_length=50)
-    investigation: Optional[Literal["auto", "none", "quick", "standard", "deep"]] = None
+    investigation: Optional[Depth] = None
+    approach: Optional[Approach] = None    # how research is shared out
+    resources: Optional[Resources] = None  # how much money a question may use
 
 
 class EntryDetails(BaseModel):
@@ -1273,6 +1298,9 @@ async def get_spending(period: Literal["day", "week", "month", "lifetime"] = "mo
     for row in data["by_source"]:
         row["name"] = "You" if row["source"] == "owner" else agent_names.get(row["source"], "Removed assistant")
     data["limit_status"] = spending.limit_status()
+    data["resources"] = resources.describe(settings_store.resource_amounts())
+    # Offered to the owner to review and save; nothing here applies by itself
+    data["proposed"] = {"limits": settings_store.PROPOSED_SPENDING, "autonomous": settings_store.PROPOSED_AUTONOMOUS}
     data["balance"] = await spending.get_balance()
     return data
 
@@ -1285,6 +1313,11 @@ async def get_balance(refresh: bool = False):
 @app.put("/api/spending/limits")
 async def update_spending_limits(limits: SpendingLimitsIn):
     data = limits.model_dump(exclude_none=True)
+    if "autonomous_daily_usd" in limits.model_fields_set:
+        data["autonomous_daily_usd"] = limits.autonomous_daily_usd  # null = no separate daily limit
+    amounts = {**settings_store.resource_amounts(), **{p: data[f"resource_{p}_usd"] for p in resources.PROFILES if f"resource_{p}_usd" in data}}
+    if [amounts[p] for p in resources.PROFILES] != sorted(amounts.values()):
+        raise HTTPException(status_code=422, detail={"message": "Each resource profile must allow at least as much as the one before it."})
     if "timezone" in data:
         try:
             ZoneInfo(data["timezone"])
@@ -1293,9 +1326,15 @@ async def update_spending_limits(limits: SpendingLimitsIn):
     return settings_store.update_spending_limits(data)
 
 
+@app.post("/api/spending/reconcile")
+async def reconcile_spending():
+    """Ask OpenRouter (read-only, free) what calls with an unknown outcome really cost, and compare the totals."""
+    return await spending.reconcile()
+
+
 # --- External assistants ------------------------------------------------------
 
-class AgentIn(BaseModel):
+class AgentIn(Strict):
     name: str = Field(..., min_length=1, max_length=60)
     scopes: List[Literal["consult", "research", "knowledge"]] = Field(default_factory=list)
     project_ids: List[str] = Field(default_factory=list, max_length=100)
@@ -1304,7 +1343,7 @@ class AgentIn(BaseModel):
     monthly_usd: float = Field(default=0, ge=0, le=10_000)
 
 
-class AgentPatch(BaseModel):
+class AgentPatch(Strict):
     name: Optional[str] = Field(default=None, min_length=1, max_length=60)
     scopes: Optional[List[Literal["consult", "research", "knowledge"]]] = None
     project_ids: Optional[List[str]] = Field(default=None, max_length=100)

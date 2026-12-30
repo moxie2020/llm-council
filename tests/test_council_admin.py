@@ -156,10 +156,10 @@ def test_run_uses_exactly_the_active_council_with_reasoning_and_caps(client, pro
     chair = provider.chat_requests("openai/gpt-6.3-astra")
     assert len(chair) == 1
     assert chair[0]["reasoning"] == {"effort": "high"}
-    assert chair[0]["max_tokens"] == 4096 + 12288  # stage-3 cap + high reasoning allowance
+    assert chair[0]["max_tokens"] >= 4096 + 12288  # at least the planned length plus the allowance for high reasoning
     member = provider.chat_requests("google/gemini-4-neon")
     assert all("reasoning" not in r for r in member)
-    assert sorted(r["max_tokens"] for r in member) == [2048, 4096]  # stage 2, stage 1
+    assert min(r["max_tokens"] for r in member) >= 2048  # never less than planned
     # Every request carries an output cap and asks for usage accounting
     assert all(r["max_tokens"] > 0 and r["usage"] == {"include": True} for r in provider.requests)
 

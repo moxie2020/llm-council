@@ -134,9 +134,11 @@ def test_comparison_mode_has_no_peer_review_or_synthesis(client, provider):
 
 def test_modes_are_estimated_in_increasing_cost(client):
     conv = new_conversation(client)
-    totals = {m: estimate(client, conv, m)["estimate"]["total_usd"] for m in ("single", "comparison", "council")}
-    assert totals["single"] < totals["comparison"] < totals["council"]
-    assert estimate(client, conv, "extended")["estimate"]["total_usd"] == totals["council"]
+    for figure in ("typical_usd", "room_usd"):
+        cost = {m: estimate(client, conv, m)["estimate"][figure] for m in ("single", "comparison", "council", "extended")}
+        assert cost["single"] < cost["comparison"] < cost["council"] == cost["extended"]
+    needed = {m: estimate(client, conv, m)["estimate"]["required_usd"] for m in ("single", "comparison", "council")}
+    assert needed["single"] < needed["comparison"] <= needed["council"]
 
 
 def test_stage1_answers_are_independent(client, provider):
@@ -333,7 +335,7 @@ def test_rounds_always_need_their_own_approval(client, provider):
 
     r = run_round(client, conv)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "confirmation_required"
-    r = run_round(client, conv, approve=est["estimate"]["total_usd"] / 2)
+    r = run_round(client, conv, approve=est["estimate"]["required_usd"] / 2)
     assert r.status_code == 409
     assert len(provider.requests) == sent  # nothing was sent
     assert len(conversation(client, conv)["costs"]) == 1
@@ -367,7 +369,9 @@ def test_rebuttal_round_preserves_originals_and_is_recorded(client, provider):
     round_run = next(r for r in runs if r["kind"] == "rebuttal")
     assert round_run["status"] == "completed"
     assert {c["stage"] for c in round_run["calls"]} == {"rebuttal", "round_synthesis"}
-    assert sum(c["bound_usd"] for c in round_run["calls"]) <= round_run["reserved_usd"] + 1e-9
+    assert round_run["reserved_usd"] <= est["total_usd"] and round_run["totals"]["total"] <= round_run["reserved_usd"]
+    first = conversation(client, conv)["costs"][0]
+    assert round_run["assignment_id"] == first["assignment_id"]  # a round belongs to the assignment of its question
     stage_totals = {s["stage"] for s in client.get("/api/spending").json()["by_stage"]}
     assert {"rebuttal", "round_synthesis"} <= stage_totals
 
@@ -391,7 +395,7 @@ def test_round_estimate_grows_with_earlier_rounds(client, provider):
     first = round_estimate(client, conv).json()["estimate"]
     events_of(run_round(client, conv, approve=first["total_usd"]))
     second = round_estimate(client, conv).json()["estimate"]
-    assert second["total_usd"] > first["total_usd"]
+    assert second["required_usd"] > first["required_usd"]
 
 
 def test_rounds_are_limited_and_only_for_extended_mode(client, provider):
@@ -412,7 +416,7 @@ def test_round_respects_spending_limits(client, provider):
     conv = extended_conversation(client, provider)
     spent = client.get("/api/spending").json()["periods"]["day"]["total"]
     est = round_estimate(client, conv).json()["estimate"]
-    set_limits(client, daily_limit_usd=spent + est["total_usd"] / 2)
+    set_limits(client, daily_limit_usd=spent + est["required_usd"] / 2)
     assert round_estimate(client, conv).json()["blocked"]["code"] == "daily_limit"
     sent = len(provider.requests)
     r = run_round(client, conv, approve=est["total_usd"])
@@ -459,7 +463,7 @@ def test_round_without_catalog_is_blocked(client, provider):
 
 def test_round_output_cap_is_sent_and_configurable(client, provider):
     conv = extended_conversation(client, provider)
-    set_limits(client, round_max_tokens=1000)
+    set_limits(client, round_max_tokens=1000, flexible_output=False)
     est = round_estimate(client, conv).json()["estimate"]
     events_of(run_round(client, conv, approve=est["total_usd"]))
     assert {r["max_tokens"] for r in by_kind(provider, "rebuttal")} == {1000}
