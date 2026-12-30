@@ -364,7 +364,9 @@ def test_pull_requests_and_long_files(client, provider, repo_project):
     ask(client, conv, investigation="quick")
     results = [m["content"] for r in provider.requests for m in r["messages"] if m["role"] == "tool"]
     assert "+retry()" in results[0] and "do-not-read-me" not in results[0]
-    assert "big.txt, lines 1–500 of 5000" in results[1]  # what was asked for is more than one step gives, and it says so
+    # What was asked for is more than one step gives, and it says so
+    end = int(re.search(r"big\.txt, lines 1–(\d+) of 5000", results[1])[1])
+    assert 400 < end <= 500 and (end == 500 or f"read on from line {end + 1}" in results[1])
     coverage = stored(client, conv)["evidence"]["coverage"][0]
     assert coverage["files_read"] == 1 and coverage["files_read_fully"] == 0
 

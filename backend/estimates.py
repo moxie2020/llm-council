@@ -19,7 +19,10 @@ the worst case of every single call against what is left of the approved
 maximum, so a run can never be started into costing more than that.
 """
 
+import json
 import math
+import re
+import string
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -93,18 +96,44 @@ class CostBoundError(Exception):
 
 # --- Tokens and prices --------------------------------------------------------------
 
+_DIGITS, _SYMBOLS = string.digits.encode(), string.punctuation.encode()
+_CODE_LETTERS = re.compile(rb"(?<=[0-9])[A-Za-z]+|[A-Za-z]+(?=[0-9])")  # as in hashes, keys, part numbers
+# Accents, Greek, Cyrillic, typographic signs, currencies, Chinese, Japanese, Korean
+_ONE_TOKEN = re.compile("[\u00a0-\u024f\u0370-\u052f\u2000-\u206f\u20a0-\u20bf\u3000-\u30ff\u4e00-\u9fff\uac00-\ud7a3]")
+_counted: Dict[tuple, int] = {}
+
+
 def estimate_tokens(text: str) -> int:
     """
-    Conservative token estimate without a tokenizer.
-
-    English averages ~4 characters per token; we assume 3. Non-ASCII text
-    (CJK, emoji, accents) is counted at one token per UTF-8 byte, which no
-    byte-level tokenizer can exceed: an emoji is up to 4 tokens, not 1.
+    Generous token estimate without a tokenizer, checked against published
+    vocabularies of three model families: prose and program code come out about
+    a third too high. Some models split numbers into single digits, so every
+    digit counts as a token; tables and exports would otherwise cost more than
+    their "worst case". Rare scripts and emoji count one token per byte, which
+    no tokenizer exceeds.
     """
-    if not text:
-        return 0
-    ascii_chars = len(text.encode("ascii", "ignore"))
-    return math.ceil(ascii_chars / 3) + len(text.encode("utf-8", "surrogatepass")) - ascii_chars
+    if len(text or "") < 2000:
+        return _count(text) if text else 0
+    # A conversation with lookups is counted again before every step. Remembered by hash, not kept in memory
+    key = (hash(text), len(text))
+    if key not in _counted:
+        if len(_counted) >= 4096:
+            _counted.clear()
+        _counted[key] = _count(text)
+    return _counted[key]
+
+
+def _count(text: str) -> int:
+    plain = text.encode("ascii", "ignore")
+    letters = plain.translate(None, _DIGITS + _SYMBOLS)  # and spaces
+    digits = len(plain) - len(plain.translate(None, _DIGITS))
+    symbols = len(plain) - len(letters) - digits
+    coded = sum(len(m) for m in _CODE_LETTERS.findall(plain)) if digits else 0
+    count = digits + symbols / 2 + coded / 1.5 + (len(letters) - coded) / 3
+    if len(plain) < len(text):
+        rest = _ONE_TOKEN.sub("", text)
+        count += len(text) - len(rest) + len(rest.encode("utf-8", "surrogatepass")) - len(plain)
+    return math.ceil(count)
 
 
 def messages_tokens(messages: List[Dict[str, Any]]) -> int:
@@ -116,7 +145,8 @@ def messages_tokens(messages: List[Dict[str, Any]]) -> int:
         else:
             total += estimate_tokens(content)
         # Lookups asked for, and reasoning handed back to the provider that wrote it
-        total += sum(json_tokens(m[k]) for k in ("tool_calls", "reasoning_details") if m.get(k))
+        total += estimate_tokens(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0
+        total += json_tokens(m["reasoning_details"]) if m.get("reasoning_details") else 0
         total += 8 if m.get("role") == "tool" else 0
     return total
 
@@ -450,7 +480,7 @@ async def estimate_run(
     perspectives, research, progress = perspectives or {}, research or {}, progress or {}
     plan = Plan(efforts, project_text)
 
-    if research.get("researcher") and not (progress.get("report") or progress.get("gathered")):
+    if research.get("researcher") and not (progress.get("report") or progress.get("stage1")):
         tier, web, findings = research["tier"], research["web"], research.get("findings", True)
         prompt = messages_tokens((research_messages if findings else gather_messages)(content)) + rules_tokens()
         plan.add_lookups(research["researcher"], "research", known(prompt), tier, web)

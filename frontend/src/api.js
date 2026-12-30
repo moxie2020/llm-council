@@ -381,10 +381,10 @@ export const api = {
    * reserved it, then one call per server event (see streamEvents for errors).
    * `options` are the request fields from questionOptions.js.
    */
-  sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, options } = {}) {
+  sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, approvedPlan, options } = {}) {
     return streamEvents(
       `${API_BASE}/api/conversations/${conversationId}/message/stream`,
-      { content, ...options, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+      { content, ...options, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd, approved_plan: approvedPlan },
       onEvent
     );
   },

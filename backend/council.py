@@ -28,6 +28,7 @@ from . import voting
 from .openrouter import query_model
 from .config import CHAIRMAN_MODEL, COUNCIL_MODELS, TITLE_MODEL
 from .intelligence import CHAIRMAN_KEY
+from .run_context import current_run
 
 MODES = ("single", "comparison", "council", "extended", "brainstorm", "research")
 # Which follow-up rounds each mode allows
@@ -505,6 +506,18 @@ Title:"""
 
 
 
+async def _on_its_own(answer, model: str, stage: str) -> Optional[Dict[str, Any]]:
+    """One model's answer. An error in handling it is that model's failure, never the end of the whole council."""
+    try:
+        return await answer
+    except Exception as e:
+        print(f"{stage} of {model} failed: {type(e).__name__}: {e}")
+        tracker = current_run.get()
+        if tracker is not None:
+            tracker.refused.append({"model": model, "stage": stage, "reason": f"an error on the server ({type(e).__name__})"})
+        return None
+
+
 async def _query_each(
     models: List[str],
     messages_for: Dict[str, List[Dict[str, str]]],
@@ -514,7 +527,7 @@ async def _query_each(
     """Query several models in parallel, each with its own messages."""
     reasoning = reasoning or {}
     responses = await asyncio.gather(*[
-        query_model(m, messages_for[m], reasoning=reasoning.get(m), stage=stage) for m in models
+        _on_its_own(query_model(m, messages_for[m], reasoning=reasoning.get(m), stage=stage), m, stage) for m in models
     ])
     return dict(zip(models, responses))
 
@@ -549,10 +562,9 @@ async def stage1_collect_responses(
 
     async def one(model: str) -> None:
         messages = stage1_messages(user_query, perspectives.get(model), mode)
-        if investigate:
-            response = await investigate(model, messages, reasoning.get(model))
-        else:
-            response = await query_model(model, messages, reasoning=reasoning.get(model), stage="stage1")
+        response = await _on_its_own(
+            investigate(model, messages, reasoning.get(model)) if investigate
+            else query_model(model, messages, reasoning=reasoning.get(model), stage="stage1"), model, "stage1")
         if response is None:  # Only include successful responses
             return
         result = {"model": model, "response": response.get("content", ""), **_marks(response)}

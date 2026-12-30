@@ -98,6 +98,8 @@ class SendMessageRequest(QuestionOptions):
     idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
     # The estimate the user approved (required above the confirmation threshold)
     approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+    # Identifies what the approved estimate would run ("plan" in its response)
+    approved_plan: Optional[str] = Field(default=None, max_length=64)
 
 
 class ExceptionRequest(BaseModel):

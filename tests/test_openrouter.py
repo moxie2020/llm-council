@@ -71,7 +71,7 @@ def test_a_lost_answer_counts_at_its_worst_case_until_its_real_cost_is_looked_up
 
     sent = len(provider.requests)
     first = client.post("/api/spending/reconcile").json()
-    assert first["settled"] == 0 and first["not_found"] == 1  # OpenRouter has no record yet: nothing is assumed
+    assert first["settled"] == 0 and first["open"] == 1  # OpenRouter has no record yet: nothing is assumed
     assert calls_of(client, conv)[0]["category"] == "unconfirmed"
     provider.generations = {f"gen-{n}": {"total_cost": 0.0042, "model": OPUS, "native_tokens_completion": 33} for n in range(1, 9)}
     done = client.post("/api/spending/reconcile").json()

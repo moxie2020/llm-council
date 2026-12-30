@@ -343,7 +343,7 @@ function App() {
     setCostSheet(null);
     if (mode === 'round') runRound(kind, data.estimate.total_usd, request);
     else if (mode === 'resume') finishInterrupted(data.estimate.total_usd, request);
-    else runCouncil(content, data.estimate.total_usd, request);
+    else runCouncil(content, data.estimate.total_usd, request, data.plan);
   };
 
   /** The council recommended more investigation: put the question in the composer. Nothing runs until it is sent. */
@@ -449,9 +449,10 @@ function App() {
   };
 
   /** Step 2: start the paid run. */
-  const runCouncil = async (content, approvedMaxUsd, request) => {
+  const runCouncil = async (content, approvedMaxUsd, request, approvedPlan) => {
     const conversationId = currentConversationId;
     const idempotencyKey = keyFor('question', content, request);
+    let unfinished = false;
     setIsLoading(true);
     setSendError(null);
 
@@ -577,6 +578,7 @@ function App() {
           break;
 
         case 'complete':
+          unfinished = Boolean(event.unfinished);
           updateLast({ loading: null });
           loadConversations();
           break;
@@ -595,7 +597,8 @@ function App() {
     };
 
     try {
-      await api.sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, options: request });
+      await api.sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, approvedPlan, options: request });
+      if (unfinished) await reloadConversation(conversationId); // which then offers to finish it
     } catch (error) {
       console.error('Failed to send message:', error);
       const code = error.detail?.code;
@@ -607,8 +610,9 @@ function App() {
           streamLost: true,
         });
       } else if (code === 'confirmation_required') {
-        // Prices or limits changed since the estimate: review again.
+        // Prices, limits or what would be run changed since the estimate: review again.
         setIsLoading(false);
+        setNotice(error.message);
         await showEstimateSheet(content, 'confirm', request);
       } else if (code === 'duplicate') {
         idempotency.current = null;

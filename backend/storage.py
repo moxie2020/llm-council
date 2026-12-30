@@ -168,7 +168,8 @@ def add_assistant_message(
     **extra: Any,
 ):
     """
-    Add an assistant message with all 3 stages to a conversation.
+    Add an assistant message with all 3 stages to a conversation. It takes the
+    place of an unfinished one it completes (see runs.interrupted).
 
     Args:
         conversation_id: Conversation identifier
@@ -182,7 +183,7 @@ def add_assistant_message(
         if conversation is None:
             raise ValueError(f"Conversation {conversation_id} not found")
 
-        conversation["messages"].append({
+        message = {
             "role": "assistant",
             "stage1": stage1,
             "stage2": stage2,
@@ -190,7 +191,13 @@ def add_assistant_message(
             "created_at": datetime.utcnow().isoformat(),
             **({"council": council} if council else {}),
             **extra,
-        })
+        }
+        last = conversation["messages"][-1] if conversation["messages"] else {}
+        if last.get("unfinished") and all(r in stage1 for r in last["stage1"]) and all(r in stage2 for r in last["stage2"]):
+            # The same answer, now with the steps it lacked. Nothing a model said is lost
+            conversation["messages"].pop()
+            message.update({k: last[k] for k in ("owner_rating",) if k in last})
+        conversation["messages"].append(message)
 
         save_conversation(conversation)
 

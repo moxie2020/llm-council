@@ -12,7 +12,7 @@ import AnswerFeedback from './AnswerFeedback';
 import ReactMarkdown from 'react-markdown';
 import Further from './Further';
 import Marks from './Marks';
-import { MODE_LABELS, baseModel, shortModel } from './money';
+import { MODE_LABELS, STAGE_LABELS, baseModel, shortModel } from './money';
 
 /** Models that did not answer, from live events or the saved record. */
 function failedMembers(msg) {
@@ -24,6 +24,9 @@ function failedMembers(msg) {
   }
   return [];
 }
+
+/** Earlier runs whose finished steps this answer builds on: they were cut off, or ended without a synthesis. */
+const earlierCosts = (msg, conversation) => (conversation.costs || []).filter((c) => msg.council?.earlier_runs?.includes(c.run_id));
 
 /** The recorded cost for an assistant message: live event first, then saved runs. */
 function costFor(msg, conversation) {
@@ -189,12 +192,15 @@ export default function AssistantMessage({
 
       {msg.skippedCalls?.length > 0 && (
         <div className="notice notice-warning stage-notice">
-          Not sent because no safe cost bound was left in the reservation:{' '}
-          {msg.skippedCalls.map((c) => `${c.model} (${c.stage})`).join(', ')}
+          Some steps could not run.
+          <ul className="brief-list">
+            {msg.skippedCalls.map((c, i) => <li key={i}>{shortModel(c.model)}, {(STAGE_LABELS[c.stage] || c.stage).toLowerCase()}: {c.reason}</li>)}
+          </ul>
         </div>
       )}
 
       <CostSummary cost={costFor(msg, conversation)} />
+      {earlierCosts(msg, conversation).map((c) => <CostSummary key={c.run_id} cost={c} label="Earlier part:" />)}
 
       {!msg.loading && <AnswerFeedback conversationId={conversation.id} index={index} message={msg} />}
 

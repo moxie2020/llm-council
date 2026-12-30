@@ -409,6 +409,9 @@ class _Lookups:
             return {"name": name, "args": args if isinstance(args, dict) else {}, "error": str(e)}
         except (KeyError, ValueError, TypeError, AttributeError) as e:
             return {"name": name, "args": args if isinstance(args, dict) else {}, "error": f"missing or invalid arguments ({type(e).__name__})"}
+        except Exception as e:  # a busy database or a full disk is no reason to lose the investigation
+            print(f"Lookup {name} failed: {type(e).__name__}: {e}")
+            return {"name": name, "args": args, "error": "this lookup isn't working right now; use another way or say what is missing"}
 
     async def step(self, calls: List[Dict[str, Any]], keep_usd: float) -> List[Dict[str, Any]]:
         """Run the lookups of one turn at the same time. Returns one tool message for each."""

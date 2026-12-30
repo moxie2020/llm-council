@@ -134,16 +134,17 @@ function Reconcile({ unsettled, onDone }) {
     <>
       <p className="settings-hint">
         {unsettled > 0
-          ? `${unsettled} call${unsettled === 1 ? '' : 's'} ended without an answer and still count${unsettled === 1 ? 's' : ''} at the maximum. OpenRouter may know the real cost.`
-          : 'Every call has a confirmed or computed cost.'}
+          ? `The real cost of ${unsettled} call${unsettled === 1 ? '' : 's'} isn’t known, so ${unsettled === 1 ? 'it counts' : 'they count'} at the maximum. OpenRouter may know more.`
+          : 'The cost of every finished call is known.'}
       </p>
       <button className="btn btn-block" onClick={check} disabled={busy}>{busy ? 'Checking…' : 'Compare with OpenRouter'}</button>
       {result && (
         <div className={`notice ${result.error ? 'notice-error' : ''}`} role="status">
           {result.error || [
-            result.settled > 0 && `${result.settled} call${result.settled === 1 ? '' : 's'} settled, ${formatUsd(result.released_usd)} less than counted before.`,
-            result.not_found > 0 && `OpenRouter has no record yet of ${result.not_found}; ${result.not_found === 1 ? 'it stays' : 'they stay'} at the maximum.`,
-            result.settled + result.not_found === 0 && 'Nothing was left to settle.',
+            result.settled > 0 && `${result.settled} call${result.settled === 1 ? '' : 's'} settled.`,
+            result.released_usd > 0 && `${formatUsd(result.released_usd)} less is counted than before.`,
+            result.open > 0 && `${result.open} still count${result.open === 1 ? 's' : ''} at the maximum. Try again in an hour: only then is it certain that nothing is still running.`,
+            result.settled + result.open === 0 && 'Nothing was left to settle.',
           ].filter(Boolean).join(' ')}
           {compared && (
             <ul className="brief-list">

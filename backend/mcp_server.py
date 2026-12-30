@@ -284,6 +284,9 @@ def _consultation(agent: Dict[str, Any], conversation_id: str) -> Dict[str, Any]
     if answer["mode"] == "comparison":
         out["answer"] = None
         out["answers"] = [{"model": r["model"], "answer": r["response"]} for r in stage1]
+    if answer.get("unfinished"):
+        out["incomplete"] = ("No model answered." if not stage1 and not answer.get("research") else "The council ended without its synthesis; these are the members' "
+                             "own answers.") + " The owner can finish it in the app, paying only for what is missing."
     out["models"] = [r["model"] for r in stage1]
     out["failed_models"] = answer.get("failed_models") or []
     dissent = meta.get("dissent")

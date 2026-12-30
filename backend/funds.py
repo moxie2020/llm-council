@@ -52,7 +52,8 @@ class Funds:
     def authorise(self, estimate: Dict[str, Any], kind: str) -> Dict[str, Any]:
         """The estimate with the amount to approve and reserve."""
         threshold = max(0.0, self.limits["confirm_threshold_usd"] - self.spent)
-        quiet = threshold if estimate["useful_usd"] <= threshold else None  # nothing useful is lost by staying below it
+        # Automatic money stays below the amount that needs a confirmation if nothing useful is lost by it. A profile the owner chose is given in full
+        quiet = threshold if self.asked == "auto" and estimate["useful_usd"] <= threshold else None
         return spending.with_experience(authorise(estimate, self.most(estimate), quiet, self.left["research_usd"]), kind)
 
     def error(self, estimate: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -113,6 +113,10 @@ def replayable(details: Any) -> Optional[List[Dict[str, Any]]]:
         d.get("type") == "reasoning.text" and (d.get("format") or signed[0]) in signed and not d.get("signature"))] or None
 
 
+# The connection was never made, so there is nothing a provider could bill
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+
+
 class _Broken(Exception):
     """The answer ended before it was complete."""
 
@@ -278,7 +282,14 @@ async def query_model(
         response, data = await asyncio.wait_for(_send(payload, on_id), timeout)
         if response.status_code == 429:  # turned away unread, not a failed answer
             await asyncio.sleep(_busy_wait(response))
+            if seen:  # the id of the refusal must not stand for the second request
+                seen.clear()
+                tracker.note_generation(call, None)
             response, data = await asyncio.wait_for(_send(payload, on_id), timeout)
+    except NOT_SENT as e:
+        print(f"Error querying model {model}: no connection to OpenRouter ({type(e).__name__})")
+        tracker.finish_call(call, "rejected", error=f"no connection to OpenRouter ({type(e).__name__}); nothing was sent")
+        return None
     except asyncio.CancelledError:
         tracker.finish_call(call, "unknown", error="cancelled while in flight")
         raise

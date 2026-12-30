@@ -5,6 +5,8 @@ the money, runs the steps, saves every finished one and stores the answer.
 """
 
 import asyncio
+import hashlib
+import json
 import math
 import re
 import secrets
@@ -111,9 +113,19 @@ async def estimate_question(conversation_id: str, request: QuestionOptions) -> D
     except PlanBlocked as e:
         plan = {"error": {"code": e.code, "message": e.message}, "estimate": None, "warnings": [], "record": None}
     result = await _estimate_response(plan)
+    if not plan["error"]:
+        result["plan"] = fingerprint(plan)
     if plan.get("researcher") or plan.get("member_tier"):
         result["similar_research"] = research.find_similar(request.content, conversation.get("project_id"))
     return result
+
+
+def fingerprint(plan: Dict[str, Any]) -> str:
+    """What a plan would do, whatever it costs: an approval must not be used for something else."""
+    what = {k: plan.get(k) for k in ("mode", "members", "chairman", "perspectives", "efforts", "researcher", "checker", "findings", "web", "own",
+                                     "tier", "member_tier", "challenger", "history")}
+    what["context"] = ((plan["record"] or {}).get("context_size") or {}).get("chars")
+    return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
 
 
 # --- Running --------------------------------------------------------------------
@@ -157,10 +169,18 @@ async def start_run(conversation_id: str, request: SendMessageRequest, agent: Op
         plan = await plan_question(conversation, request, agent, extra_context, assignment_id)
     except PlanBlocked as e:
         raise blocked(e.status, {"code": e.code, "message": e.message})
+    if request.approved_plan and not plan["error"] and request.approved_plan != fingerprint(plan):
+        raise blocked(409, {"code": "confirmation_required", "message": (
+            "What this question would run has changed since you approved it, for example because other spending left less for it. "
+            "Look at the new estimate first. Nothing was sent.")})
     run_id = _reserve(conversation_id, request.idempotency_key, plan, plan["mode"], force_confirmation=plan["ask"])
 
     # Reserved: from here on the run proceeds even if the client disconnects
-    storage.add_user_message(conversation_id, request.content)
+    try:
+        storage.add_user_message(conversation_id, request.content)
+    except Exception as e:  # such as a full disk
+        spending.abandon(run_id, f"the question could not be stored ({type(e).__name__})")
+        raise
     await reindex(conversation_id)
     return {**_launch(run_id, lambda emit: _run_question(run_id, conversation_id, plan, emit)), "warnings": plan["warnings"]}
 
@@ -179,6 +199,8 @@ async def _tracked(run_id: str, estimate: Dict[str, Any], efforts: Dict[str, str
     result: Dict[str, Any] = {}
     try:
         result = await body(tracker) or {}
+        if result.get("unfinished"):  # there is something to show, but not what was asked for
+            status, error = "failed", result["unfinished"]
     except asyncio.CancelledError:
         status, error = "interrupted", "cancelled"
         raise
@@ -187,12 +209,13 @@ async def _tracked(run_id: str, estimate: Dict[str, Any], efforts: Dict[str, str
         print(f"Run {run_id} failed: {error}")
         emit({"type": "error", "message": "The run failed. Spending so far has been recorded."})
     finally:
+        tracker.close()
         spending.finish_run(run_id, status, error)
         cost = spending.get_run(run_id)
         result.setdefault("metadata", {})["cost"] = cost
         emit({"type": "cost", "data": cost, "skipped_calls": tracker.refused})
-        if status == "completed":
-            emit({"type": "complete"})
+        if status == "completed" or result.get("unfinished"):
+            emit({"type": "complete", "unfinished": bool(result.get("unfinished"))})
         emit(None)
     return result
 
@@ -235,8 +258,8 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
     content, mode, members, reasoning = plan["content"], plan["mode"], plan["members"], plan["reasoning"]
     estimate, context = plan["estimate"], plan["context"]
     warning = " ".join(plan["warnings"]) or None
-    record = {**plan["record"], "run_id": run_id}
     done: Dict[str, Any] = dict(progress or {})
+    record = {**plan["record"], "run_id": run_id, **({"earlier_runs": done["earlier_runs"]} if done.get("earlier_runs") else {})}
 
     def keep(**steps: Any) -> None:
         done.update(steps)
@@ -276,7 +299,8 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
             emit({"type": "lookup", "who": who, "model": models.get(who, who), "tool": tool, "args": args})
 
         # Common research first, so that every member starts from the same evidence
-        if plan["researcher"] and not done.get("report"):
+        if plan["researcher"] and not done.get("report") and not done.get("stage1"):
+            text, failed = (text or "").removesuffix(NO_RESEARCH).rstrip(), []  # it may have failed before
             emit({"type": "research_start", "model": plan["researcher"], "approach": plan["record"]["research"]["approach"]})
             report = await research.run_research(
                 content, kit, plan["researcher"], reasoning, plan["tier"], TIERS[plan["tier"]]["common"] * 3, plan["findings"], plan["checker"],
@@ -316,8 +340,9 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
 
                 stage1 = await stage1_collect_responses(
                     content, members, reasoning, plan["perspectives"], mode, look_up_first if plan["member_tier"] else None, dict(saved), arrived)
+                if stage1:
+                    keep(stage1=stage1, stage1_done=True, failed=[*failed, *_failed(members, stage1)])
                 failed += _failed(members, stage1)
-                keep(stage1=stage1, stage1_done=True, failed=failed)
             missing = _failed(members, stage1)
             emit({"type": "stage1_complete", "data": stage1, "failed_models": missing,
                   "failure_reasons": _failure_reasons(run_id, tracker, missing) if missing else {}})
@@ -334,8 +359,7 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
 
         if mode in CHAIRED and not stage1:
             # No answers, no ranking or synthesis
-            stage3 = {"model": "error", "response": "All models failed to respond. Please try again.",
-                      "error": True, "missing_sections": []}
+            stage3 = {"model": "error", "response": "No model answered, so there was nothing to evaluate.", "error": True, "missing_sections": []}
             emit({"type": "stage3_complete", "data": stage3})
         elif mode in CHAIRED:
             metadata = {"label_to_model": dict(sorted((label, m) for m, label in voting.label_of(stage1).items()))}
@@ -355,15 +379,27 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
             stage3 = done.get("stage3")
             if not stage3:
                 stage3 = await stage3_synthesize_final(content, stage1, stage2, plan["chairman"], reasoning, mode, votes)
-                if not stage3.get("error"):
+                if stage3.get("error"):
+                    why = _failure_reasons(run_id, tracker, [plan["chairman"]]).get(plan["chairman"])
+                    stage3["response"] += f" Reason: {why}" if why else ""
+                else:
                     keep(stage3=stage3)
             emit({"type": "stage3_complete", "data": stage3})
             if plan["challenger"] and not stage3.get("error"):
                 emit({"type": "challenge_start", "model": plan["challenger"]})
                 challenge = await challenge_synthesis(content, stage1, stage3["response"], plan["challenger"], reasoning)
                 emit({"type": "challenge_complete", "data": challenge})
-        elif not stage1 and not report:
-            emit({"type": "error", "message": "No model responded. Nothing else was sent."})
+        elif not stage1 and (mode != "research" or not report):
+            emit({"type": "error", "message": "No model answered."})
+
+        # Without what was asked for, the finished steps are kept, so that finishing the answer costs only the rest
+        lacking = None
+        if mode == "research":
+            lacking = None if report else "the research gave no result"
+        elif not stage1:
+            lacking = "no model answered"
+        elif stage3 and stage3.get("error"):
+            lacking = "there is no synthesis"
 
         if failed:
             metadata["failure_reasons"] = _failure_reasons(run_id, tracker, failed)
@@ -391,17 +427,20 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
             packet.save()
             extra["evidence"] = packet.summary()
             emit({"type": "evidence_complete", "data": extra["evidence"]})
+        if lacking:
+            extra["unfinished"] = run_id
         storage.add_assistant_message(
             conversation_id, stage1, stage2, stage3, record,
             mode=mode, metadata=metadata, failed_models=failed, **extra,
         )
-        checkpoints.delete(run_id)
+        if not lacking:
+            checkpoints.delete(run_id)
         if done.get("resumed_from"):
             checkpoints.delete(done["resumed_from"])
         await reindex(conversation_id)
         return {
             "stage1": stage1, "stage2": stage2, "stage3": stage3, "research": report, "challenge": challenge,
-            "evidence": extra.get("evidence"),
+            "evidence": extra.get("evidence"), "unfinished": lacking,
             "metadata": {
                 **metadata, "mode": mode, "council": plan["record"], "failed_models": failed,
                 "skipped_calls": tracker.refused, "warning": warning, "run_id": run_id,
@@ -415,9 +454,9 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
 # --- Finishing an interrupted run ------------------------------------------------
 
 def interrupted(conversation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """The saved progress of this conversation's last question, if it was cut off before an answer was stored."""
+    """The saved progress of this conversation's last question, if it was cut off or ended without what was asked for."""
     messages = conversation["messages"]
-    if not messages or messages[-1].get("role") != "user":
+    if not messages or not (messages[-1].get("role") == "user" or messages[-1].get("unfinished")):
         return None
     last = next(reversed(spending.runs_for_conversation(conversation["id"])), None)  # oldest first
     if not last or last["status"] not in ("interrupted", "failed"):
@@ -434,7 +473,7 @@ def interrupted_summary(conversation: Dict[str, Any]) -> Optional[Dict[str, Any]
     steps = [name for name, there in (
         ("web research", p.get("report")), (f"{len(p.get('stage1') or [])} of {len(plan['members'])} answers", p.get("stage1")),
         ("evaluation", p.get("stage2") is not None), ("synthesis", p.get("stage3"))) if there]
-    return {"run_id": saved["run_id"], "mode": plan["mode"], "saved": steps}
+    return {"run_id": saved["run_id"], "mode": plan["mode"], "saved": steps, "shown": conversation["messages"][-1].get("role") != "user"}
 
 
 async def _plan_resume(conversation_id: str, request: Optional[ResumeRequest] = None) -> Dict[str, Any]:
@@ -442,7 +481,8 @@ async def _plan_resume(conversation_id: str, request: Optional[ResumeRequest] = 
     saved = interrupted(conversation)
     if saved is None:
         raise blocked(409, {"code": "nothing_to_resume", "message": "There is no interrupted run to finish here."})
-    plan, progress = saved["plan"], {**saved["progress"], "resumed_from": saved["run_id"]}
+    plan, progress = saved["plan"], {**saved["progress"], "resumed_from": saved["run_id"],
+                                     "earlier_runs": [*(saved["progress"].get("earlier_runs") or []), saved["run_id"]]}
     project = projects.get_project(conversation["project_id"]) if conversation.get("project_id") else None
     needed = [m for m in [*plan["members"], plan["chairman"], plan["challenger"], plan["researcher"], plan["checker"]] if m]
     error, warning = await missing_models(list(dict.fromkeys(base_model(m) for m in needed)), "The council")
@@ -450,7 +490,7 @@ async def _plan_resume(conversation_id: str, request: Optional[ResumeRequest] = 
     plan.update(project=project, project_budget=(project or {}).get("budget"), progress=progress, estimate=None, funds=None,
                 assignment_id=before.get("assignment_id"),
                 error={"code": "model_unavailable", "message": error, "status": 409} if error else None,
-                warnings=[*plan["warnings"], *([warning] if warning else []), "Finished after an interruption."])
+                warnings=list(dict.fromkeys([*plan["warnings"], *([warning] if warning else []), "Finished in more than one run."])))
     if not error:
         packet = progress.get("packet") or {"texts": {}, "common": {}}
         tier, look = plan["tier"], plan["member_tier"]
@@ -537,6 +577,8 @@ async def _plan_round(conversation_id: str, request: RoundRequest) -> Dict[str, 
     chairman = record.get("chairman_model") or stage3.get("model")
     error, warning = await missing_models([*members, chairman], "The round")
     efforts = record.get("reasoning") or {}
+    # A round without a synthesis leaves the one before it standing
+    previous = next((r["synthesis"] for r in reversed(rounds) if r.get("synthesis") and not r["synthesis"].get("error")), stage3)
     # This conversation's own deliberation is already in the round prompts
     try:
         context = await asyncio.to_thread(
@@ -550,7 +592,7 @@ async def _plan_round(conversation_id: str, request: RoundRequest) -> Dict[str, 
     project = projects.get_project(conversation["project_id"]) if conversation.get("project_id") else None
     plan = {
         "kind": kind, "index": index, "question": question, "message": message, "rounds": rounds, "chairman": chairman,
-        "efforts": efforts, "previous": rounds[-1]["synthesis"]["response"] if rounds else stage3.get("response", ""),
+        "efforts": efforts, "previous": previous["response"],
         "record": {**record, "round_kind": kind, "round_number": len(rounds) + 1},
         "context": context, "text": text, "project": project, "project_budget": (project or {}).get("budget"),
         "error": {"code": "model_unavailable", "message": error, "status": 409} if error else None,

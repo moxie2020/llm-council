@@ -28,7 +28,7 @@ function CouncilBanner({ activeConfig, onOpenSettings }) {
 function orphanRuns(conversation) {
   const shown = new Set(
     conversation.messages
-      .flatMap((m) => [m.council?.run_id, m.cost?.run_id, ...(m.rounds || []).map((r) => r.run_id)])
+      .flatMap((m) => [m.council?.run_id, ...(m.council?.earlier_runs || []), m.cost?.run_id, ...(m.rounds || []).map((r) => r.run_id)])
       .filter(Boolean)
   );
   return (conversation.costs || []).filter((c) => c.status !== 'active' && !shown.has(c.run_id)
@@ -254,7 +254,9 @@ export default function ChatInterface({
 
         {conversation.interrupted && !isLoading && !conversation.active_run && (
           <div className="notice notice-warning stage-notice" role="status">
-            This question was interrupted before it was answered.
+            {conversation.interrupted.shown
+              ? 'This answer isn’t complete: a step at the end failed.'
+              : 'This question was interrupted before it was answered.'}
             {conversation.interrupted.saved.length > 0
               ? ` Kept: ${conversation.interrupted.saved.join(', ')}. Finishing it pays only for the missing steps.`
               : ' No step had finished.'}

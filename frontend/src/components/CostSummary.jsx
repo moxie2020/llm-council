@@ -11,7 +11,7 @@ const STATUS_TEXT = {
 };
 
 /** Breakdown of what one council run cost, shown under its answer. */
-export default function CostSummary({ cost }) {
+export default function CostSummary({ cost, label = 'Cost' }) {
   const [open, setOpen] = useState(false);
   if (!cost) return null;
   const t = cost.totals;
@@ -21,7 +21,7 @@ export default function CostSummary({ cost }) {
     <div className="cost-summary">
       <button className="cost-summary-header" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <span className="cost-summary-main">
-          <span className="cost-summary-amount">Cost {formatUsd(t.total, { precise: t.total < 1 })}</span>
+          <span className="cost-summary-amount">{label} {formatUsd(t.total, { precise: t.total < 1 })}</span>
           <span className="cost-row-sub">
             {parts.length ? parts.map((k) => `${CATEGORY_LABELS[k].toLowerCase()} ${formatUsd(t[k])}`).join(' · ') : 'nothing charged'}
             {' · '}approved up to {formatUsd(cost.reserved_usd)}
