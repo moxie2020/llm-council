@@ -231,7 +231,8 @@ def test_saved_council_accepts_numbered_seats(client):
     ("Evaluate this from the driver's perspective.", "single", ASTRA, "driver-advocate"),
     ("Investigate what we may have overlooked.", "research", None, None),
     ("Compare the models on this question.", "comparison", None, None),
-    ("What is the capital of France?", "single", ASTRA, None),
+    ("What is the difference between an LLC and an S corporation?", "single", ASTRA, None),
+    ("What does the airport charge per pickup?", "single", NEON, None),  # a fact to look up
     ("Why does this database deploy fail?", "single", OPUS, None),
     # Weighty in plain words
     ("Should I fire my operations manager?", "council", None, None),

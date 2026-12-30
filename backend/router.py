@@ -34,6 +34,30 @@ _OUTSIDE = re.compile(
     r"|medications?\b|medicines?\b|dosages?\b|side effects?\b|symptoms?\b|vaccin\w*"
     r"|(?:compare|choos\w+|pick|switch|which|best|better)\b[^.?!]{0,60}\b(?:providers?|vendors?|suppliers?|software|platforms?|insurers?|banks?)\b)", re.I)
 _AGENCY = re.compile(r"\b(?:FMCSA|DOT|OSHA|IRS|FTC|FCC|FDA|EPA|NHTSA|TSA|FAA|DMV|TNC|ADA|HIPAA|HMRC|SEC (?:rules?|filings?))\b")
+# Questions of fact about places, people, companies and prices. Models remember an old answer, or none, and give it all the same
+_FACTUAL = re.compile(
+    r"(?:^|[.?!:,\n]\s*|\b(?:and|but|also|know|tell me|give me|wonder)\s+)(?:who|whose|when|where|what|which|how (?:much|many|long|far|often|big|old)|is|are|was|were"
+    r"|does|do|did|has|have|the)(?:['’]?s)?\b(?!\s+(?:should|could|can|would|shall|might) (?:we|i|you)\b)([^.?!\n]*)", re.I)
+_NAMED = re.compile(r"\b(?:(?!(?:English|Spanish|French|German|Portuguese|Italian|Creole|Python|Java|JavaScript|Excel|Word)\b)[A-Z][a-z]{2,}|U\.?S\.?A?\b|UK\b|EU\b|NYC\b)")
+_ABOUT_NAMED = re.compile(r"(?:^|[.?!:,\n]\s*|\b(?:and|but|also|please)\s+)(?i:how|why|tell me about|compare|describe|and)\b"
+                          r"(?!\s+(?i:do|can|should|could|would|might) (?i:i|we|you)\b)[^.?!\n]*?" + _NAMED.pattern)
+_CHANGES = re.compile(
+    r"\b(?:owns|founded|fees?|pric(?:es?|ing)|rates?|fares?|tolls?|wages?|salar(?:y|ies)|commissions?|premiums?|tariffs?|costs?|charges?|pay|rents?|insurance|diesel|gasoline"
+    r"|mayor|governor|president|senator|c[ef]o|chair(?:man|woman|person)|minister|commissioner|director|sheriff|population|inflation|unemployment"
+    r"|(?:opening|business|office) hours|phone number|e-?mail address|address|website|nearest|closest|weather|forecast|holiday|election|timetable|traffic"
+    r"|today|tonight|tomorrow|yesterday|right now|these days|nowadays|(?:last|next|this) (?:night|week(?:end)?|month|quarter|year|spring|summer|fall|autumn|winter))\b", re.I)
+_DEFINITION = re.compile(r"\b(?:difference between|mean(?:s|ing)?|definition|stands? for|formula|what(?:['’]?s| is| are) (?:an? )?(?:\w+ ){1,3}\w+\s*$)", re.I)
+# What the owner did, agreed or has: only the owner's own records know
+_OWN_PAST = re.compile(r"\b(?:did|have|had|were) (?:we|i)\b|\bdo (?:we|i) (?:have|pay|own|use|know)\b(?! to\b)"
+                       r"|\b(?:we|i) (?:decided|agreed|signed|said|discussed|promised|paid|bought)\b", re.I)
+_OURS = re.compile(r"\b(?:our|my)\b(?![^.?!]*\b(?:compar\w*|compet\w*|market|than|versus|vs|industry|others?)\b)", re.I)
+_OWN_FIGURES = re.compile(r"\b(?:our|my)\b|\b(?:this|these|those)\b(?! (?:days|morning|evening|week|weekend|month|quarter|year|spring|summer|fall|autumn|winter)\b)|\b(?:do|did|are|were|have|had|am|was|should|could|can|would|shall|might|will|may) (?:we|i)\b"
+                          r"|\bis it (?:better|worth|smart|wise|good|a good|ok(?:ay)?|normal|right|wrong|fair)\b", re.I)
+_PLACE = re.compile(r"\b(?:in|at|near|around|across|into|outside) (?:the )?(?!(?:January|February|March|April|May|June|July|August|September|October|November"
+                    r"|December|English|Spanish|French|German|Portuguese|Italian|Creole|Python|Java|Excel|Word)\b)[A-Z][a-z]{2,}")
+_WRITING = re.compile(r"^\W*(?:please\s+|(?:can|could|would) you\s+(?:please\s+)?)?(?:re-?)?(?:write|word|phrase|translate|draft|summari[sz]e|proofread|shorten|compose"
+                      r"|polish|paraphrase|rephrase|reply|correct|fix|move|format|edit|improve|convert|make (?:this|it)|turn (?:this|it)"
+                      r"|(?:give me |any )?feedback on|is this (?:sentence|text|paragraph))\b", re.I)
 _DECISION = re.compile(r"\b(?:should|shall|can|may|could) (?:we|i)\b|\bis it (?:legal|safe|wise|worth|realistic)\b|\bdo we (?:need|have) to\b"
                        r"|\b(?:decide|recommend|evaluate|assess)\b", re.I)
 # The owner is choosing, not just asking
@@ -89,13 +113,27 @@ def named_model(question: str, known: List[str]) -> Optional[str]:
     return next((base_model(k) for k in known if part in k.lower()), None) if part else None
 
 
+def asks_facts(question: str) -> bool:
+    """Whether a question asks for facts about the world that a model would have to remember."""
+    if _WRITING.search(question) or _OWN_PAST.search(question):
+        return False
+    if _ABOUT_NAMED.search(question) and not _OURS.search(question):
+        return True
+    for m in _FACTUAL.finditer(question):
+        rest = m.group(1)
+        if (_NAMED.search(rest) and not _OURS.search(rest)) or (_CHANGES.search(rest) and not _DEFINITION.search(m.group(0)) and not _OWN_FIGURES.search(m.group(0))):
+            return True
+    return False
+
+
 def needs_web(question: str) -> bool:
     """Whether the answer depends on information outside the models and the owner's own material."""
     if _OWN_SOURCES.search(question) and not _WEB.search(question):
         return False
     if not is_english(question):
         return True  # these words tell nothing then, so the models can look and decide for themselves
-    return any(p.search(question) for p in (_CURRENT, _RESEARCH, _OUTSIDE, _AGENCY))
+    return (any(p.search(question) for p in (_CURRENT, _RESEARCH, _OUTSIDE, _AGENCY)) or asks_facts(question)
+            or bool(_PLACE.search(question) and not _WRITING.search(question) and not _OWN_PAST.search(question)))
 
 
 def named_role(question: str, perspectives: List[Dict[str, Any]]) -> Optional[str]:
@@ -200,5 +238,8 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
         return pick("council", "An open strategic question, which benefits from different proposals.")
     if _RESEARCH.search(question):
         return pick("research", "You asked for research.", role=None)
-    field = "engineering" if _ENGINEERING.search(question) else "strategy"
-    return pick("single", f"A single {'engineering' if field == 'engineering' else 'general'} opinion should be enough.", model=specialists[field])
+    if _ENGINEERING.search(question):
+        return pick("single", "A single engineering opinion should be enough.", model=specialists["engineering"])
+    if asks_facts(question) and not stakes(scores) and not _DECISION.search(question):
+        return pick("single", "A question of fact, which suits the research specialist.", model=specialists["research"])
+    return pick("single", "A single general opinion should be enough.", model=specialists["strategy"])

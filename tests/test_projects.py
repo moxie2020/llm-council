@@ -222,7 +222,7 @@ def test_projects_are_isolated(client, provider):
     a, b = make_project(client, "A"), make_project(client, "B")
     upload(client, a, "secret.md", b"# Plan\n\nThe Zanzibar acquisition closes in May.\n")
     assert client.get(f"/api/projects/{b}/search", params={"q": "Zanzibar"}).json() == []
-    _run_in_project(client, provider, b, "What about Zanzibar?")
+    _run_in_project(client, provider, b, "What do our notes say about Zanzibar?")
     for body in provider.chat_requests():
         assert "Zanzibar acquisition" not in json.dumps(body)
 

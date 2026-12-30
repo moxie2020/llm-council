@@ -390,7 +390,15 @@ def test_legal_questions_ask_for_jurisdiction_dates_primary_sources_and_a_lawyer
     ("What does diesel cost today?", True), ("Research airport permits", True), ("What are the latest FAA rules for drones?", True),
     ("Can we charge a fee for airport pickups under Texas law?", True), ("How much does a used Sprinter van cost?", True),
     ("Rewrite this paragraph so it is friendlier", False), ("Research our repository for unused code", False), ("What is 17 times 23?", False),
-    ("Explain the law of diminishing returns", False)])
+    ("Explain the law of diminishing returns", False),
+    # Facts that a model would answer from memory
+    ("What does the airport charge per pickup?", True), ("who is the ceo of lyft", True), ("What is the minimum wage in Florida?", True),
+    ("Is Lyft hiring in Tampa?", True), ("What did the city council decide last week?", True), ("Why did Hertz sell its electric cars?", True),
+    ("And in Tampa?", True), ("How do our prices compare with Uber's?", True), ("Should we open a depot in Tampa or Orlando?", True),
+    # Definitions, writing and the owner's own affairs
+    ("What is an interest rate?", False), ("Draft an email to Carlos about the meeting on Monday.", False), ("Is this pricing model sound?", False),
+    ("What did we agree with Carlos?", False), ("When does our Tampa lease end?", False), ("How do I write a loop in Python?", False),
+    ("What should I do today to stay focused?", False)])
 def test_the_web_is_used_when_the_answer_depends_on_it(question, expected):
     assert router.needs_web(question) is expected
 
