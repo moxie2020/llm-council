@@ -34,8 +34,21 @@ decisions. Everything material they found is fixed and has a test. The largest f
 - Consequential questions in plain words got one answer instead of the council; plain facts were answered from memory.
 - Ways of naming oneself got past the anonymity of the evaluation.
 
-To check the tests themselves, 96 behaviours were broken on purpose, one at a time. Six went unnoticed and got a new or
-sharper test; now each of the 96 makes a test fail.
+Simulations afterwards showed members being stopped by their share of the money while about half of the approved amount was
+never used. What one member leaves over now lets others of the same step go on looking things up: at $4 to $5 about twice
+as many lookups, still never more than was approved, and later steps keep what they need.
+
+To check the tests themselves, behaviours were broken on purpose, one at a time: 96 after the review and 23 in this last
+change. Twelve went unnoticed at first and got a new or sharper test; then every one of them made a test fail.
+
+## Known limits
+
+- If a run has only the least amount it needs and models write much more than planned (60% more in the simulations), the
+  money can run out before the synthesis. Answers and votes are kept, and finishing it can be approved without paying for them
+  again.
+- How long real answers are, and so what a run really costs, is unknown until the first paid runs. Estimates adjust to real
+  costs after five finished runs of a kind.
+- A project that holds only register entries or conversations gives models excerpts, but no tool to search it.
 
 ## Not done, on purpose
 

@@ -377,14 +377,78 @@ def item(member, stage, worst, room, **extra):
     return {"member": member, "stage": stage, "max_cost_usd": worst, "likely_usd": 0.6 * worst, "room_usd": room, **extra}
 
 
+LATER = 3 * 0.2 + 0.5  # worst case of evaluation and synthesis in the plan below
+
+
+def shared(usd, web=False, before=(), **kw):
+    """Three members that look things up, then their evaluations and a synthesis."""
+    return tracker(usd=usd, planned=[*before, *(item(m, "stage1", 0.5, 4.5, lookups="deep", web=web) for m in PREFERRED),
+                                     *(item(m, "stage2", 0.2, 2.2) for m in PREFERRED), item(CHAIR, "stage3", 0.5, 3.5)], **kw)
+
+
 def test_spare_money_goes_to_lookups_before_length(client):
-    looks = {"lookups": "deep", "web": False}
-    plan = [item(m, "stage1", 0.5, 4.5, **looks) for m in PREFERRED] + [item(m, "stage2", 0.2, 2.2) for m in PREFERRED] + [item(CHAIR, "stage3", 0.5, 3.5)]
-    t = tracker(usd=9.0, planned=plan)
+    t = shared(9.0)
     with t.pot(ASTRA, "stage1") as a, t.pot(OPUS, "stage1") as b, t.pot(NEON, "stage1") as c:
-        assert a.remaining == pytest.approx(b.remaining, rel=0.1) and b.remaining == pytest.approx(c.remaining, rel=0.1)
+        assert a.remaining == pytest.approx(b.remaining) and b.remaining == pytest.approx(c.remaining)  # not less for whoever begins last
         assert a.remaining + b.remaining + c.remaining > 0.75 * 9
-        assert t.remaining >= 0.5 + 0.6 * 0.6  # evaluation and synthesis can still be paid for
+        assert t.remaining + 3 * 0.2 >= LATER  # a member is likely to give back 0.2
+
+
+def test_length_is_paid_for_only_by_what_is_spare_in_any_case(client):
+    """When models write more than planned, nothing of what they were expected to give back comes back."""
+    t = tracker(usd=1.2, planned=[*(item(m, "stage2", 0.2, 2.2) for m in PREFERRED), item(CHAIR, "stage3", 0.5, 3.5)])
+    calls = [t.begin_call(m, "stage2", [{"role": "user", "content": "x"}]) for m in PREFERRED]
+    assert t.remaining >= 0.5 and sum(c.bound for c in calls) <= 0.7
+
+
+def test_what_one_member_leaves_over_lets_another_go_on(client):
+    t = shared(9.0)
+    with t.pot(ASTRA, "stage1") as a, t.pot(NEON, "stage1"):
+        with t.pot(OPUS, "stage1") as b:
+            share = a.remaining
+            assert not t.top_up(a, 0.01)  # nobody has answered yet, and the rest is for later steps
+            current_pot.set(b)
+            t.finish_call(t.begin_call(OPUS, "stage1", [{"role": "user", "content": "x"}]), "ok", {"cost": 0.1, "prompt_tokens": 1, "completion_tokens": 1})
+        # Opus used 0.1, and later steps count on 0.2 from it
+        assert not t.top_up(a, share - 0.25) and a.remaining == share
+        assert t.top_up(a, share - 0.35) and a.remaining == pytest.approx(2 * share - 0.35)
+        assert not t.top_up(a, 0.1)
+    assert not t.top_up(a, 0.01)  # it has answered itself
+    assert t.remaining == pytest.approx(9.0 - 0.1)
+
+
+def test_more_lookups_never_cost_the_later_steps_what_they_need(client):
+    t = shared(2.0)
+    with t.pot(ASTRA, "stage1") as a:
+        with t.pot(NEON, "stage1"):
+            with t.pot(OPUS, "stage1") as b:
+                left_over = b.remaining
+            while t.top_up(a, 0.01):
+                pass
+            assert 0.1 < a.remaining - left_over < left_over
+            assert t.remaining + 2 * 0.2 == pytest.approx(LATER, abs=0.011)  # what both that still work are likely to give back
+        while t.top_up(a, 0.01):
+            pass
+        assert t.remaining + 0.2 == pytest.approx(LATER, abs=0.011)
+
+
+def test_what_a_member_without_lookups_used_is_not_there_for_others(client):
+    t = shared(2.0)
+    with t.pot(ASTRA, "stage1") as a:
+        current_pot.set(None)  # Opus can't look anything up: one ordinary call, which costs more than was likely
+        call = t.begin_call(OPUS, "stage1", [{"role": "user", "content": "x"}])
+        t.finish_call(call, "ok", {"cost": 0.45, "prompt_tokens": 1, "completion_tokens": 1})
+        with t.pot(NEON, "stage1"):
+            pass
+        while t.top_up(a, 0.01):
+            pass
+        assert t.remaining + 0.2 >= LATER - 0.011
+
+
+def test_members_lookups_are_not_paid_for_by_what_the_researcher_still_wants(client):
+    t = shared(9.0, before=[item(NEON, "research", 0.5, 4.5, lookups="deep", web=False)])
+    with t.pot(NEON, "gather") as researcher:
+        assert t.remaining > 4 and not t.top_up(researcher, 0.01)
 
 
 def test_members_share_what_is_left_for_web_research(client):
@@ -399,6 +463,25 @@ def test_members_share_what_is_left_for_web_research(client):
     assert t._research_left == pytest.approx(3.0 - 0.4) and t.remaining == pytest.approx(20.0 - 0.4)
 
 
+def test_more_lookups_stay_within_the_web_research_limit(client):
+    t = shared(20.0, web=True, research_usd=3.0)
+    with t.pot(ASTRA, "stage1", web=True) as a, t.pot(OPUS, "stage1", web=True):
+        with t.pot(NEON, "stage1", web=True):
+            pass
+        assert t.top_up(a, 0.8) and a.remaining == pytest.approx(1.8)
+        assert t._research_left == pytest.approx(0.2) and t.remaining == pytest.approx(17.2)
+    assert t._research_left == pytest.approx(3.0)
+
+    # What one leaves over may already have gone to a member that began late
+    t = shared(20.0, web=True, research_usd=3.0)
+    with t.pot(ASTRA, "stage1", web=True) as a:
+        with t.pot(OPUS, "stage1", web=True):
+            pass
+        with t.pot(NEON, "stage1", web=True) as c:
+            assert c.remaining == pytest.approx(1.5)
+            assert not t.top_up(a, 0.6) and t.top_up(a, 0.5) and t._research_left == pytest.approx(0)
+
+
 def test_a_profile_the_owner_chose_is_not_held_below_the_confirmation_amount(client):
     set_limits(client, per_request_limit_usd=25, daily_limit_usd=25, confirm_threshold_usd=5)
     ask_for = {"content": "Compare the two leases", "mode": "council", "investigation": "quick", "web": True, "approach": "independent"}
@@ -406,6 +489,15 @@ def test_a_profile_the_owner_chose_is_not_held_below_the_confirmation_amount(cli
     auto = client.post(f"/api/conversations/{conv}/estimate", json=ask_for).json()["estimate"]
     deep = client.post(f"/api/conversations/{conv}/estimate", json={**ask_for, "resources": "deep"}).json()["estimate"]
     assert auto["total_usd"] <= 5 < deep["total_usd"] <= 15
+
+
+def test_a_consequential_question_asks_for_what_it_may_need(client):
+    """It could be answered for less than the amount that needs a confirmation, but not investigated as far."""
+    set_limits(client, per_request_limit_usd=25, daily_limit_usd=25, confirm_threshold_usd=5, research_daily_limit_usd=25)
+    plan = client.post(f"/api/conversations/{new_conversation(client)}/estimate", json={
+        "content": "Compare the two leases", "mode": "council", "investigation": "standard", "web": True, "approach": "independent"}).json()
+    assert plan["resources"]["asked"] == "auto" and plan["resources"]["profile"] == "deep"
+    assert plan["estimate"]["useful_usd"] <= 5 < plan["estimate"]["total_usd"] <= 15 and plan["requires_confirmation"]
 
 
 # --- Sizes of texts ------------------------------------------------------------------------------------------------------

@@ -232,11 +232,11 @@ The app never buys OpenRouter credits and has no way to: it only reads your bala
 
 In the Spending tab, **Fill in this budget** puts the second column into the form. It applies only when you save it. The amounts for external assistants have their own button.
 
-**Resource profiles** say how much money one assignment may take: **Economy** $1, **Balanced** $5, **Deep** $15, **Exceptional** $25 (all adjustable). They are authority, not targets: a run reserves what it can use, and what it doesn't use is released. Automatic picks one and says why; **Options → Budget** overrides it. If a profile is too small for the answer you asked for, the app suggests the next one and says what it would add, before anything runs.
+**Resource profiles** say how much money one assignment may take: **Economy** $1, **Balanced** $5, **Deep** $15, **Exceptional** $25 (all adjustable). They are authority, not targets: a run reserves what it can use, and what it doesn't use is released. Automatic picks one and says why; **Options → Budget** overrides it. For an ordinary question the automatic amount stays below your approval limit if nothing useful is lost by that; a consequential one asks for what it may need. If a profile is too small for the answer you asked for, the app suggests the next one and says what it would add, before anything runs.
 
 **One-time approvals.** With these switched on, a run that needs more than a limit can be approved once, for an amount you type in (at most $100). Your limits stay as they are.
 
-**Before a run** you see what it usually costs and the most it may use. The reservation is at least what every step needs in the worst case, given likely costs for the steps before it; more is reserved if the run could use it, up to the profile. Above your approval limit nothing is sent until you tap **Run**.
+**Before a run** you see what it usually costs and the most it may use. The reservation is at least what every step needs in the worst case, given likely costs for the steps before it; more is reserved if the run could use it, up to the profile. Above your approval limit nothing is sent until you tap **Run**. While the members investigate, what one leaves over goes to those that still want to look something up; the steps after them keep what they need.
 
 **How a run is protected.**
 

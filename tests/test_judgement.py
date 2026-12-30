@@ -9,7 +9,7 @@ import re
 
 import pytest
 
-from backend import council, packets, research, resources, spending, storage, voting
+from backend import council, estimates, packets, research, resources, settings_store, spending, storage, voting
 from conftest import PREFERRED, ballot, events_of, new_conversation, new_key, set_limits, tool_call
 from test_modes import FULL_SYNTHESIS, kind_of, run_round
 from test_projects import make_project, project_conversation, upload
@@ -326,6 +326,96 @@ def test_the_money_for_the_answer_is_never_used_for_lookups(client, provider):
     assert answer["investigation"]["stopped"] == "stopped by the money set aside for you" and answer["response"] == "Final answer."
     assert 1 <= answer["investigation"]["steps"] < resources.TIERS["quick"]["steps"]
     assert cost["totals"]["total"] <= cost["reserved_usd"] and all(c["status"] == "ok" for c in cost["calls"])
+
+
+def dear(provider, respond, turns=1.0, as_planned=False):
+    """Lookup turns cost this part of their worst case, everything else all of it, or with `as_planned` what is likely."""
+    def costly(body):
+        if kind_of(body) != "title":
+            with spending.connection() as conn:
+                usd = conn.execute("SELECT MAX(bound_usd) FROM calls WHERE status = 'pending' AND model = ?", (body["model"],)).fetchone()[0]
+            if body.get("tools") and body.get("tool_choice") != "none":
+                usd *= turns
+            elif as_planned:
+                planned = estimates.output_cap(settings_store.get_spending_limits(), kind_of(body), (body.get("reasoning") or {}).get("effort"))
+                longer = (body["max_tokens"] - planned) * estimates.price_for(body["model"])["output"] / 1e6
+                usd = estimates.LIKELY_SHARE * (usd - longer)
+            provider.costs[body["model"]] = usd
+        return respond(body)
+    provider.responder = costly
+
+
+@pytest.mark.parametrize("turns", [1.0, 0.6, 0.2])
+def test_lookups_leave_later_steps_what_they_count_on(client, provider, turns):
+    """With no more money than the plan needs, whatever a turn costs of its worst case."""
+    dear(provider, lambda b: restless()(b) if kind_of(b) not in ("stage2", "stage3") else None, turns, as_planned=True)
+    set_limits(client, per_request_limit_usd=25, daily_limit_usd=100, monthly_limit_usd=100)
+    pid = make_project(client)
+    upload(client, pid, "depot.txt", b"The depot needs repair.")
+    conv, question = project_conversation(client, pid), {"content": "What does the depot need?", "mode": "council", "investigation": "deep", "approach": "independent",
+                                                            "efforts": {m: "high" for m in (*PREFERRED, "chairman")}}
+    plan = client.post(f"/api/conversations/{conv}/estimate", json=question).json()["estimate"]
+    set_limits(client, per_request_limit_usd=round(plan["required_usd"] + 0.005, 2))
+    cost = event(run(client, conv, **question), "cost")["data"]
+    assert cost["reserved_usd"] == pytest.approx(plan["required_usd"], abs=0.011) and all(c["status"] == "ok" for c in cost["calls"])
+    looked = sum(c["cost_usd"] for c in cost["calls"] if c["stage"] in ("investigate", "stage1"))
+    likely = sum(i["likely_usd"] for i in plan["items"] if i["stage"] == "stage1")
+    assert looked <= likely + 1e-6 or turns == 1  # one turn may cost its worst case
+    assert all(a["investigation"]["steps"] >= 1 for a in stored(client, conv)["stage1"])
+    for stage in ("stage2", "stage3"):
+        cap = estimates.output_cap(settings_store.get_spending_limits(), stage, "high")
+        assert [r["max_tokens"] >= cap for r in steps(provider, stage)] == [True] * (3 if stage == "stage2" else 1), stage
+
+
+@pytest.mark.parametrize("limit", [0.75, 1, 2, 3])
+def test_the_answer_is_paid_for_even_if_every_turn_costs_its_worst_case(client, provider, limit):
+    dear(provider, restless())
+    set_limits(client, per_request_limit_usd=limit, confirm_threshold_usd=0.2)
+    message, cost = looked_up(client, provider, efforts={OPUS: "high"})
+    [answer] = [message["stage3"]] if message["stage3"] else message["stage1"]
+    assert answer["response"] == "Final answer." and answer["investigation"]["stopped"] == "stopped by the money set aside for you"
+    cap = estimates.output_cap(settings_store.get_spending_limits(), "stage1", "high", OPUS)
+    assert answering(provider)[-1]["max_tokens"] >= cap  # with its full length
+    assert cost["totals"]["total"] <= cost["reserved_usd"] + 1e-6 and all(c["status"] == "ok" for c in cost["calls"])
+
+
+@pytest.mark.parametrize("cut_off", [None, "The depot needs", ""])
+def test_with_little_money_left_a_turn_is_shorter_rather_than_missing(client, provider, cut_off):
+    """And if such a turn was too short for what the model did in it, there is still money for a whole answer."""
+    cap = estimates.output_cap(settings_store.get_spending_limits(), "investigate", "high", OPUS)
+    turns = lambda: [r for r in answering(provider) if r.get("tools") and r.get("tool_choice") != "none"]
+    short = lambda body: body["max_tokens"] < cap
+
+    def respond(body):
+        if short(body) and body.get("tools") and body.get("tool_choice") != "none" and cut_off is not None:
+            return {"content": cut_off, "finish_reason": "length"}
+        return restless()(body)
+    provider.responder, provider.costs[OPUS] = respond, 0.07
+    set_limits(client, per_request_limit_usd=1)
+    message, cost = looked_up(client, provider, efforts={OPUS: "high"})
+    [answer] = [message["stage3"]] if message["stage3"] else message["stage1"]
+    assert answer["response"] == "Final answer." and not answer.get("truncated")
+    assert answer["investigation"]["stopped"] == "stopped by the money set aside for you"
+    lengths = [short(r) for r in turns()]
+    assert lengths == sorted(lengths) and lengths[-1] and not lengths[0]  # only once a whole turn doesn't fit any more
+    assert cut_off is None or lengths.count(True) == 1
+    assert turns()[-1]["max_tokens"] == cap / 2 and answering(provider)[-1]["max_tokens"] >= cap
+    assert cost["totals"]["total"] <= cost["reserved_usd"] and all(c["status"] == "ok" for c in cost["calls"])
+
+
+def test_an_eager_member_goes_on_with_what_the_others_left(client, provider):
+    set_limits(client, per_request_limit_usd=3, daily_limit_usd=100, monthly_limit_usd=100)
+    provider.costs.update({m: 0.12 for m in PREFERRED})
+    pid = make_project(client)
+    upload(client, pid, "depot.txt", b"The depot needs repair.")
+    turns = {}
+    for eager in (PREFERRED, [OPUS]):
+        provider.responder = lambda b: restless()(b) if b["model"] in eager and kind_of(b) not in ("stage2", "stage3") else None
+        conv = project_conversation(client, pid)
+        run(client, conv, content="What does the depot need?", mode="council", investigation="deep", approach="independent")
+        [opus] = [a for a in stored(client, conv)["stage1"] if a["model"] == OPUS]
+        turns[len(eager)] = opus["investigation"]["steps"]
+    assert turns[1] > turns[3] + 1
 
 
 def test_web_searches_end_at_their_limit(client, provider):

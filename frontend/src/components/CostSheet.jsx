@@ -106,7 +106,7 @@ function ExceptionOffer({ offer, onRecalculate, busy }) {
 /**
  * Pre-run cost review: the most a run may use, what it usually uses, and why.
  * mode 'confirm' (required by the server), 'details' (opened by the user),
- * 'round', 'resume' (finish an interrupted run) or 'transcribe' (read a scan).
+ * 'round', 'resume' (finish an answer that broke off) or 'transcribe' (read a scan).
  * onRecalculate(changes): estimate again with another budget or a one-time approval.
  */
 export default function CostSheet({ data, mode, busy, limits: moneyLimits, onConfirm, onCancel, onRecalculate }) {
@@ -124,7 +124,7 @@ export default function CostSheet({ data, mode, busy, limits: moneyLimits, onCon
   const known = [balance?.credits_remaining_usd, balance?.key_limit_remaining_usd].filter((v) => v != null);
   const remainingCredit = known.length ? Math.min(...known) : null;
   const heading = {
-    round: `Approve ${ROUND_LABELS[estimate?.round_kind]?.toLowerCase() || 'extra'} round`, resume: 'Finish the interrupted run',
+    round: `Approve ${ROUND_LABELS[estimate?.round_kind]?.toLowerCase() || 'extra'} round`, resume: 'Finish this answer',
     transcribe: 'Read pictures and scans', confirm: 'Confirm this run',
   }[mode] || 'Cost estimate';
   const what = { round: 'This round', transcribe: 'This step' }[mode] || MODE_LABELS[estimate?.mode] || 'This run';

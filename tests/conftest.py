@@ -96,7 +96,7 @@ class FakeOpenRouter:
         self.delay = 0.0
         self.balance_ok = True
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}
-        # Optional hook: responder(body) -> content string, or None for the default reply
+        # Optional hook: responder(body) -> content string, a whole message (may hold a "finish_reason"), or None for the default reply
         self.responder = None
         # Optional hook for every other host: web(request) -> httpx.Response
         self.web = None
@@ -175,7 +175,7 @@ class FakeOpenRouter:
             usage = None
         if kind == "error200":
             return httpx.Response(200, json={"error": {"message": "provider error"}, "usage": usage})
-        message = {"content": content, **{k: v for k, v in extra.items() if k != "content"}}
+        message = {"content": content, **{k: v for k, v in extra.items() if k not in ("content", "finish_reason")}}
         if any(t["type"] != "function" for t in body.get("tools") or []):
             message["annotations"] = [{"type": "url_citation", "url_citation": c} for c in self.citations]
             if usage:
@@ -183,8 +183,8 @@ class FakeOpenRouter:
         if kind == "refusal":
             message = {"content": "", "refusal": "I can't help with that."}
         payload = {"id": f"gen-{len(self.requests)}", "model": "other/model-1" if kind == "other_model" else f"{model}-20261201", "provider": "Test",
-                   "choices": [{"message": message, "finish_reason": "length" if kind == "truncated" else
-                                "tool_calls" if message.get("tool_calls") else "stop"}]}
+                   "choices": [{"message": message, "finish_reason": extra.get("finish_reason") or (
+                       "length" if kind == "truncated" else "tool_calls" if message.get("tool_calls") else "stop")}]}
         if usage:
             payload["usage"] = usage
         if not body.get("stream"):

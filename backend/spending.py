@@ -28,6 +28,7 @@ read-only lookups.
 import asyncio
 import hashlib
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 import statistics
@@ -36,7 +37,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
@@ -549,10 +550,13 @@ class Purse:
         self.remaining = usd
         self.web = web        # its lookups may search the web, so it counts as web research
         self.open = True
+        self.claim: Optional[Dict[str, Any]] = None  # the planned step it belongs to
+        self.due = 0.0        # what later steps count on getting back from it
 
 
 class PaidCall:
-    def __init__(self, call_id: str, bound: float, price: Dict[str, Any], input_tokens: int, max_tokens: int, purse: Purse, research: bool):
+    def __init__(self, call_id: str, bound: float, price: Dict[str, Any], input_tokens: int, max_tokens: int, purse: Purse, research: bool,
+                 claim: Optional[Dict[str, Any]] = None):
         self.id = call_id
         self.bound = bound
         self.price = price
@@ -560,6 +564,7 @@ class PaidCall:
         self.max_tokens = max_tokens
         self.purse = purse
         self.research = research
+        self.claim = claim
 
 
 # Of money that no planned step needs, room to write at greater length counts this much against lookups:
@@ -572,7 +577,9 @@ def _part(left: float, own: Dict[str, Any], beside: List[Dict[str, Any]], later:
     worst, others = own["max_cost_usd"], sum(p["max_cost_usd"] for p in beside)
     if left < worst + others:  # earlier steps took more than expected: share what is there
         return max(0.0, left) * worst / (worst + others)
-    spare = left - worst - max(others, sum(p["likely_usd"] for p in [own, *beside]) + required(groups_of(later)) - worst)
+    # Lookups may use what this step is likely to give back. Length may not: when models write more than planned, nothing comes back
+    back = sum(p["max_cost_usd"] - p["likely_usd"] for p in [own, *beside]) if own.get("lookups") else 0.0
+    spare = left - worst - others - max(0.0, sum(p["max_cost_usd"] for p in later) - back)
     use = lambda p: (p["room_usd"] - p["max_cost_usd"]) * (1.0 if p.get("lookups") else LENGTH_WEIGHT)
     wanted = sum(use(p) for p in [own, *beside, *later])
     return worst + (spare * use(own) / wanted if spare > 0 and wanted > 0 else 0.0)
@@ -613,6 +620,8 @@ class RunTracker:
         self._lock = threading.RLock()
         self._planned = [i for i in planned or [] if {"member", "room_usd", "likely_usd"} <= set(i)]
         self._order = {g: n for n, g in enumerate(dict.fromkeys(group_of(i["stage"]) for i in self._planned))}
+        self._under_way: List[Dict[str, Any]] = []  # planned steps that have begun: see _claim
+        self._extra: Dict[str, float] = {}  # group of steps -> what models that have answered gave back beyond what was due
         self._research_left = float("inf") if research_usd is None else research_usd
         self._closed = False
 
@@ -625,8 +634,8 @@ class RunTracker:
         with self._lock:
             self._closed = True
 
-    def _claim(self, member: str, stage: str, web: bool = False) -> Optional[float]:
-        """What a planned step may use now, taking it off the plan. None if it wasn't planned."""
+    def _claim(self, member: str, stage: str, web: bool = False) -> Optional[Dict[str, Any]]:
+        """Take a step off the plan: {'item', 'usd': what it may use now, 'web'}. None if it wasn't planned."""
         group = group_of(stage)
         own = next((p for name in (member, base_model(member)) for p in self._planned
                     if group_of(p["stage"]) == group and p["member"] == name), None)
@@ -635,12 +644,19 @@ class RunTracker:
         self._planned.remove(own)
         if group != "title":  # which runs beside the first step
             self._planned = [p for p in self._planned if self._order[group_of(p["stage"])] >= self._order[group]]
-        beside = [p for p in self._planned if group_of(p["stage"]) in (group, "title")]
-        later = [p for p in self._planned if p not in beside]
-        share = _part(self.remaining, own, beside, later)
+        beside, later, running = self._around(group)
+        # Those that began just before it count as if they hadn't: the first to ask must not get more than the last
+        beside += [c["item"] for c in running]
+        usd = _part(self.remaining + sum(c["usd"] for c in running), own, beside, later)
         if web and self._research_left != float("inf"):  # members share what is left for web research in the same way
-            share = min(share, _part(self._research_left, own, *([p for p in ps if p.get("web")] for ps in (beside, later))))
-        return share
+            usd = min(usd, _part(self._research_left + sum(c["usd"] for c in running if c["web"]), own,
+                                 *([p for p in ps if p.get("web")] for ps in (beside, later))))
+        return {"item": own, "usd": usd, "web": web}
+
+    def _around(self, group: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Planned steps beside those of a group, planned later ones, and those of the group that are under way."""
+        beside = [p for p in self._planned if group_of(p["stage"]) in (group, "title")]
+        return beside, [p for p in self._planned if p not in beside], [c for c in self._under_way if group_of(c["item"]["stage"]) == group]
 
     @contextmanager
     def pot(self, member: str, stage: str, web: bool = False):
@@ -650,13 +666,17 @@ class RunTracker:
         each other. What it doesn't use goes back to the run.
         """
         with self._lock:
-            share = self._claim(member, stage, web)
+            claim = self._claim(member, stage, web)
             most = min(self.remaining, self._research_left) if web else self.remaining
-            usd = max(0.0, most if share is None else min(most, share))
+            usd = max(0.0, min(most, claim["usd"]) if claim else most)
             self.purse.remaining -= usd
             if web:
                 self._research_left -= usd
             pot = Purse(usd, web)
+            if claim:
+                pot.claim, claim["usd"] = claim, usd
+                pot.due = claim["item"]["max_cost_usd"] - claim["item"]["likely_usd"]
+                self._under_way.append(claim)
         token = current_pot.set(pot)
         try:
             yield pot
@@ -666,22 +686,54 @@ class RunTracker:
                 self.purse.remaining += pot.remaining
                 if web:
                     self._research_left += pot.remaining
+                self._extra[group_of(stage)] = self._extra.get(group_of(stage), 0.0) + pot.remaining - pot.due
                 pot.remaining, pot.open = 0.0, False
+                self._under_way = [c for c in self._under_way if c is not claim]
+
+    def top_up(self, pot: Purse, usd: float) -> bool:
+        """
+        Add to a pot what one more turn of lookups lacks, from what models that
+        have answered in the same step left over beyond what later steps count
+        on. False, and nothing changes, if there isn't enough.
+        """
+        with self._lock:
+            if self._closed or not pot.open or pot.claim is None:
+                return False
+            group = group_of(pot.claim["item"]["stage"])
+            beside, later, running = self._around(group)
+
+            def spare(left: float, web: bool = False) -> float:
+                total = lambda items, key: sum(i[key] for i in items if i.get("web") or not web)
+                at_work = [c["item"] for c in running]
+                back = total(at_work, "max_cost_usd") - total(at_work, "likely_usd")
+                return left - total(beside, "max_cost_usd") - max(0.0, total(later, "max_cost_usd") - back)
+            if usd > min(self._extra.get(group, 0.0), spare(self.purse.remaining),
+                         spare(self._research_left, web=True) if pot.web else float("inf")):
+                return False
+            self._extra[group] -= usd
+            self.purse.remaining -= usd
+            if pot.web:
+                self._research_left -= usd
+            pot.remaining += usd
+            pot.claim["usd"] += usd
+            return True
 
     def quote(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str], extra_tokens: int = 0,
-              cached: bool = False) -> Dict[str, Any]:
-        """Worst case of a possible call, project context included. Reserves nothing."""
-        max_tokens = output_cap(self.limits, stage, effort or self.reasoning.get(model), base_model(model))
+              cached: bool = False, length: float = 1.0) -> Dict[str, Any]:
+        """Worst case of a possible call at `length` of its planned output, project context included. Reserves nothing."""
+        max_tokens = math.ceil(output_cap(self.limits, stage, effort or self.reasoning.get(model), base_model(model)) * length)
         tokens = messages_tokens(with_project_context(messages, stage)) + extra_tokens
         return {"usd": call_bound(price_for(model), tokens, max_tokens, cached=cached), "max_tokens": max_tokens, "input_tokens": tokens}
 
     def begin_call(self, model: str, stage: str, messages: List[Dict[str, Any]], effort: Optional[str] = None, searches: int = 0,
-                   extra_tokens: int = 0, cached: bool = False, keep_usd: Optional[float] = None) -> Optional[PaidCall]:
+                   extra_tokens: int = 0, cached: bool = False, keep_usd: Optional[float] = None,
+                   most_tokens: Optional[int] = None) -> Optional[PaidCall]:
         """
         Reserve money for a call and fix its output limit. Returns None (and
         records why) if it must not be sent. `keep_usd`: money of its pot this
-        call must leave for what follows; a lookup turn given this may write as
-        much as an answer, because the model may well answer in that turn.
+        call must leave for what follows. `most_tokens`: the longest output that
+        this was worked out for, up to the length of an answer, because a model
+        may well answer in a lookup turn.
         """
         member, model = model, base_model(model)
         try:
@@ -701,13 +753,16 @@ class RunTracker:
             if self._closed:
                 print(f"Not sent: the run of this {stage} call to {model} is over")
                 return None
-            share = purse.remaining if pot else self._claim(member, stage)
+            claim = None if pot else self._claim(member, stage)
+            share = purse.remaining if pot else claim and claim["usd"]
             left = min(purse.remaining, self._research_left) if apart else purse.remaining
             left -= keep_usd or 0.0
             max_tokens = planned
             if not searches:
-                roomy = share is not None and self.limits["flexible_output"] and (stage not in GROUP or keep_usd is not None)
+                roomy = share is not None and self.limits["flexible_output"] and (stage not in GROUP or most_tokens)
                 room = output_room(planned, stage, effort, model) if roomy else planned
+                if most_tokens:
+                    planned, room = min(planned, most_tokens), min(room, most_tokens)
                 context = (models_catalog.get_model(model) or {}).get("context_length")
                 if context:  # question and answer share it
                     room = min(room, max(planned, int(context) - tokens))
@@ -722,6 +777,9 @@ class RunTracker:
             purse.remaining -= bound
             if apart:
                 self._research_left -= bound
+            if claim:
+                claim["usd"] = bound
+                self._under_way.append(claim)
         call_id = str(uuid.uuid4())
         with connection() as conn:
             conn.execute(
@@ -729,7 +787,7 @@ class RunTracker:
                 " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
                 (call_id, self.run_id, model, stage, bound, _now(), effort, searches if research else None, max_tokens, _key_tag()),
             )
-        return PaidCall(call_id, bound, price, tokens, max_tokens, purse, research)
+        return PaidCall(call_id, bound, price, tokens, max_tokens, purse, research, claim)
 
     def _record_blocked(self, model: str, stage: str, reason: str) -> None:
         self.refused.append({"model": model, "stage": stage, "reason": reason})
@@ -799,6 +857,7 @@ class RunTracker:
         else:
             counted = call.bound
         with self._lock:
+            self._under_way = [c for c in self._under_way if c is not call.claim]
             (call.purse if call.purse.open else self.purse).remaining += call.bound - counted
             if call.research and (call.purse is self.purse or not call.purse.open):
                 self._research_left += call.bound - counted

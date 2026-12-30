@@ -19,17 +19,18 @@ import asyncio
 import json
 import re
 import secrets
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import github_source, knowledge, projects, research, safety
 from .config import SEARCH_MODEL, base_model
-from .estimates import GROUP, estimate_tokens, output_room, search_bound, uses_cache
+from .estimates import GROUP, LIKELY_SHARE, estimate_tokens, output_room, search_bound, uses_cache
 from .github_source import SourceError
 from .models_catalog import get_model
 from .openrouter import json_tokens, query_model
 from .packets import DOCUMENTS, Packet
 from .resources import STEP_TOKENS, TIERS, TOOLS_TOKENS, lookup_statement
 from .run_context import current_run
+from .spending import LEAST_SHARE
 
 MAX_CALLS_PER_STEP = 8
 WINDOW_LINES = 500
@@ -484,7 +485,7 @@ async def investigate(kit: Kit, model: str, messages: List[Dict[str, Any]], reas
     effort, cached = (reasoning or {}).get("effort"), uses_cache(model)
     context = (get_model(model) or {}).get("context_length") or 200_000
     messages = [{**messages[0], "content": f"{messages[0]['content']}\n\n{kit.rules(tier, stage)}"}, *messages[1:]]
-    lookups, steps, stopped, reply = _Lookups(kit, who, tier, on_event), 0, None, None
+    lookups, steps, stopped, reply, money = _Lookups(kit, who, tier, on_event), 0, None, None, "the money set aside for you"
     asking = {"reasoning": reasoning, "tools": kit.tools, "session": f"{tracker.run_id}:{who}"}
     search = search_bound() if kit.web else 0.0
 
@@ -492,32 +493,49 @@ async def investigate(kit: Kit, model: str, messages: List[Dict[str, Any]], reas
         """Worst case of the final answer once this turn has written so much and its lookups have come in."""
         return tracker.quote(model, stage, messages, effort, TOOLS_TOKENS + written + STEP_TOKENS, cached)
 
+    def afford(pot: Any, length: float) -> Optional[Tuple[int, float]]:
+        """(longest output, money to leave) of one more turn at `length` of its planned output, or None if it doesn't fit."""
+        this = tracker.quote(model, turn, messages, effort, TOOLS_TOKENS, cached, length)
+
+        def keep(written: int) -> float:
+            """The answer's worst case, and once there was a turn, what later steps count on beyond what the answer won't use of that."""
+            answer = answer_after(written)["usd"]
+            return answer + search + (max(0.0, pot.due - (1 - LIKELY_SHARE) * answer) if steps else 0.0)
+        missing = this["usd"] + keep(this["max_tokens"]) - pot.remaining
+        if missing > 0 and not tracker.top_up(pot, missing):
+            return None
+        # A model may answer in any turn, so a turn gets as much room as an answer if the money allows it
+        most = output_room(this["max_tokens"], stage, effort, base_model(model)) if length == 1 else this["max_tokens"]
+        return (most, keep(most)) if this["usd"] + keep(most) <= pot.remaining else (this["max_tokens"], keep(this["max_tokens"]))
+
     with tracker.pot(model, stage, web=kit.web) as pot:
         while True:
-            this = tracker.quote(model, turn, messages, effort, TOOLS_TOKENS, cached)
-            answer = answer_after(this["max_tokens"])
+            after, part, fits = answer_after(tracker.quote(model, turn, messages, effort)["max_tokens"]), 1.0, None
             if steps >= limits["steps"]:
                 stopped = "the step limit"
             elif lookups.evidence_left < 500:
                 stopped = "the reading limit"
-            elif pot.remaining < this["usd"] + search + answer["usd"]:
-                stopped = "the money set aside for you"
-            elif answer["input_tokens"] + answer["max_tokens"] > context * 0.95:
+            elif after["input_tokens"] + after["max_tokens"] > context * 0.95:
                 stopped = "the size of your working memory"
+            else:
+                fits = afford(pot, part)
+                if fits is None and steps:  # rather a turn with less room to write, which few need, than none
+                    part, fits = LEAST_SHARE, afford(pot, LEAST_SHARE)
+                if fits is None:
+                    stopped = money
             if stopped:
                 break
-            # A model may answer in any turn, so a turn gets as much room as an answer if the money allows it
-            roomy = answer_after(output_room(this["max_tokens"], stage, effort, base_model(model)))["usd"] + search
-            reply = await query_model(model, messages, stage=turn, **asking,
-                                      keep_usd=roomy if this["usd"] + roomy <= pot.remaining else None)
+            reply = await query_model(model, messages, stage=turn, **asking, most_tokens=fits[0], keep_usd=fits[1])
             if reply is None:
                 if not steps:
                     record["stopped"] = "the model gave no answer"
                     return None
-                stopped = "an error"  # what was found so far still deserves an answer
+                stopped = "an error" if part == 1 else money  # what was found so far still deserves an answer
                 break
             calls = reply["tool_calls"]
             if not calls:
+                if reply["truncated"] and part < 1:  # it began its answer in a turn too short for it: there is money for a whole one
+                    stopped = money
                 break
             steps += 1
             # Handed back exactly as received: providers check their own reasoning blocks

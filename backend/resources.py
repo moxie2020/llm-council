@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .intelligence import stakes
 
 PROFILES = ("economy", "balanced", "deep", "exceptional")
+ORDINARY = PROFILES[:2]  # chosen automatically, these don't ask for more than runs without a confirmation if that is enough
 
 PROFILE_INFO = {
     "economy": ("Economy", "Routine questions and inexpensive consultation."),

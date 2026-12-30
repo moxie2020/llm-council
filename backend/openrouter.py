@@ -209,6 +209,7 @@ async def query_model(
     tool_choice: str = "auto",
     session: Optional[str] = None,
     keep_usd: Optional[float] = None,
+    most_tokens: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Query a single model via OpenRouter API.
@@ -225,6 +226,7 @@ async def query_model(
         session: Names a conversation that is sent again and again with more added, so
             the provider can re-read what it already has at a lower price
         keep_usd: Money of the model's own share this call must leave for the calls after it
+        most_tokens: The longest output `keep_usd` allows for
 
     Returns:
         Response dict with 'content', 'reasoning_details', 'citations',
@@ -245,7 +247,7 @@ async def query_model(
     effort = (reasoning or {}).get("effort")
     cached = bool(session) and uses_cache(model)
     call = tracker.begin_call(model, stage, messages, effort=effort, searches=searches,
-                              extra_tokens=json_tokens(tools) if tools else 0, cached=cached, keep_usd=keep_usd)
+                              extra_tokens=json_tokens(tools) if tools else 0, cached=cached, keep_usd=keep_usd, most_tokens=most_tokens)
     if call is None:
         return None
     if timeout is None:

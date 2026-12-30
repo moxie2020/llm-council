@@ -95,7 +95,7 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
         if report:
             lines += [f"### Web research — {report['researcher']} ({report['created_at'][:10]})", "", report["report"], ""]
             for s in report["sources"]:
-                lines.append(f"- {s['url']} ({s.get('status', 'not_checked')}, "
+                lines.append(f"- {s['url']} ({s.get('status', 'not_checked').replace('_', ' ')}, "
                              f"{'returned by the search' if s['from_search'] else 'not returned by the search'})")
             lines += ["", *(f"> Source check: {n}" for n in report.get("notes") or []), ""]
             check = report.get("check") or {}
