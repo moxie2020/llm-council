@@ -49,7 +49,9 @@ Open the app and tap **Settings** in the bottom bar. Changes are saved to the pe
 
 ### Operating modes (Council tab)
 
-Just ask. In **Automatic** mode the app reads the question, picks the smallest process that suits it and says why, before anything is spent. This uses fixed rules, not a paid model call, so unusual wording can be misread; pick a mode yourself when it is. Phrases it understands include:
+Just ask. In **Automatic** mode the app reads the question, picks the smallest process that suits it and says why, before anything is spent. This uses fixed rules, not a paid model call, so unusual wording can be misread; pick a mode yourself when it is. Questions of fact, such as fees, prices or who runs what, may be looked up on the web instead of answered from memory. The rules only know English: in other languages one strong model answers, and the app says that you should choose **Council** if the question matters.
+
+Phrases it understands include:
 
 - "Research this thoroughly", "Have Gemini investigate this independently"
 - "Ask Opus whether this architecture makes sense", "Have Astra challenge this business model"
@@ -76,6 +78,8 @@ A title call is added for the first question in a conversation.
 **Independent challenge.** For high-stakes questions, another model looks for what is wrong with the chairman's conclusion. Its answer is shown unedited.
 
 **Worth investigating further.** When more work would probably change the answer, the chairman may say what to look into and why. Nothing runs by itself: the button puts it in the question box, with its own estimate. It counts towards the same assignment.
+
+**Asking again.** Ask the same question again in a project and you get a fresh opinion: the earlier answer is left out, and the app says so. Your documents and decisions are used as always.
 
 **Interrupted runs.** If the server restarts mid-run, the conversation offers **Finish it…** with the price of the missing steps only. Nothing resumes, or spends, by itself.
 
@@ -136,7 +140,7 @@ With the limits the app starts with ($5 for one assignment), a researched counci
 **How the council stays honest**
 
 - **Independent first opinions.** Members answer in parallel from the question alone (plus their perspective), never seeing each other's answers.
-- **Anonymous peer review.** Evaluators see answers as Response A, B, C with their perspective, never the model. They are asked to flag unsupported or invented claims and are told that agreement is not evidence. Evaluators get no perspective of their own.
+- **Anonymous peer review.** Evaluators see answers as Response A, B, C, never the model or the role it was given; names and self-descriptions in an answer are withheld too. They are asked to flag unsupported or invented claims and are told that agreement is not evidence. Evaluators get no perspective of their own.
 - **Anonymous deliberation throughout.** The chairman (including round syntheses) and round members also never see which model wrote an answer or an evaluation; evaluations are numbered. The chairman is told it may be one of the members. Members are asked not to state their identity. After deliberation you see everything: the Stage 2 tabs, the dissent record and an identity key under each synthesis map Response A, B, C to models. A model may still recognise its own writing style.
 - **A structured synthesis.** The chairman must write ten sections: Executive recommendation, Combined proposal, Alternative considered, Supporting evidence, Areas of agreement, Significant disagreements, Strongest dissenting argument, Unsupported assumptions, Unresolved questions, Recommended next actions. It is told that consensus is not proof, that it must not invent evidence or citations (a member's citation is reported as *cited by Response X, not verified*), and that it must present dissent fairly. Missing sections are flagged on the answer. They are not re-requested, so there are no hidden retries.
 - **A dissent record the chairman can't edit.** Under the peer rankings, the app shows how each answer was ranked (average, range, first- and last-place votes) and whether evaluators disagreed on the best answer. This is computed from the raw rankings, not written by a model.
@@ -317,7 +321,7 @@ The app runs entirely in the cloud: a question continues when the phone is locke
 | Limit | Effect | If it becomes a problem |
 |---|---|---|
 | One instance with one disk | A deploy or crash means a short outage and interrupts running questions (they can be resumed) | Move data to a managed database and object storage. Worth it only for several users or no-downtime needs |
-| 512 MB memory (Starter) | Fine in tests with one user. Several large PDFs or repositories at once could run out | The next Render plan with 2 GB |
+| 512 MB memory (Starter) | Fine in tests with one user: files are read one at a time in a separate process with a memory limit. Several large repositories at once could still run out | The next Render plan with 2 GB |
 | Backups on the same disk | A lost disk loses both | Download a backup regularly; copying it to outside storage would need a new account |
 | No unattended work | Nothing runs on a schedule, by design | Would need your approval and its own allowance |
 

@@ -46,7 +46,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `stage3_synthesize_final()`: Chairman writes the 10 required sections (`CHAIRMAN_SECTIONS`) under `CHAIRMAN_RULES` (consensus is not proof, no fabricated citations, preserve dissent, owner decides); `missing_sections()` flags omissions (never retried)
 - `dissent_record()`: rank spread / first- and last-place votes per response, computed from the raw rankings so the chairman cannot smooth dissent away
 - `run_round()`: extended council rebuttal / reconsideration round (each stage 1 member responds to the anonymized evaluations and earlier rounds, then the chairman updates the synthesis); `MAX_ROUNDS` = 4. Kinds per mode are in `ROUND_MODES` (rebuttal, cross-examination, reconsideration, minority; `develop` for brainstorms)
-- Evaluators (stage 2) never get a perspective; the ranking prompt shows each response's perspective but never its model (nor does any later deliberation prompt)
+- Evaluators (stage 2) never get a perspective, and nobody is told which answer was written with which: only that some had an assigned emphasis. `voting.conceal()` takes model names, products, companies and roles out of everything one model gets to see of another (answers, evaluations, syntheses, reports, challenges, earlier answers); a member's own answer is handed back to it unaltered
 - `parse_ranking_from_text()`: Extracts "FINAL RANKING:" section, handles both numbered lists and plain format
 - `calculate_aggregate_rankings()`: Computes average rank position across all peer evaluations
 
@@ -85,10 +85,10 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `iter_lines`/`read_lines`: windows of exact text by line number (the viewer pages 1,000 lines; an over-long line is cut and listed in `truncated_lines`)
 - Exports (`export.write_project_json/markdown`) stream documents from disk into a temp file under the data root, then `FileResponse`
 - Entry kinds: decision, recommendation, hypothesis, rejected, question, founder_statement, assumption, parked, conflict, risk, priority. Decisions have `decision_type` (final/conditional/delegated) and may `supersedes` another (kept, derived status `superseded`). `add_entry` enforces: AI author only recommendation/hypothesis/question/assumption/conflict/risk; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
-- The search index is built in the background (`IndexBuilding` -> 503 for questions in projects meanwhile); its `schema` row is written last, so an unfinished build starts over. WAL: `_lock` only for writers, searches read alongside
+- The search index is built in the background (`IndexBuilding` -> 503 for questions in projects meanwhile); table `indexed(source, stamp)` says which state of each source the passages come from, and `_catch_up()` adds what is missing at every start. WAL: `_lock` only for writers, searches read alongside
 - `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25, fused with vector similarity (`matched`: words/meaning). Also `chronology()`, `possible_conflicts()`, collections and `linked_projects` (one-way, owner-set). `build_context()` = instructions + labelled `[S#]` excerpts + rules
 - Context injection: `run_context.current_project_text` set in `_tracked`; `openrouter.query_model` merges it into the system message via `with_project_context` BEFORE `begin_call` (so per-call bounds include it), for every stage except `title`. `_Plan(project_text)` adds the same tokens to every non-title estimate item. Context is computed once per run (`_project_context`) for estimate + run, stored as `context` (sources, not text) on the message / round
-- Rounds exclude the current conversation from retrieval; question runs don't
+- Rounds exclude the current conversation from retrieval; question runs don't. Earlier answers to nearly the same question are left out and only counted (`fresh_for`, `earlier_answers`), so asking again gives a fresh opinion
 - `export.py`: conversation markdown/json, project json bundle (all document versions verbatim) and markdown; text reproduced exactly (fences sized to content)
 
 **`durable.py`** / **`backup.py`** - Data safety (Part 6)
@@ -103,13 +103,14 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `planning.plan_question()` is the single path from a question to a priced plan; the UI, the estimate endpoint and MCP all use it. `runs.start_run()` reserves and launches. Options that aren't understood are refused (422), never dropped
 - Effort precedence: question > project > council; within a layer an explicit effort beats a profile. `fit()` maps an unsupported level to the nearest supported one and returns a note that is always shown. Levels come from the catalog, else `KNOWN_EFFORTS`, else generic
 - Only automatic choices may step down to fit the money (excerpts, challenge, reasoning level), with a warning. Less research independence than the question called for always asks first (`plan["ask"]`). Anything the owner chose explicitly runs as asked or is refused
-- `router.route()` is deterministic (regex), makes no paid call, and always returns a `reason`
+- `router.route()` is deterministic (regex), makes no paid call, and always returns a `reason`. Its word lists are English: `is_english()` False -> one strong model that may look things up, and the reason says so. `material` False (no documents or repository the models could open) -> no council just to "review our code". `needs_web()` includes plain questions of fact (`asks_facts`), which a model would otherwise answer from memory. `pick_roles()` always leaves one member without a role. When changing a rule, check questions it wasn't written for
 
 **`research.py`**
 - Three approaches (`resources.APPROACHES`): *economical* (one investigates, all get the findings, optional check by another model), *hybrid* (one gathers; members get exact passages without its conclusions and look further by themselves), *independent* (nothing shared before all have answered). What members found themselves is pooled only for stages 2 and 3
 - Web searches run through a small model (`SEARCH_MODEL`) with the web search server tool; the investigating model writes the query and reads the results. `check_claims()` looks for each quote in what the researcher was shown, then opens cited pages (public addresses only, SSRF-safe, no model)
 - `claim_status()` never shows a "verified fact" whose quote wasn't found. Records live in `RESEARCH_DIR`, scoped to a project; `find_similar()` offers reuse
 - All web text is untrusted: it reaches models only inside the nonce fence
+- A page is opened only if a search returned it or the owner's own words or material hold the link (`planning._links`, `Kit.links`, `found_pages`). A model's own address is never requested: it could carry text out
 
 **`voting.py`**
 - Per-evaluator random labels and order, own answers excluded, ballots validated deterministically (invalid ones are dropped, never repaired or retried), one vote per distinct base model, pairwise share, `insufficient` when there are too few independent voters. Ballots are translated back to canonical labels before anyone else reads them. Components rated separately (`combine|conflict|standalone|drop`)
@@ -121,8 +122,8 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`github_source.py`** / **`drive_source.py`** / **`safety.py`** / **`extract.py`** / **`transcribe.py`** - Sources
 - Only repositories/folders listed on the project are reachable; GET only (plus token exchange). Repositories are pinned to a commit and unpacked to a SQLite cache, never to paths. Drive syncs only on request; no schedule
-- `safety.py` refuses credential files and redacts secret-looking values before anything reaches a model or a packet
-- `extract.py` derives text next to the untouched original; unread pages are recorded, never silently skipped. `transcribe.py` is an explicit, estimated, paid step
+- `safety.py` refuses credential files and redacts secret-looking values before anything reaches a model or a packet; its patterns must stay linear in time. `whole()` cleans halves of characters, which can't be stored or sent
+- `extract.py` derives text next to the untouched original, one file at a time in a child process (`python -m backend.extract`) with limits on memory and time and without the app's secrets; unread pages are recorded, never silently skipped. `transcribe.py` is an explicit, estimated, paid step
 - Tests must fake both services (`tests/test_sources.py`); conftest clears any real `GITHUB_TOKEN`
 
 **`checkpoints.py`** (with `runs.py`): progress saved after each step; `POST /conversations/{id}/resume` finishes the latest interrupted run, pricing only missing steps. Never resumes by itself
@@ -139,10 +140,12 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 **`agents.py`** / **`mcp_server.py`** - External assistants (`docs/EXTERNAL-ASSISTANTS.md`)
 - `/mcp`: stateless, tools-only MCP (2026-07-28 plus the older initialize handshake). Tokens stored as hashes in `AGENTS_PATH`, left out of backups and exports
 - Scopes, project list and three budgets per token, plus the global `autonomous_*` allowance per assignment and month (default 0 = off) enforced inside `spending.reserve`. `agents.assignment()` puts similar or same-named requests under one allowance. Runs carry `source = agent:<id>`; identical requests within 24 h return the earlier result
+- Questions in a project need the `knowledge` scope: the answer rests on its documents. Links in an assistant's text are not opened
 - Never add a tool that changes settings, limits or the decision register
 
 **`main.py`**
-- `require_login` middleware gates every route except `PUBLIC_PATHS` (`/login`, `/api/health`, two static icons) and `/mcp` (its own bearer tokens); `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site), and refuses document uploads whose Content-Length exceeds `MAX_DOCUMENT_BYTES` (413) before the body is read
+- `require_login` middleware gates every route except `PUBLIC_PATHS` (`/login`, `/api/health`, two static icons) and `/mcp` (its own bearer tokens); `/api/*` gets 401, pages redirect to `/login`. It first refuses non-GET requests from other sites (403, Origin / Sec-Fetch-Site)
+- `body_limit.py` counts every request body while it arrives (413): 64 KB for whatever needs no sign-in, `MAX_DOCUMENT_BYTES` for documents, 8 MB otherwise. A new public path belongs in `allowed()`
 - `CONTENT_POLICY` is sent with every response: no images, scripts or connections to other sites (an answer could otherwise leak text through an image URL). No inline scripts: the theme script is `frontend/public/theme-init.js`
 - Login lockout keys on `auth.client_ip()` (the rightmost `TRUSTED_PROXY_HOPS` entry of X-Forwarded-For: uvicorn with `--forwarded-allow-ips='*'` would give the client-forgeable leftmost one) plus a global failure limit
 - `/api/health` also probes that the data disk is writable (503 otherwise)
@@ -228,7 +231,7 @@ The Stage 2 prompt is very specific to ensure parseable output:
 4. No additional text after ranking section
 ```
 
-This strict format allows reliable parsing while still getting thoughtful evaluations. Step 1 also asks evaluators to flag unsupported or fabricated claims and says that agreement is not evidence. Each response is labelled with its perspective, if it has one.
+This strict format allows reliable parsing while still getting thoughtful evaluations. Step 1 also asks evaluators to flag unsupported or fabricated claims and says that agreement is not evidence. Rankings are read leniently (`voting._order`: remarks, ties, chains such as `P-1 > P-2`), but what is ambiguous is not counted.
 
 ### De-anonymization Strategy
 - Models receive: "Response A", "Response B", etc.
@@ -287,7 +290,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP; `test_voting.py`, `test_sources.py` and `test_oauth.py` cover ballots, connections/investigation/resume, and assistant sign-in (the official SDK client tests need Python >= 3.11); `test_resources.py` budgets, assignments and one-time approvals; `test_openrouter.py` streaming and the retry rule; `test_data_safety.py` interrupted imports, restores, index builds and Drive copies. `uv run pytest -n 4` runs in parallel.
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP; `test_voting.py`, `test_sources.py` and `test_oauth.py` cover ballots, connections/investigation/resume, and assistant sign-in (the official SDK client tests need Python >= 3.11); `test_resources.py` budgets, assignments and one-time approvals; `test_openrouter.py` streaming and the retry rule; `test_data_safety.py` interrupted imports, restores, index builds and Drive copies; `test_recovery.py` failed and unfinished answers, lost calls and what they cost; `test_protection.py` what must not leave the app and what hostile files, texts and requests can't do; `test_judgement.py` what models get to see of each other and what they are told is missing. A new behaviour is only tested if breaking it on purpose makes a test fail. `uv run pytest -n 4` runs in parallel.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 
