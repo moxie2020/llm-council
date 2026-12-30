@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
 
-from .config import OPENROUTER_API_KEY, OPENROUTER_MODELS_URL, MODEL_CATALOG_TTL
+from .config import OPENROUTER_API_KEY, OPENROUTER_MODELS_URL, MODEL_CATALOG_TTL, base_model
 
 _cache: Dict[str, Any] = {"models": None, "by_id": {}, "fetched_at": 0.0, "error": None, "failed_at": 0.0}
 
@@ -39,6 +39,41 @@ def _per_request(value: Any) -> Optional[float]:
     return None if price < 0 else price
 
 
+def _overrides(pricing: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Conditional prices, reduced to what a cost bound needs: from how many prompt
+    tokens they apply ("above", 0 = possibly always, e.g. at certain hours) and
+    the prices then in force.
+    """
+    out = []
+    for o in pricing.get("overrides") or []:
+        if not isinstance(o, dict):
+            continue
+        prices = {name: _per_million(o[key]) for name, key in (
+            ("prompt", "prompt"), ("completion", "completion"), ("cache_write", "input_cache_write")) if o.get(key) is not None}
+        if prices:
+            out.append({"above": int(o.get("min_prompt_tokens") or 0), **prices})
+    return out
+
+
+def _efforts(raw: Dict[str, Any], params: List[str]) -> Optional[List[str]]:
+    """
+    Reasoning effort levels the catalog lists for a model, lowest first.
+    None = the catalog doesn't say (see intelligence.supported_efforts).
+    """
+    info = raw.get("reasoning")
+    if not isinstance(info, dict) or "supported_efforts" not in info:
+        return None
+    levels = info["supported_efforts"]
+    if levels is None:  # documented as "every gateway level is accepted"
+        return [e for e in EFFORT_ORDER if e != "none" or not info.get("mandatory")]
+    return [e for e in EFFORT_ORDER if e in levels]
+
+
+# Every OpenRouter effort level, weakest first
+EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
 def _normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
     pricing = raw.get("pricing") or {}
     params = raw.get("supported_parameters") or []
@@ -54,8 +89,19 @@ def _normalize(raw: Dict[str, Any]) -> Dict[str, Any]:
             "internal_reasoning": _per_million(pricing.get("internal_reasoning")),
             # Flat fee per request, in USD (not per token)
             "request": _per_request(pricing.get("request")),
+            # Re-read and first-time storage of a cached prompt, where the provider prices them
+            "cache_read": _per_million(pricing.get("input_cache_read")),
+            "cache_write": _per_million(pricing.get("input_cache_write")),
+            # Dearer prices under conditions, usually very long prompts
+            "overrides": _overrides(pricing),
         },
         "supports_reasoning": "reasoning" in params or "include_reasoning" in params,
+        "efforts": _efforts(raw, params),
+        "default_effort": (raw.get("reasoning") or {}).get("default_effort")
+        if isinstance(raw.get("reasoning"), dict) else None,
+        "supports_tools": "tools" in params,
+        "max_output_tokens": (raw.get("top_provider") or {}).get("max_completion_tokens"),
+        "input_modalities": (raw.get("architecture") or {}).get("input_modalities") or ["text"],
     }
 
 
@@ -109,7 +155,7 @@ async def check_models(model_ids: Iterable[str]) -> Dict[str, Any]:
     case nothing can be confirmed either way.
     """
     catalog = await get_catalog()
-    ids: List[str] = list(dict.fromkeys(model_ids))
+    ids: List[str] = list(dict.fromkeys(base_model(m) for m in model_ids))
     if not catalog["available"]:
         return {"verified": False, "missing": [], "error": catalog["error"]}
     missing = [m for m in ids if m not in _cache["by_id"]]
@@ -118,10 +164,10 @@ async def check_models(model_ids: Iterable[str]) -> Dict[str, Any]:
 
 def get_model(model_id: str) -> Optional[Dict[str, Any]]:
     """The cached catalog entry for a model, or None."""
-    return _cache["by_id"].get(model_id)
+    return _cache["by_id"].get(base_model(model_id))
 
 
 def supports_reasoning(model_id: str) -> Optional[bool]:
     """True/False from the cached catalog, or None if unknown."""
-    model = _cache["by_id"].get(model_id)
+    model = get_model(model_id)
     return None if model is None else model["supports_reasoning"]

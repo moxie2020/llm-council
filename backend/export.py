@@ -5,6 +5,7 @@ attribution around the text but never summarise or rewrite it. JSON
 exports are the stored records themselves, plus document bytes as text.
 """
 
+import base64
 import io
 import json
 import re
@@ -14,7 +15,8 @@ from typing import Any, Dict, Iterator, List, Optional, TextIO
 from . import projects, storage
 
 EXPORT_FORMAT_VERSION = 1
-MODE_LABELS = {"single": "Single model", "comparison": "Comparison", "council": "Full council", "extended": "Extended council"}
+MODE_LABELS = {"single": "Single model", "comparison": "Comparison", "council": "Full council", "extended": "Extended council",
+               "brainstorm": "Brainstorm", "research": "Research"}
 
 
 def _now() -> str:
@@ -26,6 +28,38 @@ def _fence(text: str) -> str:
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)
     return f"{fence}text\n{text}\n{fence}"
+
+
+def _votes(votes: Dict[str, Any]) -> List[str]:
+    lines = ["### Vote record", "", votes["method"], ""]
+    if votes["sufficient"]:
+        lines += [f"{r['rank']}. {r['label']} ({r['model']}): {r['score'] * 100:.0f}% head-to-head share{', tied' if r['tied'] else ''}"
+                  for r in votes["ranking"]]
+    else:
+        lines.append(f"No ranking: {votes['reason']}")
+    lines += ["", "Ballots:"]
+    for b in votes["ballots"]:
+        order = " > ".join(" = ".join(t) for t in b["tiers"]) or "none"
+        why = f" ({'; '.join(b['problems'])})" if b["problems"] else ""
+        lines.append(f"- {b['model']}: {order}; {b['outcome']}{why}; weight {b['weight']}; could not vote on {', '.join(b['excluded']) or 'none'}")
+    if votes["components"]:
+        lines += ["", "Strongest contributions, whatever the overall rank:"]
+        lines += [f"- {c['label']}: {c['name']} ({c['rating']}/5, {c['use']}, by {c['by']})" for c in votes["components"]]
+    return [*lines, ""]
+
+
+def _evidence(e: Dict[str, Any]) -> List[str]:
+    lines = ["### Evidence examined", "", f"Packet `{e['packet_id']}`, integrity SHA-256 `{e['integrity_sha256']}`.", ""]
+    for r in e["coverage"]:
+        lines.append(f"- {r['repository']}: could not be opened ({r['error']})" if r.get("error") else
+                     f"- {r['repository']} at commit `{r['commit']}`: {r['files_read']} of {r['files_total']} files opened, "
+                     f"{r['files_read_fully']} in full")
+    lines += [f"- Not readable: {d['filename']} ({d['reason']})" for d in e["documents_unread"]]
+    for model, m in e["members"].items():
+        lines.append(f"- {model}: {m['lookups']} lookup(s), {len(m['failed'])} failed" + (f"; stopped: {m['stopped']}" if m["stopped"] else ""))
+        lines += [f"  - Gap: {g}" for g in m["gaps"]]
+    lines += [f"- [{i['label']}] {i['reference']} (SHA-256 `{i['sha256'][:16]}…`)" for i in e["evidence"]]
+    return [*lines, ""]
 
 
 def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dict[str, Any]]] = None) -> str:
@@ -57,6 +91,18 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
             for s in m["context"]["sources"]:
                 lines.append(f"- [{s['label']}] {s['class']} — {s['title']}: {s['reference']}")
         lines.append("")
+        report = m.get("research")
+        if report:
+            lines += [f"### Web research — {report['researcher']} ({report['created_at'][:10]})", "", report["report"], ""]
+            for s in report["sources"]:
+                lines.append(f"- {s['url']} ({s.get('status', 'not_checked').replace('_', ' ')}, "
+                             f"{'returned by the search' if s['from_search'] else 'not returned by the search'})")
+            lines += ["", *(f"> Source check: {n}" for n in report.get("notes") or []), ""]
+            check = report.get("check") or {}
+            if check.get("response"):
+                lines += [f"### Independent research check — {check['model']}", "", check["response"], ""]
+        if m.get("evidence"):
+            lines += _evidence(m["evidence"])
         for r in m.get("stage1") or []:
             persp = r.get("perspective") or {}
             who = r["model"] + (f" (perspective: {persp.get('name')})" if persp.get("name") else "")
@@ -68,9 +114,15 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
         label_map = (m.get("metadata") or {}).get("label_to_model")
         if label_map:
             lines += ["Anonymous labels: " + ", ".join(f"{k} = {v}" for k, v in label_map.items()), ""]
+        votes = (m.get("metadata") or {}).get("votes")
+        if votes:
+            lines += _votes(votes)
         s3 = m.get("stage3")
         if s3:
             lines += [f"### Chairman synthesis — {s3.get('model')}", "", s3.get("response", ""), ""]
+        challenge = m.get("challenge")
+        if challenge:
+            lines += [f"### Independent challenge — {challenge['model']}", "", challenge.get("response") or "No answer was received.", ""]
         for rnd in m.get("rounds") or []:
             lines += [f"### Round {rnd.get('number')}: {rnd.get('kind')}", ""]
             for r in rnd.get("responses") or []:
@@ -79,7 +131,7 @@ def conversation_markdown(conversation: Dict[str, Any], costs: Optional[List[Dic
             if syn:
                 lines += [f"#### Updated synthesis — {syn.get('model')}", "", syn.get("response", ""), ""]
     if costs:
-        total = sum((c.get("actual_usd") or 0) for c in costs)
+        total = sum(c["totals"]["total"] for c in costs)
         lines += ["## Costs", "", f"Recorded spend for this conversation: ${total:.4f} across {len(costs)} run(s).", ""]
     return "\n".join(lines).rstrip() + "\n"
 
@@ -131,6 +183,11 @@ def _document_export(project_id: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     versions = []
     for v in meta["versions"]:
         data = projects.read_version(project_id, meta["id"], v["version"])
+        if meta["kind"] in projects.BINARY_KINDS:
+            path = projects.text_path(project_id, meta["id"], v["version"])
+            versions.append({**v, "base64": base64.b64encode(data).decode() if data is not None else None,
+                             "extraction": v.get("text"), "text": path.read_text(encoding="utf-8") if path else None})
+            continue
         versions.append({**v, "text": data.decode("utf-8-sig") if data is not None else None})
     return {**{k: v for k, v in meta.items() if k != "versions"}, "versions": versions}
 
@@ -184,9 +241,21 @@ def write_project_json(project_id: str, out: TextIO, cost_lookup=None) -> bool:
         for j, v in enumerate(meta["versions"]):
             out.write(", " if j else "")
             out.write("{")
+            binary = meta["kind"] in projects.BINARY_KINDS
             for key, value in v.items():
-                out.write(f"{dump(key)}: {dump(value)}, ")
+                out.write(f"{dump('extraction' if key == 'text' else key)}: {dump(value)}, ")
             path = projects.version_path(project_id, meta["id"], v["version"])
+            if binary:
+                out.write('"base64": ')
+                if path is None:
+                    out.write("null, ")
+                else:
+                    out.write('"')
+                    with open(path, "rb") as f:
+                        while chunk := f.read(3 * 256 * 1024):  # a multiple of 3, so the pieces join up
+                            out.write(base64.b64encode(chunk).decode())
+                    out.write('", ')
+                path = projects.text_path(project_id, meta["id"], v["version"])
             if path is None:
                 out.write('"text": null}')
                 continue
@@ -259,9 +328,11 @@ def write_project_markdown(project_id: str, out: TextIO) -> bool:
                              f"- Imported: {latest['uploaded_at']}"
                              + (f"; file dated {latest['source_modified_at']}" if latest.get("source_modified_at") else ""),
                              f"- SHA-256: `{latest['sha256']}`", "", ""]))
-        path = projects.version_path(project_id, d["id"], latest["version"])
+        path = projects.text_path(project_id, d["id"], latest["version"])
+        if d["kind"] in projects.BINARY_KINDS:
+            out.write("_Original file: use the JSON export or download it. The text below was taken from it._\n\n")
         if path is None:
-            out.write("_Stored file missing._\n\n")
+            out.write("_No readable text is stored._\n\n")
             continue
         # Same fence rule as _fence, worked out without loading the file
         fence = "`" * max(3, _longest_backtick_run(path) + 1)

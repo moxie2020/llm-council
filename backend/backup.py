@@ -28,7 +28,6 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -56,6 +55,7 @@ APP_VERSION = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("APP_VERSION") or _co
 MARKER = DATA_ROOT / ".council-data.json"
 PENDING = DATA_ROOT / ".pending-restore.json"
 PENDING_ARCHIVE = DATA_ROOT / ".pending-restore.zip"
+SWAP = DATA_ROOT / ".restore-moves.json"  # exists only while a restore is moving data
 MAX_RESTORE_BYTES = int(os.getenv("MAX_RESTORE_BYTES", str(5 * 1024 * 1024 * 1024)))
 
 # Logical names inside a snapshot or archive -> configured locations
@@ -63,6 +63,8 @@ def _targets() -> Dict[str, Path]:
     return {
         "conversations": Path(config.DATA_DIR),
         "projects": Path(config.PROJECTS_DIR),
+        "research": Path(config.RESEARCH_DIR),
+        "packets": Path(config.PACKETS_DIR),
         "settings.json": Path(config.SETTINGS_PATH),
         "spending.db": Path(config.SPENDING_DB_PATH),
     }
@@ -82,14 +84,6 @@ def _stamp() -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _tree_size(path: Path, skip_readonly: bool = False) -> int:
@@ -231,6 +225,8 @@ def startup_checks() -> Dict[str, Any]:
         )
     DATA_ROOT.mkdir(parents=True, exist_ok=True)
     status["restored"] = apply_pending_restore()
+    for left in DATA_ROOT.glob(".restore-2*"):  # the working copy of a restore that was cut off
+        shutil.rmtree(left, ignore_errors=True)
     marker = {}
     if MARKER.exists():
         try:
@@ -258,6 +254,19 @@ def startup_checks() -> Dict[str, Any]:
 
 # --- Archives (download / restore) -------------------------------------------------
 
+def _add(z: zipfile.ZipFile, source: Path, name: str) -> str:
+    """Put a file into the archive. The hash is of the very bytes that went in: the file may be replaced while the backup is made."""
+    digest = hashlib.sha256()
+    with open(source, "rb") as src:
+        entry = zipfile.ZipInfo.from_file(source, name, strict_timestamps=False)
+        entry.compress_type = zipfile.ZIP_DEFLATED
+        with z.open(entry, "w", force_zip64=True) as dst:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+                dst.write(chunk)
+    return digest.hexdigest()
+
+
 def build_archive(dest_dir: Optional[Path] = None) -> Path:
     """
     Write a complete zip of all stored data (except the derived search index)
@@ -282,8 +291,7 @@ def build_archive(dest_dir: Optional[Path] = None) -> Path:
                     tmp_db = Path(zip_path + ".spending.db")
                     try:
                         _copy_sqlite(src, tmp_db)
-                        z.write(tmp_db, key)
-                        manifest["files"][key] = _sha256(tmp_db)
+                        manifest["files"][key] = _add(z, tmp_db, key)
                     finally:
                         tmp_db.unlink(missing_ok=True)
                 elif src.is_dir():
@@ -292,11 +300,12 @@ def build_archive(dest_dir: Optional[Path] = None) -> Path:
                         if not p.is_file() or any(part.startswith(".") for part in rel.parts):
                             continue
                         arc = f"{key}/{rel.as_posix()}"
-                        z.write(p, arc)
-                        manifest["files"][arc] = _sha256(p)
+                        try:
+                            manifest["files"][arc] = _add(z, p, arc)
+                        except FileNotFoundError:  # deleted since the folder was listed
+                            continue
                 else:
-                    z.write(src, key)
-                    manifest["files"][key] = _sha256(src)
+                    manifest["files"][key] = _add(z, src, key)
             z.writestr("manifest.json", json.dumps(manifest, indent=2))
         return Path(zip_path)
     except BaseException:
@@ -308,7 +317,7 @@ def _safe_member(name: str) -> Optional[PurePosixPath]:
     p = PurePosixPath(name)
     if p.is_absolute() or ".." in p.parts or not p.parts or "\\" in name:
         return None
-    if p.parts[0] not in ("conversations", "projects", "settings.json", "spending.db", "manifest.json"):
+    if p.parts[0] not in ("conversations", "projects", "research", "packets", "settings.json", "spending.db", "manifest.json"):
         return None
     return p
 
@@ -350,39 +359,76 @@ def verify_archive(zip_path: Path) -> Dict[str, Any]:
                 "app_version": manifest.get("app_version")}
 
 
+class MixedData(RuntimeError):
+    """A restore stopped halfway and could not be undone. The app must not run on a mixture of old and new data."""
+
+
+def _undo_moves() -> bool:
+    """Put everything back that an unfinished restore moved. True if there was one."""
+    if not SWAP.exists():
+        return False
+    try:
+        moves = json.loads(SWAP.read_text())
+        for src, dst in reversed(moves):
+            # A move that was made left nothing at its source
+            if os.path.exists(dst) and not os.path.exists(src):
+                os.replace(dst, src)
+        for folder in {Path(dst).parent for _, dst in moves if Path(dst).parent.parent == BACKUP_DIR}:
+            for note in [folder / "snapshot.json", *folder.glob(".tmp-*")]:
+                note.unlink(missing_ok=True)
+            try:
+                folder.rmdir()
+            except OSError:  # something else is in it; without its description it isn't offered as a snapshot
+                pass
+        SWAP.unlink()
+    except (OSError, ValueError) as e:
+        raise MixedData(f"A restore was interrupted and could not be undone ({e}). Old and new data are both on the disk, "
+                        f"as listed in {SWAP}; nothing was deleted. The app doesn't start until this is resolved.") from e
+    fsync_dir(str(DATA_ROOT))
+    return True
+
+
 def _swap_in(source_root: Path, label: str) -> Dict[str, Any]:
     """
     Move the current data aside into backups/before-restore-* and move the
-    restored data into place. Nothing is deleted.
+    restored data into place: all of it or, after an error or a crash, none of
+    it. Nothing is deleted.
     """
     t = _targets()
     aside = BACKUP_DIR / f"{_stamp()}-before-restore-{label}"
     aside.mkdir(parents=True, exist_ok=True)
-    for key, dst in t.items():
-        if dst.exists():
-            os.replace(dst, aside / key)
-        # SQLite side files belong to the database being moved
-        if key == "spending.db":
-            for suffix in ("-wal", "-shm"):
-                side = Path(str(dst) + suffix)
-                if side.exists():
-                    os.replace(side, aside / (key + suffix))
-    for key, dst in t.items():
-        src = source_root / key
-        if src.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(src, dst)
-    if not t["conversations"].exists():
-        t["conversations"].mkdir(parents=True)
-    atomic_write_json(str(aside / "snapshot.json"), {
-        "name": aside.name, "reason": f"before-restore ({label})", "created_at": _now(),
-        "app_version": APP_VERSION, "data_format": DATA_FORMAT,
-    })
     # The search index is derived: drop it so it is rebuilt from the restored files
     for suffix in ("", "-wal", "-shm"):
         Path(config.KNOWLEDGE_DB_PATH + suffix).unlink(missing_ok=True)
+    old = [(dst, aside / key) for key, dst in t.items()]
+    # SQLite side files belong to the database being moved
+    old += [(Path(str(t["spending.db"]) + suffix), aside / f"spending.db{suffix}") for suffix in ("-wal", "-shm")]
+    if (pending_restore() or {}).get("started"):  # done with once the restore is final
+        old.append((PENDING, aside / "restore-request.json"))
+    moves = [(src, dst) for src, dst in old if src.exists()]
+    moves += [(source_root / key, dst) for key, dst in t.items() if (source_root / key).exists()]
+    atomic_write_json(str(SWAP), [[str(src), str(dst)] for src, dst in moves])
+    try:
+        for src, dst in moves:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst)
+        atomic_write_json(str(aside / "snapshot.json"), {
+            "name": aside.name, "reason": f"before-restore ({label})", "created_at": _now(),
+            "app_version": APP_VERSION, "data_format": DATA_FORMAT,
+        })
+        fsync_dir(str(DATA_ROOT))
+        SWAP.unlink()  # from here on the restore is final
+    except OSError:
+        _undo_moves()
+        raise
+    t["conversations"].mkdir(parents=True, exist_ok=True)  # not earlier: it would stand in the way of the old one
     fsync_dir(str(DATA_ROOT))
     return {"previous_data": aside.name}
+
+
+def _drop_copy(staging: Path) -> None:
+    if not SWAP.exists():  # while a restore isn't settled, what is missing here says which moves were made
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def restore_archive(zip_path: Path) -> Dict[str, Any]:
@@ -403,7 +449,7 @@ def restore_archive(zip_path: Path) -> Dict[str, Any]:
                     os.chmod(target, 0o444)
         result = _swap_in(staging, "archive")
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        _drop_copy(staging)
     return {**info, **result}
 
 
@@ -416,7 +462,7 @@ def restore_snapshot(name: str) -> Dict[str, Any]:
     try:
         return _swap_in(staging, name[:20])
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        _drop_copy(staging)
 
 
 # --- Restore requested from the app (applied at the next start) ---------------------
@@ -458,14 +504,17 @@ def cancel_restore() -> bool:
 
 
 def apply_pending_restore() -> Optional[Dict[str, Any]]:
+    undone = _undo_moves()
     request = pending_restore()
+    if undone or (request or {}).get("started"):
+        cancel_restore()
+        print("WARNING: the last restore was interrupted. The data from before it is in place.")
+        return {**(request or {}), "error": "it was interrupted, and the data from before it is in place."}
     if request is None:
-        if PENDING.exists():
-            print("WARNING: unreadable pending restore request ignored")
-            PENDING.unlink(missing_ok=True)
+        cancel_restore()  # a request that can't be read, or an archive without one
         return None
-    # Remove the request first: a restore that fails must not loop on every start
-    PENDING.unlink(missing_ok=True)
+    # Marked first: a restore that fails must not loop on every start
+    atomic_write_json(str(PENDING), {**request, "started": _now()})
     try:
         if request["type"] == "snapshot":
             result = restore_snapshot(request["name"])
@@ -477,7 +526,7 @@ def apply_pending_restore() -> Optional[Dict[str, Any]]:
         print(f"WARNING: restore failed, current data left in place: {e}")
         return {**request, "error": str(e)}
     finally:
-        PENDING_ARCHIVE.unlink(missing_ok=True)
+        cancel_restore()
 
 
 def _cli(argv: List[str]) -> int:

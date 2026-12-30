@@ -5,10 +5,18 @@ export const ENTRY_LABELS = {
   hypothesis: 'Working hypothesis',
   rejected: 'Rejected proposal',
   question: 'Unresolved question',
+  founder_statement: 'Owner statement',
+  assumption: 'Working assumption',
+  parked: 'Parked idea',
+  conflict: 'Unresolved conflict',
+  risk: 'Risk',
+  priority: 'Approved priority',
+  dependency: 'Dependency',
+  opportunity: 'Opportunity',
 };
 
 /** Kinds AI output can be saved as. It can never become a decision or a rejection. */
-export const AI_ENTRY_KINDS = ['recommendation', 'hypothesis', 'question'];
+export const AI_ENTRY_KINDS = ['recommendation', 'hypothesis', 'question', 'assumption', 'conflict', 'risk', 'dependency', 'opportunity'];
 
 export function formatDate(iso, withTime = false) {
   if (!iso) return '';

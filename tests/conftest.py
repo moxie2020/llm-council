@@ -13,36 +13,50 @@ os.environ["SESSION_SECRET"] = "test-secret"
 os.environ["OPENROUTER_API_KEY"] = "test-key"
 # Small free-space reserve so the suite runs on small CI disks
 os.environ["MIN_FREE_DISK_BYTES"] = str(1024 * 1024)
+os.environ["RESEARCH_CHECK_PAGES"] = "off"  # no test may open real web pages
 os.environ.pop("COUNCIL_MODELS", None)
 os.environ.pop("CHAIRMAN_MODEL", None)
+for _name in ("GITHUB_TOKEN", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "GOOGLE_SERVICE_ACCOUNT_JSON", "PUBLIC_URL", "RENDER_EXTERNAL_URL"):
+    os.environ[_name] = ""  # connections of the machine running the tests are never used
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 import asyncio  # noqa: E402
 import json  # noqa: E402
+import re  # noqa: E402
 import time  # noqa: E402
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from backend import main, models_catalog, settings_store, spending  # noqa: E402
+from backend import knowledge, main, models_catalog, settings_store, spending  # noqa: E402
 from backend.config import SETTINGS_PATH, SPENDING_DB_PATH, TITLE_MODEL  # noqa: E402
 
 RealAsyncClient = httpx.AsyncClient
 
-PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.5", "google/gemini-4-argon"]
+
+def ballot(prompt, best=lambda text: 0, extra=""):
+    """A well-formed evaluation of the proposals in a stage 2 prompt, ordered by best(proposal text), lowest first."""
+    shown = re.findall(r"^=== (P-\d{3}) ===\n(.*?)(?=\n\n=== )", prompt, re.M | re.S)
+    order = sorted(shown, key=lambda item: best(item[1]))
+    scores = "\n".join(f"{c} | evidence quality 4 | feasibility 3" for c, _ in order)
+    ranking = "\n".join(f"{i}. {c}" for i, (c, _) in enumerate(order, 1))
+    return f"Reviewed.\n\nSCORES\n{scores}\n\nCOMPONENTS\n{order[-1][0]} | a small idea | 5 | standalone | worth keeping\n{extra}\nFINAL RANKING\n{ranking}"
+
+PREFERRED = ["openai/gpt-6.3-astra", "anthropic/claude-opus-5.6", "google/gemini-4-neon"]
 
 
-def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015", request="0"):
+def catalog_entry(model_id, reasoning=True, prompt="0.000003", completion="0.000015", request="0", efforts=None):
     return {
+        **({"reasoning": {"supported_efforts": efforts}} if efforts else {}),
         "id": model_id,
         "name": model_id.split("/")[1].title(),
         "context_length": 200000,
         "created": 1,
         "pricing": {"prompt": prompt, "completion": completion, "request": request},
-        "supported_parameters": ["reasoning"] if reasoning else ["temperature"],
+        "supported_parameters": ["reasoning", "tools"] if reasoning else ["temperature"],
     }
 
 
@@ -69,8 +83,9 @@ def set_catalog_down():
 
 class FakeOpenRouter:
     """
-    Mock OpenRouter HTTP API. Per-model behaviour:
-    ok (default) | no_cost | no_usage | http500 | http400 | timeout | hang | error200
+    Mock OpenRouter HTTP API; answers are streamed when asked for, as the real one does. Per-model behaviour:
+    ok (default) | truncated | http403 | no_cost | no_usage | http500 | http400 | timeout | hang | error200
+    | busy (429 once, then ok) | broken (the stream stops half-way) | refusal | other_model
     """
 
     def __init__(self):
@@ -81,14 +96,28 @@ class FakeOpenRouter:
         self.delay = 0.0
         self.balance_ok = True
         self.credits = {"total_credits": 20.0, "total_usage": 7.5}
-        # Optional hook: responder(body) -> content string, or None for the default reply
+        # Optional hook: responder(body) -> content string, a whole message (may hold a "finish_reason"), or None for the default reply
         self.responder = None
+        # Optional hook for every other host: web(request) -> httpx.Response
+        self.web = None
+        self.outside = []
+        # Pages the search tool reports for calls that have web search
+        self.citations = [{"url": "https://regulator.example/rules", "title": "Rules", "content": "Operators need a licence."}]
+        self.generations = {}  # what /generation says about a request, by its id
+        self.turned_away = set()
 
     def chat_requests(self, model=None):
         return [r for r in self.requests if model is None or r["model"] == model]
 
+    def searches(self):
+        """The words of every web search made, in order."""
+        return [r["messages"][-1]["content"].split("\n\n", 1)[1] for r in self.requests if is_search(r)]
+
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.url.host != "openrouter.ai":  # GitHub, Google and web pages, simulated by the test
+            self.outside.append(request)
+            return self.web(request) if self.web else httpx.Response(404)
         if path.endswith("/credits"):
             if not self.balance_ok:
                 return httpx.Response(403, json={"error": {"message": "forbidden"}})
@@ -96,7 +125,11 @@ class FakeOpenRouter:
         if path.endswith("/key"):
             if not self.balance_ok:
                 return httpx.Response(500, json={})
-            return httpx.Response(200, json={"data": {"limit": None, "limit_remaining": None, "usage": 7.5}})
+            return httpx.Response(200, json={"data": {
+                "limit": None, "limit_remaining": None, "usage": 7.5, "usage_daily": 0.5, "usage_monthly": 3.0}})
+        if path.endswith("/generation"):
+            found = self.generations.get(request.url.params["id"])
+            return httpx.Response(200, json={"data": found}) if found else httpx.Response(404, json={"error": {"message": "not found"}})
         if not path.endswith("/chat/completions"):
             return httpx.Response(404)
 
@@ -112,17 +145,25 @@ class FakeOpenRouter:
             raise httpx.ReadTimeout("timed out", request=request)
         if kind == "http500":
             return httpx.Response(502, json={"error": {"message": "upstream"}})
+        if kind == "http403":
+            return httpx.Response(403, json={"error": {"message": "Your organization is not approved for this model"}})
         if kind == "http400":
             return httpx.Response(400, json={"error": {"message": "bad request"}})
+        if kind == "busy" and model not in self.turned_away:
+            self.turned_away.add(model)
+            return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}}, headers={"retry-after": "0"})
 
         prompt = body["messages"][-1]["content"]
-        custom = self.responder(body) if self.responder else None
+        custom = self.responder(body) if self.responder and not is_search(body) else None
+        extra = {}
+        if isinstance(custom, dict):  # a whole assistant message, e.g. with tool calls
+            custom, extra = custom.get("content") or "", custom
         if custom is not None:
             content = custom
         elif "Title:" in prompt:
             content = "Short Title"
-        elif "FINAL RANKING" in prompt:
-            content = "A is good.\n\nFINAL RANKING:\n1. Response A\n2. Response B"
+        elif prompt.startswith("You are an independent reviewer"):
+            content = ballot(prompt)
         else:
             content = f"answer from {model}"
         usage = {"prompt_tokens": 120, "completion_tokens": 60,
@@ -134,10 +175,55 @@ class FakeOpenRouter:
             usage = None
         if kind == "error200":
             return httpx.Response(200, json={"error": {"message": "provider error"}, "usage": usage})
-        payload = {"id": "gen-123", "choices": [{"message": {"content": content}}]}
+        message = {"content": content, **{k: v for k, v in extra.items() if k not in ("content", "finish_reason")}}
+        if any(t["type"] != "function" for t in body.get("tools") or []):
+            message["annotations"] = [{"type": "url_citation", "url_citation": c} for c in self.citations]
+            if usage:
+                usage["server_tool_use_details"] = {"web_search_requests": 1}
+        if kind == "refusal":
+            message = {"content": "", "refusal": "I can't help with that."}
+        payload = {"id": f"gen-{len(self.requests)}", "model": "other/model-1" if kind == "other_model" else f"{model}-20261201", "provider": "Test",
+                   "choices": [{"message": message, "finish_reason": extra.get("finish_reason") or (
+                       "length" if kind == "truncated" else "tool_calls" if message.get("tool_calls") else "stop")}]}
         if usage:
             payload["usage"] = usage
-        return httpx.Response(200, json=payload)
+        if not body.get("stream"):
+            return httpx.Response(200, json=payload)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=streamed(payload, broken=kind == "broken"))
+
+
+def is_search(body):
+    return any(t["type"] == "openrouter:web_search" for t in body.get("tools") or [])
+
+
+def streamed(payload, broken=False):
+    """A complete answer cut into the pieces in which OpenRouter streams it."""
+    base = {k: payload[k] for k in ("id", "model", "provider")}
+    choice = payload["choices"][0]
+    message, content = choice["message"], choice["message"].get("content") or ""
+    middle = len(content) // 2
+    deltas = [{"role": "assistant", "content": ""}]
+    for i, d in enumerate(message.get("reasoning_details") or []):
+        text = d.get("text")
+        if isinstance(text, str) and len(text) > 1:  # the signature comes last, as from Anthropic
+            deltas.append({"reasoning_details": [{"index": i, "type": d["type"], "format": d.get("format"), "text": text[:1]}]})
+            d = {**d, "text": text[1:]}
+        deltas.append({"reasoning_details": [{"index": i, **d}]})
+    deltas += [{"content": part} for part in (content[:middle], content[middle:]) if part]
+    for i, c in enumerate(message.get("tool_calls") or []):
+        args = c["function"]["arguments"]
+        deltas.append({"tool_calls": [{"index": i, "id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": ""}}]})
+        deltas += [{"tool_calls": [{"index": i, "function": {"arguments": part}}]} for part in (args[:5], args[5:]) if part]
+    deltas += [{k: message[k]} for k in ("refusal", "annotations") if message.get(k)]
+    chunks = [{**base, "choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
+    if broken:
+        chunks = chunks[:2]
+    else:
+        chunks.append({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": choice["finish_reason"]}]})
+        if payload.get("usage"):
+            chunks.append({**base, "choices": [], "usage": payload["usage"]})
+    lines = [": OPENROUTER PROCESSING", *(f"data: {json.dumps(c)}" for c in chunks), *([] if broken else ["data: [DONE]"])]
+    return "\n\n".join(lines).encode() + b"\n\n"
 
 
 @pytest.fixture
@@ -157,6 +243,8 @@ def _reset_state():
         if os.path.exists(path):
             os.remove(path)
     spending._schema_ready = False
+    if not os.path.exists(knowledge.KNOWLEDGE_DB_PATH):
+        knowledge._ready = False  # a restore in an earlier test took the index away, as only a starting app does
     spending._balance_cache.update(value=None, at=0.0)
     spending._balance_lock = asyncio.Lock()
     models_catalog._lock = asyncio.Lock()
@@ -168,7 +256,19 @@ def client(provider):
     _reset_state()
     c = TestClient(main.app)
     assert c.post("/login", data={"password": "test-password"}, follow_redirects=False).status_code == 303
+    # Most tests are about other things, so they run without reasoning, below
+    # the confirmation threshold. The shipped defaults are tested in test_intelligence.py.
+    use_plain_council()
     return c
+
+
+def use_plain_council():
+    config = settings_store.get_active_config()
+    settings_store.update_config(config["id"], {**config, "reasoning": {}})
+
+
+def tool_call(name, n=1, **args):
+    return {"id": f"call_{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
 
 def new_conversation(client):

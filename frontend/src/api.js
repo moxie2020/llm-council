@@ -310,9 +310,11 @@ export const api = {
     return request(`/api/projects/${projectId}/entries/${entryId}`, { method: 'DELETE' });
   },
 
-  searchProject(projectId, q, types) {
+  searchProject(projectId, q, { types, collection, linked } = {}) {
     const params = new URLSearchParams({ q });
     if (types) params.set('types', types);
+    if (collection) params.set('collection', collection);
+    if (linked) params.set('linked', 'true');
     return request(`/api/projects/${projectId}/search?${params}`);
   },
 
@@ -337,26 +339,23 @@ export const api = {
     return request('/api/perspectives/restore-defaults', { method: 'POST' });
   },
 
-  /** Cost of one more extended-council round. Sends nothing to any model. */
-  estimateRound(conversationId, kind) {
-    return request(`/api/conversations/${conversationId}/rounds/estimate`, { method: 'POST', body: { kind } });
+  /** Cost of one more extended-council round. Sends nothing to any model. `extra`: a one-time approval (exception_usd). */
+  estimateRound(conversationId, kind, extra = {}) {
+    return request(`/api/conversations/${conversationId}/rounds/estimate`, { method: 'POST', body: { ...extra, kind } });
   },
 
   /** Run an approved round and stream its events. */
-  runRoundStream(conversationId, kind, onEvent, { idempotencyKey, approvedMaxUsd } = {}) {
+  runRoundStream(conversationId, kind, onEvent, { idempotencyKey, approvedMaxUsd, ...extra } = {}) {
     return streamEvents(
       `${API_BASE}/api/conversations/${conversationId}/rounds/stream`,
-      { kind, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+      { ...extra, kind, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
       onEvent
     );
   },
 
   /** Cost preview for a question. Sends nothing to any model. */
-  estimate(conversationId, content, { mode, singleModel } = {}) {
-    return request(`/api/conversations/${conversationId}/estimate`, {
-      method: 'POST',
-      body: { content, mode, ...(mode === 'single' && singleModel ? { single_model: singleModel } : {}) },
-    });
+  estimate(conversationId, content, options = {}) {
+    return request(`/api/conversations/${conversationId}/estimate`, { method: 'POST', body: { content, ...options } });
   },
 
   /** Spending dashboard data; period is day | week | month | lifetime. */
@@ -372,29 +371,178 @@ export const api = {
     return request('/api/spending/limits', { method: 'PUT', body: limits });
   },
 
+  /** Ask OpenRouter what calls with an unknown outcome really cost, and compare totals. Free. */
+  reconcile() {
+    return request('/api/spending/reconcile', { method: 'POST' });
+  },
+
   /**
-   * Send a message and receive streaming updates.
-   * @param {string} conversationId - The conversation ID
-   * @param {string} content - The message content
-   * @param {function} onEvent - Callback for each event: (eventType, data) => void.
-   *   Receives ('accepted') as soon as the server has reserved the run.
-   * @param {object} options - { idempotencyKey, approvedMaxUsd }
-   * Errors: a refused run throws with .status and .detail (e.g. detail.code
-   * 'confirmation_required'); a dropped connection after acceptance throws
-   * with .streamLost = true (the run continues on the server).
+   * Start a run and stream its events: onEvent('accepted') once the server has
+   * reserved it, then one call per server event (see streamEvents for errors).
+   * `options` are the request fields from questionOptions.js.
    */
-  /** Start a run in the given mode and stream its events (see streamEvents). */
-  sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, mode, singleModel } = {}) {
+  sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, approvedPlan, options } = {}) {
     return streamEvents(
       `${API_BASE}/api/conversations/${conversationId}/message/stream`,
-      {
-        content,
-        idempotency_key: idempotencyKey,
-        approved_max_usd: approvedMaxUsd,
-        mode,
-        single_model: mode === 'single' ? singleModel : undefined,
-      },
+      { content, ...options, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd, approved_plan: approvedPlan },
       onEvent
     );
+  },
+
+  /** Profiles, and the reasoning levels each configured model offers. */
+  getIntelligence() {
+    return request('/api/intelligence');
+  },
+
+  dismissOffer() {
+    return request('/api/settings/offer/dismiss', { method: 'POST' });
+  },
+
+  updateSpecialists(specialists) {
+    return request('/api/settings/specialists', { method: 'PUT', body: specialists });
+  },
+
+  /** Stored research reports of a project (or of no project). */
+  listResearch(projectId) {
+    return request(`/api/research${projectId ? `?project_id=${projectId}` : ''}`);
+  },
+
+  getResearch(id) {
+    return request(`/api/research/${id}`);
+  },
+
+  deleteResearch(id) {
+    return request(`/api/research/${id}`, { method: 'DELETE' });
+  },
+
+  /** External assistants (MCP access). */
+  getAgents() {
+    return request('/api/agents');
+  },
+
+  createAgent(agent) {
+    return request('/api/agents', { method: 'POST', body: agent });
+  },
+
+  updateAgent(id, changes) {
+    return request(`/api/agents/${id}`, { method: 'PATCH', body: changes });
+  },
+
+  deleteAgent(id) {
+    return request(`/api/agents/${id}`, { method: 'DELETE' });
+  },
+
+  setCollection(projectId, documentId, collection) {
+    return request(`/api/projects/${projectId}/documents/${documentId}`, { method: 'PATCH', body: { collection } });
+  },
+
+  getBrief(projectId, linked = false) {
+    return request(`/api/projects/${projectId}/brief${linked ? '?linked=true' : ''}`);
+  },
+
+  briefUrl(projectId, linked = false) {
+    return `${API_BASE}/api/projects/${projectId}/brief.md${linked ? '?linked=true' : ''}`;
+  },
+
+  getChronology(projectId, q = '') {
+    return request(`/api/projects/${projectId}/chronology?${new URLSearchParams({ q })}`);
+  },
+
+  getConflicts(projectId) {
+    return request(`/api/projects/${projectId}/conflicts`);
+  },
+
+  /** Each side is { id, version }. */
+  compareDocuments(projectId, left, right) {
+    const params = new URLSearchParams({
+      left: left.id, left_version: String(left.version), right: right.id, right_version: String(right.version),
+    });
+    return request(`/api/projects/${projectId}/compare?${params}`);
+  },
+
+  getEntryHistory(projectId, entryId) {
+    return request(`/api/projects/${projectId}/entries/${entryId}/history`);
+  },
+
+  /** Which outside sources the server can reach (never their credentials). */
+  getConnections() {
+    return request('/api/connections');
+  },
+
+  listRepositories() {
+    return request('/api/connections/github/repositories');
+  },
+
+  addRepository(projectId, repo, branch) {
+    return request(`/api/projects/${projectId}/connections/github`, { method: 'POST', body: { repo, branch: branch || null } });
+  },
+
+  removeRepository(projectId, repo) {
+    return request(`/api/projects/${projectId}/connections/github?${new URLSearchParams({ repo })}`, { method: 'DELETE' });
+  },
+
+  addDrive(projectId, link) {
+    return request(`/api/projects/${projectId}/connections/google-drive`, { method: 'POST', body: { link } });
+  },
+
+  removeDrive(projectId, id) {
+    return request(`/api/projects/${projectId}/connections/google-drive?${new URLSearchParams({ id })}`, { method: 'DELETE' });
+  },
+
+  startDriveSync(projectId) {
+    return request(`/api/projects/${projectId}/connections/google-drive/sync`, { method: 'POST' });
+  },
+
+  getDriveSync(projectId) {
+    return request(`/api/projects/${projectId}/connections/google-drive/sync`);
+  },
+
+  /** Reading pictures and scans with a model: estimate first, then run once approved. */
+  estimateTranscription(projectId, documentId) {
+    return request(`/api/projects/${projectId}/documents/${documentId}/transcribe/estimate`, { method: 'POST' });
+  },
+
+  transcribe(projectId, documentId, idempotencyKey, approvedMaxUsd) {
+    return request(`/api/projects/${projectId}/documents/${documentId}/transcribe`, {
+      method: 'POST', body: { idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+    });
+  },
+
+  /** Evidence packets: the record first, each text only when opened. */
+  getPacket(id) {
+    return request(`/api/packets/${id}`);
+  },
+
+  async getPacketText(id, digest) {
+    const response = await apiFetch(`${API_BASE}/api/packets/${id}/texts/${digest}`);
+    if (!response.ok) throw new Error('This text could not be loaded.');
+    return response.text();
+  },
+
+  packetDownloadUrl(id) {
+    return `${API_BASE}/api/packets/${id}/download`;
+  },
+
+  /** An interrupted run: what finishing it would cost, finish it, or let it go. */
+  estimateResume(conversationId, extra = {}) {
+    return request(`/api/conversations/${conversationId}/resume/estimate`, { method: 'POST', body: extra });
+  },
+
+  resume(conversationId, { idempotencyKey, approvedMaxUsd, ...extra }) {
+    return request(`/api/conversations/${conversationId}/resume`, {
+      method: 'POST', body: { ...extra, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+    });
+  },
+
+  discardResume(conversationId) {
+    return request(`/api/conversations/${conversationId}/resume`, { method: 'DELETE' });
+  },
+
+  rateAnswer(conversationId, index, rating) {
+    return request(`/api/conversations/${conversationId}/messages/${index}/rating`, { method: 'PUT', body: rating });
+  },
+
+  getPerformance() {
+    return request('/api/performance');
   },
 };

@@ -8,7 +8,9 @@ import ProjectWorkspace from './components/ProjectWorkspace';
 import SaveToProjectSheet from './components/SaveToProjectSheet';
 import { ChatIcon, HistoryIcon, SettingsIcon, PlusIcon, SpendIcon, FolderIcon } from './components/Icons';
 import { api } from './api';
+import { newIdempotencyKey } from './idempotency';
 import { applyTheme } from './theme';
+import { BLANK_OPTIONS, requestOptions } from './components/questionOptions';
 import './App.css';
 
 const VIEW_TITLES = { chat: 'Council', history: 'History', projects: 'Projects', spending: 'Spending', settings: 'Settings' };
@@ -20,13 +22,6 @@ function storedScope() {
   } catch {
     return 'all';
   }
-}
-
-function newIdempotencyKey() {
-  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
-  const bytes = new Uint8Array(16);
-  window.crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 function App() {
@@ -42,17 +37,23 @@ function App() {
   const [settings, setSettings] = useState(null);
   const [settingsError, setSettingsError] = useState(null);
   const [estimating, setEstimating] = useState(false);
-  // { data, mode: 'confirm' | 'details', content } while the cost sheet is open
+  // { data, mode: 'confirm' | 'details' | 'round' | 'resume', content, kind, request } while the cost sheet is open.
+  // `request` is what was estimated: the options, or a one-time approval for a round or a resumed run
   const [costSheet, setCostSheet] = useState(null);
+  const [recalculating, setRecalculating] = useState(false);
   // Live upper-bound estimate for the draft: { content, data }
   const [preview, setPreview] = useState(null);
-  // Operating mode for the next question, and the model for single mode ('' = chairman)
-  const [runMode, setRunMode] = useState('council');
-  const [singleModel, setSingleModel] = useState('');
+  // For the next question: which steps run, how hard the models think, and one-off choices
+  const [runMode, setRunMode] = useState('auto');
+  const [profile, setProfile] = useState('');
+  const [options, setOptions] = useState(BLANK_OPTIONS);
+  // Everything the server needs to know, as text so it can be compared
+  const optionsKey = JSON.stringify(requestOptions(runMode, profile, options));
   // Extended council rounds: busy flag and last error
   const [roundBusy, setRoundBusy] = useState(false);
   const [roundError, setRoundError] = useState(null);
   const idempotency = useRef(null);
+  const started = useRef(false);
   // Project workspaces: list, which conversations the history shows ('all' | 'none' | project id),
   // the project open in the Projects tab, and the "save to project" sheet
   const [projects, setProjects] = useState([]);
@@ -109,8 +110,16 @@ function App() {
 
   // Load conversations and settings on mount
   useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    // Open ready to type: reuse an unused conversation if there is one, else create it
     api.listConversations()
-      .then(setConversations)
+      .then(async (list) => {
+        const unused = list.find((c) => c.message_count === 0 && !c.project_id && !c.consultation);
+        const open = unused || await api.createConversation();
+        setConversations(unused ? list : [{ ...open, message_count: 0 }, ...list]);
+        setCurrentConversationId((id) => id || open.id);
+      })
       .catch((error) => console.error('Failed to load conversations:', error));
     api.listProjects()
       .then(setProjects)
@@ -119,7 +128,8 @@ function App() {
       .then((data) => {
         setSettings(data);
         applyTheme(data.ui?.theme);
-        setRunMode(data.ui?.default_mode || 'council');
+        setRunMode(data.ui?.default_mode || 'auto');
+        setProfile(data.ui?.default_profile === 'default' ? '' : data.ui?.default_profile || '');
       })
       .catch((error) => {
         console.error('Failed to load settings:', error);
@@ -140,14 +150,12 @@ function App() {
     const content = draft.trim();
     if (!content || !currentConversationId || view !== 'chat') return;
     const timer = setTimeout(() => {
-      api.estimate(currentConversationId, draft, { mode: runMode, singleModel })
-        .then((data) => setPreview({
-          content: draft, conversationId: currentConversationId, mode: runMode, singleModel, data,
-        }))
+      api.estimate(currentConversationId, draft, JSON.parse(optionsKey))
+        .then((data) => setPreview({ content: draft, conversationId: currentConversationId, optionsKey, data }))
         .catch(() => setPreview(null));
     }, 700);
     return () => clearTimeout(timer);
-  }, [draft, currentConversationId, view, runMode, singleModel]);
+  }, [draft, currentConversationId, view, optionsKey]);
 
   /** New conversation: in the given project, else in the project the history is showing. */
   const handleNewConversation = async (projectId) => {
@@ -160,6 +168,7 @@ function App() {
       ]);
       if (target) loadProjects();
       setCurrentConversationId(newConv.id);
+      setOptions(BLANK_OPTIONS);
       setSendError(null);
       setView('chat');
     } catch (error) {
@@ -169,6 +178,7 @@ function App() {
 
   const handleSelectConversation = (id) => {
     setCurrentConversationId(id);
+    setOptions(BLANK_OPTIONS);
     setSendError(null);
     setRoundError(null);
     setView('chat');
@@ -252,8 +262,8 @@ function App() {
    * double tap or a retry after a network error can never start a second
    * paid run (the server answers 409 duplicate instead).
    */
-  const keyFor = (content) => {
-    const signature = `${runMode}|${singleModel}|${content}`;
+  const keyFor = (...parts) => {
+    const signature = JSON.stringify([currentConversationId, ...parts]);
     if (idempotency.current?.signature !== signature) {
       idempotency.current = { signature, key: newIdempotencyKey() };
     }
@@ -266,15 +276,39 @@ function App() {
     handleUiChange({ default_mode: mode });
   };
 
-  const showEstimateSheet = async (content, mode) => {
+  const handleProfileChange = (value) => {
+    setProfile(value);
+    handleUiChange({ default_profile: value || 'default' });
+  };
+
+  const showEstimateSheet = async (content, mode, request = JSON.parse(optionsKey)) => {
     setEstimating(true);
     try {
-      const data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
-      setCostSheet({ data, mode, content });
+      const data = await api.estimate(currentConversationId, content, request);
+      setCostSheet({ data, mode, content, request });
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost.' });
     } finally {
       setEstimating(false);
+    }
+  };
+
+  /** In the cost sheet: the same run with another budget, or with a one-time approval above the limits. */
+  const handleRecalculate = async (changes) => {
+    const { mode, content, kind } = costSheet;
+    const request = { ...costSheet.request, ...changes };
+    if (request.exception_usd == null) delete request.exception_usd;
+    setRecalculating(true);
+    try {
+      const data = mode === 'round' ? await api.estimateRound(currentConversationId, kind, request)
+        : mode === 'resume' ? await api.estimateResume(currentConversationId, request)
+          : await api.estimate(currentConversationId, content, request);
+      setCostSheet((open) => open && { ...open, data, request });
+    } catch (error) {
+      setCostSheet(null);
+      setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
+    } finally {
+      setRecalculating(false);
     }
   };
 
@@ -283,31 +317,73 @@ function App() {
     if (!currentConversationId || isLoading || estimating) return;
     setSendError(null);
     setEstimating(true);
+    const request = JSON.parse(optionsKey);
     let data;
     try {
-      data = await api.estimate(currentConversationId, content, { mode: runMode, singleModel });
+      data = await api.estimate(currentConversationId, content, request);
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
       setEstimating(false);
       return;
     }
     setEstimating(false);
-    if (data.blocked) {
+    if (data.blocked && !data.exception && data.blocked.code !== 'resource_profile') {
       setSendError({ message: data.blocked.message, code: data.blocked.code });
       return;
     }
-    if (data.requires_confirmation) {
-      setCostSheet({ data, mode: 'confirm', content });
+    if (data.blocked || data.requires_confirmation) { // the sheet offers what can be done about it
+      setCostSheet({ data, mode: 'confirm', content, request });
       return;
     }
-    runCouncil(content, null);
+    runCouncil(content, null, request);
   };
 
   const handleConfirmRun = () => {
-    const { content, data, mode, kind } = costSheet;
+    const { content, data, mode, kind, request } = costSheet;
     setCostSheet(null);
-    if (mode === 'round') runRound(kind, data.estimate.total_usd);
-    else runCouncil(content, data.estimate.total_usd);
+    if (mode === 'round') runRound(kind, data.estimate.total_usd, request);
+    else if (mode === 'resume') finishInterrupted(data.estimate.total_usd, request);
+    else runCouncil(content, data.estimate.total_usd, request, data.plan);
+  };
+
+  /** The council recommended more investigation: put the question in the composer. Nothing runs until it is sent. */
+  const handleInvestigateFurther = (further, runId) => {
+    setDraft(further.question);
+    setOptions({
+      ...BLANK_OPTIONS, continues: runId, resources: further.resources || '', web: further.web ? 'yes' : '',
+    });
+    if (runMode !== 'auto') setRunMode('auto');
+    setSendError(null);
+  };
+
+  /** An interrupted run: show what finishing costs, then finish it in the background on the server. */
+  const handleResume = async () => {
+    setSendError(null);
+    try {
+      const data = await api.estimateResume(currentConversationId);
+      if (data.blocked && !data.exception) setSendError({ message: data.blocked.message, code: data.blocked.code });
+      else setCostSheet({ data, mode: 'resume', request: {} });
+    } catch (error) {
+      setSendError({ message: error.message });
+    }
+  };
+
+  const finishInterrupted = async (approvedMaxUsd, request) => {
+    try {
+      await api.resume(currentConversationId, {
+        ...request, idempotencyKey: keyFor('resume', currentConversation?.interrupted?.run_id, request), approvedMaxUsd,
+      });
+    } catch (error) {
+      setSendError({ message: error.message || 'The run could not be finished.' });
+    }
+    // The conversation now has an active run, which the recovery timer follows
+    await reloadConversation(currentConversationId);
+  };
+
+  const handleDiscardResume = async () => {
+    if (!window.confirm('Discard the saved steps of this question? Their cost stays recorded.')) return;
+    await api.discardResume(currentConversationId).catch((error) => setSendError({ message: error.message }));
+    await reloadConversation(currentConversationId);
   };
 
   /** Extended council: estimate one more round and always ask for approval. */
@@ -317,8 +393,8 @@ function App() {
     setRoundBusy(true);
     try {
       const data = await api.estimateRound(currentConversationId, kind);
-      if (data.blocked) setRoundError(data.blocked.message);
-      else setCostSheet({ data, mode: 'round', kind });
+      if (data.blocked && !data.exception) setRoundError(data.blocked.message);
+      else setCostSheet({ data, mode: 'round', kind, request: {} });
     } catch (error) {
       setRoundError(error.message || 'Could not estimate the round.');
     } finally {
@@ -326,13 +402,10 @@ function App() {
     }
   };
 
-  const runRound = async (kind, approvedMaxUsd) => {
+  const runRound = async (kind, approvedMaxUsd, request) => {
     const conversationId = currentConversationId;
     const roundsSoFar = currentConversation?.messages?.at(-1)?.rounds?.length || 0;
-    const signature = `round|${conversationId}|${roundsSoFar}|${kind}`;
-    if (idempotency.current?.signature !== signature) {
-      idempotency.current = { signature, key: newIdempotencyKey() };
-    }
+    const idempotencyKey = keyFor('round', roundsSoFar, kind, request);
     setRoundBusy(true);
     setRoundError(null);
     const onEvent = (eventType, event) => {
@@ -358,7 +431,7 @@ function App() {
       }
     };
     try {
-      await api.runRoundStream(conversationId, kind, onEvent, { idempotencyKey: idempotency.current.key, approvedMaxUsd });
+      await api.runRoundStream(conversationId, kind, onEvent, { ...request, idempotencyKey, approvedMaxUsd });
     } catch (error) {
       if (error.streamLost) {
         setRoundError('Connection lost. The round keeps running on the server; refresh to see it.');
@@ -376,9 +449,10 @@ function App() {
   };
 
   /** Step 2: start the paid run. */
-  const runCouncil = async (content, approvedMaxUsd) => {
+  const runCouncil = async (content, approvedMaxUsd, request, approvedPlan) => {
     const conversationId = currentConversationId;
-    const idempotencyKey = keyFor(content);
+    const idempotencyKey = keyFor('question', content, request);
+    let unfinished = false;
     setIsLoading(true);
     setSendError(null);
 
@@ -388,6 +462,7 @@ function App() {
           // The server reserved the cost and owns the run now.
           idempotency.current = null;
           setDraft('');
+          setOptions(BLANK_OPTIONS);
           setCurrentConversation((prev) => ({
             ...prev,
             messages: [
@@ -399,8 +474,8 @@ function App() {
                 stage2: null,
                 stage3: null,
                 metadata: null,
-                mode: runMode,
-                loading: { stage1: false, stage2: false, stage3: false },
+                mode: request.mode === 'auto' ? null : request.mode,
+                loading: {},
               },
             ],
           }));
@@ -416,14 +491,56 @@ function App() {
           });
           break;
 
+        case 'research_start':
+          updateLast((last) => ({ loading: { ...last.loading, evidence: false, research: event.approach === 'hybrid' ? 'gather' : 'investigate' } }));
+          break;
+
+        case 'research_report':
+          updateLast((last) => ({ research: event.data, loading: { ...last.loading, research: false, check: Boolean(last.council?.research?.checker) } }));
+          break;
+
+        case 'research_complete':
+          updateLast((last) => ({
+            research: event.data,
+            researchFailed: event.failed,
+            failureReasons: { ...last.failureReasons, ...event.failure_reasons },
+            loading: { ...last.loading, research: false, check: false },
+          }));
+          break;
+
+        case 'citation_check':
+          updateLast({ unknownCitations: event.unknown });
+          break;
+
+        case 'evidence_start':
+          setStageLoading('evidence', true);
+          break;
+
+        case 'lookup':
+          updateLast((last) => ({ lookups: [...(last.lookups || []), { model: event.model, who: event.who, tool: event.tool, args: event.args }] }));
+          break;
+
+        case 'evidence_complete':
+          updateLast({ evidence: event.data });
+          break;
+
+        case 'challenge_start':
+          setStageLoading('challenge', true);
+          break;
+
+        case 'challenge_complete':
+          updateLast((last) => ({ challenge: event.data, loading: { ...last.loading, challenge: false } }));
+          break;
+
         case 'stage1_start':
-          setStageLoading('stage1', true);
+          updateLast((last) => ({ loading: { ...last.loading, evidence: false, stage1: true } }));
           break;
 
         case 'stage1_complete':
           updateLast((last) => ({
             stage1: event.data,
             failedModels: event.failed_models || [],
+            failureReasons: { ...last.failureReasons, ...event.failure_reasons },
             loading: { ...last.loading, stage1: false },
           }));
           break;
@@ -461,6 +578,8 @@ function App() {
           break;
 
         case 'complete':
+          unfinished = Boolean(event.unfinished);
+          updateLast({ loading: null });
           loadConversations();
           break;
 
@@ -468,7 +587,7 @@ function App() {
           console.error('Stream error:', event.message);
           updateLast({
             error: event.message,
-            loading: { stage1: false, stage2: false, stage3: false },
+            loading: {},
           });
           break;
 
@@ -478,23 +597,23 @@ function App() {
     };
 
     try {
-      await api.sendMessageStream(conversationId, content, onEvent, {
-        idempotencyKey, approvedMaxUsd, mode: runMode, singleModel,
-      });
+      await api.sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, approvedPlan, options: request });
+      if (unfinished) await reloadConversation(conversationId); // which then offers to finish it
     } catch (error) {
       console.error('Failed to send message:', error);
       const code = error.detail?.code;
       if (error.streamLost) {
         // The run is reserved and keeps going on the server.
         updateLast({
-          loading: { stage1: false, stage2: false, stage3: false },
+          loading: {},
           error: 'Connection lost. The council keeps running on the server and its cost is recorded; this page will show the result when it is ready.',
           streamLost: true,
         });
       } else if (code === 'confirmation_required') {
-        // Prices or limits changed since the estimate: review again.
+        // Prices, limits or what would be run changed since the estimate: review again.
         setIsLoading(false);
-        await showEstimateSheet(content, 'confirm');
+        setNotice(error.message);
+        await showEstimateSheet(content, 'confirm', request);
       } else if (code === 'duplicate') {
         idempotency.current = null;
         setDraft('');
@@ -547,15 +666,19 @@ function App() {
             onProjectsChanged={() => { loadProjects(); loadConversations(); }}
             onNewConversation={(pid) => { setScope(pid); handleNewConversation(pid); }}
             onOpenConversation={handleSelectConversation}
+            settings={settings}
           />
         ) : view === 'spending' ? (
-          <SpendingDashboard onOpenConversation={handleSelectConversation} />
+          <SpendingDashboard onOpenConversation={handleSelectConversation} onLimitsChange={loadSettings}
+            defaultResources={settings?.ui?.default_resources} onDefaultResources={(default_resources) => handleUiChange({ default_resources })} />
         ) : view === 'settings' ? (
           <CouncilSettings
             settings={settings}
             settingsError={settingsError}
             onSettingsChange={setSettings}
             onReload={loadSettings}
+            projects={projects}
+            onOpenConversation={handleSelectConversation}
             onUiChange={handleUiChange}
           />
         ) : (
@@ -573,14 +696,17 @@ function App() {
             estimating={estimating}
             preview={
               preview && preview.content === draft && preview.conversationId === currentConversationId
-                && preview.mode === runMode && preview.singleModel === singleModel
+                && preview.optionsKey === optionsKey
                 ? preview.data
                 : null
             }
             runMode={runMode}
             onModeChange={handleModeChange}
-            singleModel={singleModel}
-            onSingleModelChange={setSingleModel}
+            profile={profile}
+            onProfileChange={handleProfileChange}
+            options={options}
+            onOptionsChange={(patch) => setOptions((o) => ({ ...o, ...patch }))}
+            settings={settings}
             onRequestRound={handleRequestRound}
             roundBusy={roundBusy}
             roundError={roundError}
@@ -589,6 +715,9 @@ function App() {
             projects={projects}
             onMoveConversation={handleMoveConversation}
             onSaveToProject={setSaveTarget}
+            onResume={handleResume}
+            onDiscardResume={handleDiscardResume}
+            onInvestigateFurther={handleInvestigateFurther}
           />
         )}
       </main>
@@ -628,8 +757,10 @@ function App() {
         <CostSheet
           data={costSheet.data}
           mode={costSheet.mode}
-          busy={isLoading}
+          busy={isLoading || recalculating}
+          limits={settings?.spending}
           onConfirm={handleConfirmRun}
+          onRecalculate={handleRecalculate}
           onCancel={() => setCostSheet(null)}
         />
       )}

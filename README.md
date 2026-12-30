@@ -44,18 +44,7 @@ Get your API key at [openrouter.ai](https://openrouter.ai/). Make sure to purcha
 
 ### 3. Configure Models (Optional)
 
-Edit `backend/config.py` to customize the council:
-
-```python
-COUNCIL_MODELS = [
-    "openai/gpt-5.1",
-    "google/gemini-3-pro-preview",
-    "anthropic/claude-sonnet-4.5",
-    "x-ai/grok-4",
-]
-
-CHAIRMAN_MODEL = "google/gemini-3-pro-preview"
-```
+Choose models in the app under **Settings**. The first council is seeded with GPT-6.3 Astra (chairman), Claude Opus 5.6 and Gemini 4 Neon; `COUNCIL_MODELS` and `CHAIRMAN_MODEL` in `.env` change that seed.
 
 ## Running the Application
 
@@ -94,15 +83,29 @@ For local use, set `COUNCIL_PASSWORD` in `.env` (see `.env.example`). The app no
 
 ## Modes and perspectives
 
-Each question can run as **Single** (one model), **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis) or **Extended** (council plus rebuttal and reconsideration rounds, each with its own approved estimate). Members can be given editable perspectives such as Financial analyst or Devil's advocate. Deliberation is anonymous throughout: evaluators, the chairman and round members never see which model wrote what; you see the identities afterwards. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
+Ask in plain language and **Automatic** picks the smallest process that suits the question, says why, and shows the usual and the highest cost first. Or choose **Single**, **Compare** (independent answers only), **Council** (the original three stages, with a structured chairman synthesis), **Extended** (council plus further rounds, each with its own approved estimate), **Brainstorm** or **Web research**.
+
+Three more choices are independent of the mode, and of each other:
+
+- **Intelligence**: Economy, Balanced, High or Maximum, for a question, a project, a council or one model.
+- **Research**: *economical* (one model investigates for all), *hybrid* (one gathers sources; each member judges them and looks further) or *fully independent* (nothing is shared until all have answered).
+- **Budget**: Economy, Balanced, Deep or Exceptional, the most an assignment may use. Unused money is released.
+
+Members can be given a perspective from an editable library, such as Financial analyst or Devil's advocate. Identities stay hidden from the models during review, synthesis and every further round, and are shown to you afterwards. Nobody votes on their own answer, and each distinct model has one vote however many seats it holds. The chairman must report disagreements, the strongest dissent and unsupported assumptions, and the final decision stays with you. See [DEPLOY.md](DEPLOY.md#operating-modes-council-tab).
+
+## Other AI assistants
+
+Tools that speak MCP can consult the council within budgets you set. This is off until you set an allowance. See [docs/EXTERNAL-ASSISTANTS.md](docs/EXTERNAL-ASSISTANTS.md).
 
 ## Projects
 
-Projects keep separate conversations, original documents (Markdown, text and JSON, stored verbatim with versions), persistent instructions and a knowledge register. The register separates owner decisions, AI recommendations, working hypotheses, rejected proposals and unresolved questions; AI output is never promoted to a decision automatically. Questions in a project draw on that project's material through local full-text search (SQLite FTS5, no extra service), with every excerpt labelled and referenced. Conversations and projects export to Markdown or JSON. See [DEPLOY.md](DEPLOY.md#projects-projects-tab).
+Projects keep separate conversations, original documents (PDF, Word, Excel, CSV, images, source code, Markdown, text and JSON, stored verbatim with versions), persistent instructions and a knowledge register. The register separates owner decisions (with reasons, conditions and what replaced them) from AI recommendations, assumptions, risks, open questions and more; AI output is never promoted to a decision automatically. Questions in a project draw on that project's material through local search by words and by meaning (no extra service or cost), with every excerpt labelled and referenced. Conversations and projects export to Markdown or JSON. See [DEPLOY.md](DEPLOY.md#projects-projects-tab).
+
+Members can also look through a project's documents and connected GitHub repositories themselves, each independently and read-only, before answering. The answer records what each one examined and what it could not. Google Drive folders can be copied into a project on request. See [docs/CONNECTIONS.md](docs/CONNECTIONS.md).
 
 ## Spending controls
 
-Every run is estimated before it is sent, with an upper bound covering all stages, reasoning, the chairman and the title. The cost is reserved against server-enforced per-request, daily and monthly limits. Runs above $1 need confirmation. Provider-reported costs are then recorded by model, stage and conversation. The Spending tab shows totals, your OpenRouter balance (read-only) and editable limits. The app never buys credits. See [DEPLOY.md](DEPLOY.md#spending-controls-spending-tab) for how it works and its limitations.
+Every run is estimated before it is sent, and its maximum is reserved against limits enforced on the server: per assignment, day and month. Runs above your approval limit ($1 at first) need confirmation. Before each call its worst case is checked against what is left, so a run can't grow past what was approved. A single run may go above the limits only with a one-time approval for an amount you type in, if you have switched that on. The costs OpenRouter reports are recorded by model, stage and conversation, and can be compared with OpenRouter's own totals. The app never buys credits. Details and their limits: [DEPLOY.md](DEPLOY.md#spending-controls-spending-tab).
 
 ## Backups and verification
 

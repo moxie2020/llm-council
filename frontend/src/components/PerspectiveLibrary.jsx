@@ -59,7 +59,7 @@ export default function PerspectiveLibrary({ perspectives, onSettingsChange }) {
   };
 
   const restore = () => {
-    if (!window.confirm('Restore the eight built-in perspectives to their original text? Your own perspectives are kept.')) return;
+    if (!window.confirm('Restore the built-in perspectives to their original text? Your own perspectives are kept.')) return;
     run(() => api.restorePerspectives(), 'Built-in perspectives restored.');
   };
 

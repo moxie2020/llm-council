@@ -1,11 +1,13 @@
 """FastAPI backend for LLM Council."""
 
 from fastapi import FastAPI, HTTPException, Request, Form, UploadFile, File, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse, Response
 from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Dict, Any, Optional, Literal
 from html import escape
 import os
@@ -22,13 +24,11 @@ from contextlib import asynccontextmanager
 from starlette.concurrency import run_in_threadpool
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup
-from .run_context import current_run, current_project_text
+from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup, runs, \
+    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, resources, safety, sources_api
+from .body_limit import BodyLimit
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
-from .council import (
-    MODES, ROUND_KINDS, MAX_ROUNDS, generate_conversation_title, stage1_collect_responses,
-    stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings, dissent_record, run_round,
-)
+from .planning import MODEL_ID_RE, Approach, Depth, Effort, EstimateRequest, Profile, Resources, RoundRequest, RunRoundRequest, SendMessageRequest
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -38,16 +38,14 @@ async def lifespan(_app):
     global STARTUP_STATUS
     STARTUP_STATUS = backup.startup_checks()
     projects.clean_incoming()
-    # Runs that were in progress when the server stopped can't be resumed;
-    # their in-flight calls stay counted at their upper bound.
+    # Runs that were in progress when the server stopped can be finished by the
+    # owner (checkpoints.py); their in-flight calls stay counted at their upper bound.
+    checkpoints.prune()
     recovered = spending.recover_interrupted()
     if recovered:
         print(f"Marked {recovered} interrupted council run(s) after restart")
     # The search index is derived data: (re)built from the stored files if missing
-    try:
-        knowledge.ensure_ready()
-    except Exception as e:  # search degrades; stored data is unaffected
-        print(f"Knowledge index unavailable: {e}")
+    knowledge.ensure_ready()
     yield
 
 
@@ -56,12 +54,28 @@ STARTUP_STATUS: Dict[str, Any] = {}
 app = FastAPI(title="LLM Council API", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 # Paths reachable without logging in
-PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg"}
+PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg",
+                *oauth.PUBLIC_PATHS,
+                "/mcp"}  # external assistants: checks its own access tokens (mcp_server.py)
 
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+/documents/?$")
-UPLOAD_OVERHEAD_BYTES = 64 * 1024  # multipart framing and the form's other fields
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, e: RequestValidationError):
+    # The usual answer repeats the input, which can hold half of a character that can't be sent back
+    return JSONResponse({"detail": safety.whole(jsonable_encoder(e.errors()))}, status_code=422)
+
+
+@app.exception_handler(knowledge.IndexBuilding)
+async def index_building(_request: Request, e: knowledge.IndexBuilding):
+    return JSONResponse({"detail": str(e)}, status_code=503)
+
+
+CONSENT_PATH = "/oauth/authorize"  # the only page a login returns to
+
+
+def _after_login(target: Optional[str]) -> str:
+    return target if target and target.startswith(CONSENT_PATH + "?") and "\\" not in target else "/"
 
 
 def _same_origin(request: Request) -> bool:
@@ -78,6 +92,16 @@ def _same_origin(request: Request) -> bool:
     return origin.split("://", 1)[-1].rstrip("/") == host.split(",")[0].strip()
 
 
+# Answers are written by models that also read untrusted text. Without this, an
+# answer could contain an image whose address carries private text to another
+# site the moment it is shown. Links still work, but only when tapped.
+CONTENT_POLICY = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; "
+                  "frame-ancestors 'none'")
+
+
+app.add_middleware(BodyLimit)  # inside the login check, which reads no bodies
+
+
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     """Gate every route behind the owner's password, except login and health."""
@@ -90,17 +114,13 @@ async def require_login(request: Request, call_next):
         if not auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
             if path.startswith("/api/"):
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
-            return RedirectResponse("/login", status_code=303)
-    if request.method == "POST" and UPLOAD_PATH_RE.match(path):
-        # Refuse an oversized upload before its body is read or spooled
-        length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > config.MAX_DOCUMENT_BYTES + UPLOAD_OVERHEAD_BYTES:
-            return JSONResponse({"detail": f"The file is larger than the "
-                                 f"{config.MAX_DOCUMENT_BYTES // (1024 * 1024):,} MB import limit."}, status_code=413)
+            back = f"?next={quote(path + '?' + request.url.query, safe='')}" if path == CONSENT_PATH else ""
+            return RedirectResponse(f"/login{back}", status_code=303)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "same-origin")  # nothing is sent to other sites
+    response.headers.setdefault("Content-Security-Policy", CONTENT_POLICY)
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     if request.url.scheme == "https":
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -140,6 +160,7 @@ LOGIN_PAGE = """<!doctype html>
 </head>
 <body>
 <form method="post" action="/login">
+  {target}
   <h1>LLM Council</h1>
   {error}
   <label for="password">Password</label>
@@ -150,22 +171,23 @@ LOGIN_PAGE = """<!doctype html>
 </html>"""
 
 
-def _login_page(error: str = "", status_code: int = 200) -> HTMLResponse:
+def _login_page(error: str = "", status_code: int = 200, target: str = "/") -> HTMLResponse:
     error_html = f'<p class="error">{escape(error)}</p>' if error else ""
-    return HTMLResponse(LOGIN_PAGE.format(error=error_html), status_code=status_code)
+    return HTMLResponse(LOGIN_PAGE.format(
+        error=error_html, target=f'<input type="hidden" name="next" value="{escape(target, quote=True)}">' if target != "/" else ""), status_code=status_code)
 
 
 @app.get("/login")
-async def login_form(request: Request):
+async def login_form(request: Request, next: Optional[str] = None):
     if auth.verify_session_token(request.cookies.get(auth.COOKIE_NAME)):
-        return RedirectResponse("/", status_code=303)
+        return RedirectResponse(_after_login(next), status_code=303)
     if not auth.auth_configured():
         return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
-    return _login_page()
+    return _login_page(target=_after_login(next))
 
 
 @app.post("/login")
-async def login(request: Request, password: str = Form(...)):
+async def login(request: Request, password: str = Form(...), next: Optional[str] = Form(default=None)):
     ip = auth.client_ip(request.headers, request.client.host if request.client else None)
     if not auth.auth_configured():
         return _login_page("Sign-in is disabled: COUNCIL_PASSWORD is not set on the server.", 503)
@@ -173,10 +195,10 @@ async def login(request: Request, password: str = Form(...)):
         return _login_page("Too many failed attempts. Try again in 15 minutes.", 429)
     if not auth.check_password(password):
         auth.record_failure(ip)
-        return _login_page("Incorrect password.", 401)
+        return _login_page("Incorrect password.", 401, _after_login(next))
 
     auth.clear_failures(ip)
-    response = RedirectResponse("/", status_code=303)
+    response = RedirectResponse(_after_login(next), status_code=303)
     response.set_cookie(
         auth.COOKIE_NAME,
         auth.create_session_token(),
@@ -196,37 +218,14 @@ async def logout():
     return response
 
 
+class Strict(BaseModel):
+    """Settings and limits: a misspelled or outdated field is refused, not silently ignored."""
+    model_config = ConfigDict(extra="forbid")
+
+
 class CreateConversationRequest(BaseModel):
     """Request to create a new conversation, optionally inside a project."""
     project_id: Optional[str] = None
-
-
-class SendMessageRequest(BaseModel):
-    """Request to send a message in a conversation."""
-    content: str = Field(..., min_length=1, max_length=100_000)
-    # Unique per submission: a repeated key is rejected, never run twice
-    idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
-    # The estimate the user approved (required above the confirmation threshold)
-    approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
-    mode: Literal["single", "comparison", "council", "extended"] = "council"
-    # Single mode only: the model that answers (defaults to the chairman)
-    single_model: Optional[str] = Field(default=None, max_length=200)
-
-
-class EstimateRequest(BaseModel):
-    content: str = Field(..., min_length=1, max_length=100_000)
-    mode: Literal["single", "comparison", "council", "extended"] = "council"
-    single_model: Optional[str] = Field(default=None, max_length=200)
-
-
-class RoundRequest(BaseModel):
-    kind: Literal["rebuttal", "reconsideration"]
-
-
-class RunRoundRequest(RoundRequest):
-    idempotency_key: str = Field(..., pattern=r"^[A-Za-z0-9_-]{8,100}$")
-    # Rounds always need explicit approval of their own estimate
-    approved_max_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
 
 
 class PerspectiveIn(BaseModel):
@@ -234,7 +233,7 @@ class PerspectiveIn(BaseModel):
     instructions: str = Field(..., min_length=1, max_length=4000)
 
 
-class SpendingLimitsIn(BaseModel):
+class SpendingLimitsIn(Strict):
     confirm_threshold_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     per_request_limit_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
     daily_limit_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
@@ -246,6 +245,21 @@ class SpendingLimitsIn(BaseModel):
     stage3_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     round_max_tokens: Optional[int] = Field(default=None, ge=256, le=128_000)
     title_max_tokens: Optional[int] = Field(default=None, ge=10, le=200)
+    research_max_tokens: Optional[int] = Field(default=None, ge=1024, le=64_000)
+    # Answers may run past the planned length while there is approved money left, instead of being cut off
+    flexible_output: Optional[bool] = None
+    research_daily_limit_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
+    # What each resource profile may use on one assignment
+    resource_economy_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_balanced_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_deep_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    resource_exceptional_usd: Optional[float] = Field(default=None, gt=0, le=1_000)
+    # Whether the owner may approve single assignments above the limits
+    exceptions_enabled: Optional[bool] = None
+    # Allowance for all external assistants together; 0 = no paid consultations. No daily part = only the other two apply
+    autonomous_per_assignment_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    autonomous_daily_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    autonomous_monthly_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
 
 
 class ConversationMetadata(BaseModel):
@@ -255,6 +269,7 @@ class ConversationMetadata(BaseModel):
     title: str
     message_count: int
     project_id: Optional[str] = None
+    consultation: Optional[Dict[str, Any]] = None  # set when an external assistant asked
 
 
 class Conversation(BaseModel):
@@ -264,29 +279,41 @@ class Conversation(BaseModel):
     title: str
     messages: List[Dict[str, Any]]
     project_id: Optional[str] = None
+    consultation: Optional[Dict[str, Any]] = None
     costs: List[Dict[str, Any]] = Field(default_factory=list)
     active_run: Optional[Dict[str, Any]] = None
+    interrupted: Optional[Dict[str, Any]] = None  # a run that was cut off and can be finished
 
 
 # --- Council configuration & model catalog ---------------------------------
-
-MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/:]{0,199}$")
-
 
 class CouncilConfigIn(BaseModel):
     """A named council configuration as submitted by the settings screen."""
     name: str = Field(..., min_length=1, max_length=60)
     council_models: List[str] = Field(..., min_length=1, max_length=MAX_COUNCIL_SIZE)
     chairman_model: str = Field(..., min_length=1, max_length=200)
-    reasoning: Dict[str, Literal["low", "medium", "high"]] = Field(default_factory=dict)
+    # Effort per member; the key "chairman" sets the chairman's own synthesis effort
+    reasoning: Dict[str, Effort] = Field(default_factory=dict)
+    # Intelligence profile for members without their own effort
+    profile: Optional[Profile] = None
     # Member model ID -> perspective ID from the perspective library
     perspectives: Dict[str, str] = Field(default_factory=dict)
 
 
-class UiPrefsIn(BaseModel):
+class UiPrefsIn(Strict):
     theme: Optional[Literal["system", "light", "dark"]] = None
     expand_stages: Optional[Literal["final_only", "all"]] = None
-    default_mode: Optional[Literal["single", "comparison", "council", "extended"]] = None
+    default_mode: Optional[Literal[
+        "auto", "single", "comparison", "council", "extended", "brainstorm", "research"]] = None
+    # "default" = whatever the project or council says
+    default_profile: Optional[Literal["default", "auto", "economy", "balanced", "high", "maximum"]] = None
+    default_resources: Optional[Resources] = None
+
+
+class SpecialistsIn(BaseModel):
+    research: Optional[str] = Field(default=None, max_length=200)
+    engineering: Optional[str] = Field(default=None, max_length=200)
+    strategy: Optional[str] = Field(default=None, max_length=200)
 
 
 class ValidateModelsIn(BaseModel):
@@ -309,11 +336,13 @@ async def _validate_config(config: CouncilConfigIn) -> Dict[str, Any]:
     if not data["name"]:
         problems.append("Name is required.")
     if len(set(models)) != len(models):
-        problems.append("Each council member may appear only once.")
+        problems.append("Each council member may appear only once. To add the same model again, give it its own seat (model#2).")
+    if "#" in chairman:
+        problems.append("The chairman is a model, not a seat.")
     bad_ids = [m for m in [*models, chairman] if not MODEL_ID_RE.match(m)]
     if bad_ids:
         problems.append(f"Invalid model ID: {', '.join(bad_ids)}")
-    stray = [m for m in data["reasoning"] if m not in models and m != chairman]
+    stray = [m for m in data["reasoning"] if m not in models and m not in (chairman, intelligence.CHAIRMAN_KEY)]
     if stray:
         problems.append(f"Reasoning set for a model not in this council: {', '.join(stray)}")
     data["perspectives"] = {m.strip(): pid for m, pid in data["perspectives"].items() if pid}
@@ -339,10 +368,32 @@ async def _validate_config(config: CouncilConfigIn) -> Dict[str, Any]:
             raise HTTPException(status_code=422, detail={
                 "message": f"Reasoning settings are not supported by: {', '.join(unsupported)}",
             })
+        _check_efforts({chairman if m == intelligence.CHAIRMAN_KEY else m: e for m, e in data["reasoning"].items()})
         data["warning"] = None
     else:
         data["warning"] = f"Saved, but model availability could not be verified ({check['error']})."
     return data
+
+
+def _check_efforts(efforts: Dict[str, str]) -> None:
+    """A saved effort must be one the model offers; it is never saved as something else."""
+    wrong = []
+    for model, effort in efforts.items():
+        levels, _ = intelligence.supported_efforts(model)
+        if effort not in levels:
+            wrong.append(f"{model} offers {', '.join(levels) or 'no adjustable effort'}, not {effort}")
+    if wrong:
+        raise HTTPException(status_code=422, detail={"message": "Unsupported reasoning level: " + "; ".join(wrong) + "."})
+
+
+async def _require_models(models: List[str]) -> None:
+    bad = [m for m in models if not MODEL_ID_RE.match(m) or "#" in m]
+    if bad:
+        raise HTTPException(status_code=422, detail={"message": f"Invalid model ID: {', '.join(bad)}"})
+    check = await models_catalog.check_models(models)
+    if check["verified"] and check["missing"]:
+        raise HTTPException(status_code=422, detail={
+            "message": "Not available on OpenRouter: " + ", ".join(check["missing"]) + ". Nothing was substituted."})
 
 
 def _strip_warning(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -383,6 +434,34 @@ async def activate_config(config_id: str):
     if not settings_store.activate_config(config_id):
         raise HTTPException(status_code=404, detail="Configuration not found")
     return settings_store.load()
+
+
+@app.post("/api/settings/offer/dismiss")
+async def dismiss_offer():
+    """Stop suggesting the updated council. It stays in the list of saved councils."""
+    settings_store.dismiss_offer()
+    return settings_store.load()
+
+
+@app.put("/api/settings/specialists")
+async def update_specialists(body: SpecialistsIn):
+    """Preferred model per kind of work, used by automatic routing and research."""
+    changes = {k: v.strip() for k, v in body.model_dump(exclude_none=True).items() if v.strip()}
+    await _require_models(list(changes.values()))
+    settings_store.update_specialists(changes)
+    return settings_store.load()
+
+
+@app.get("/api/intelligence")
+async def get_intelligence():
+    """Profiles, and the reasoning levels each configured model offers (with where that comes from)."""
+    await models_catalog.get_catalog()
+    settings = settings_store.load()
+    models = [m for c in settings["configs"] for m in settings_store.all_models(c)] + list(settings["specialists"].values())
+    return {
+        "profiles": [{"id": k, "name": n, "description": d} for k, (n, d) in intelligence.PROFILE_INFO.items()],
+        "models": intelligence.describe_models(dict.fromkeys(models)),
+    }
 
 
 @app.put("/api/settings/ui")
@@ -437,60 +516,6 @@ async def list_models(refresh: bool = False):
 @app.post("/api/models/validate")
 async def validate_models(request: ValidateModelsIn):
     return await models_catalog.check_models(request.models)
-
-
-async def _prepare_council(mode: str = "council", single_model: Optional[str] = None) -> Dict[str, Any]:
-    """
-    Load the active configuration and verify every model this mode will call.
-    Returns {'config', 'reasoning', 'record', 'error', 'warning', 'members', 'perspectives'}.
-    """
-    config = settings_store.get_active_config()
-    perspectives = settings_store.resolve_perspectives(config)
-    error = warning = None
-    if mode == "single":
-        single_model = (single_model or config["chairman_model"]).strip()
-        if not MODEL_ID_RE.match(single_model):
-            return {"error": f"Invalid model ID: {single_model}", "config": config}
-        members, needed = [single_model], [single_model]
-    else:
-        single_model = None
-        members = list(config["council_models"])
-        needed = members if mode == "comparison" else settings_store.all_models(config)
-
-    check = await models_catalog.check_models(needed)
-    if check["verified"] and check["missing"]:
-        error = (
-            "The council did not run. These models are not available on OpenRouter: "
-            + ", ".join(check["missing"])
-            + ". Choose replacements in Settings. No substitute models are used."
-        )
-    elif not check["verified"]:
-        warning = f"Model availability could not be verified ({check['error']})."
-    used_perspectives = {m: p for m, p in perspectives.items() if m in members}
-    return {
-        "config": config,
-        "members": members,
-        "perspectives": used_perspectives,
-        "reasoning": settings_store.reasoning_params(config),
-        "record": {
-            "config_id": config["id"],
-            "config_name": config["name"],
-            "mode": mode,
-            "council_models": members,
-            "chairman_model": config["chairman_model"] if mode in ("council", "extended") else None,
-            "reasoning": {m: e for m, e in (config.get("reasoning") or {}).items()
-                          if m in members or (mode in ("council", "extended") and m == config["chairman_model"])},
-            # Snapshot, so later edits to the library don't rewrite history
-            "perspectives": used_perspectives,
-        },
-        "error": error,
-        "warning": warning,
-    }
-
-
-def _failed_models(requested: List[str], results: List[Dict[str, Any]]) -> List[str]:
-    responded = {r["model"] for r in results}
-    return [m for m in requested if m not in responded]
 
 
 @app.get("/api/health")
@@ -553,279 +578,20 @@ async def get_conversation(conversation_id: str):
         raise HTTPException(status_code=404, detail="Conversation not found")
     costs = spending.runs_for_conversation(conversation_id)
     active = next((c for c in costs if c["status"] == "active"), None)
-    return {**conversation, "costs": costs, "active_run": active}
+    return {**conversation, "costs": costs, "active_run": active,
+            "interrupted": None if active else runs.interrupted_summary(conversation)}
 
 
-# --- Spending-controlled council runs --------------------------------------
-
-_jobs: set = set()  # strong references so running jobs aren't garbage-collected
-
-
-def _blocked(status: int, detail: Dict[str, Any]) -> HTTPException:
-    return HTTPException(status_code=status, detail=detail)
-
-
-def _cheapest_bound(remaining: List[float]) -> Optional[float]:
-    known = [r for r in remaining if r is not None]
-    return min(known) if known else None
-
-
-def _balance_warning(balance: Dict[str, Any], total: float) -> Optional[str]:
-    available = _cheapest_bound([balance.get("credits_remaining_usd"), balance.get("key_limit_remaining_usd")])
-    if available is not None and available < total:
-        return (f"Your OpenRouter balance (${available:.2f}) is below this run's maximum cost (${total:.2f}). "
-                "Some calls may be refused. Credits are never bought automatically.")
-    return None
-
-
-async def _estimate_response(council: Dict[str, Any], make_estimate, force_confirmation: bool = False) -> Dict[str, Any]:
-    """Shared shape for question and round estimates. Nothing is sent or reserved."""
-    limits = spending.limit_status()
-    result: Dict[str, Any] = {
-        "council": council.get("record"),
-        "estimate": None,
-        "blocked": None,
-        "requires_confirmation": force_confirmation,
-        "limits": limits,
-        "balance": await spending.get_balance(),
-        "warnings": [w for w in [council.get("warning")] if w],
-    }
-    if council.get("error"):
-        result["blocked"] = {"code": "model_unavailable", "message": council["error"]}
-        return result
-    try:
-        estimate = await make_estimate()
-    except spending.CostBoundError as e:
-        result["blocked"] = {"code": "no_cost_bound", "message": str(e)}
-        return result
-    result["estimate"] = estimate
-    total = estimate["total_usd"]
-    stored_limits = settings_store.get_spending_limits()
-    problem = spending.check_limits(
-        total, stored_limits, limits["day_spent_usd"], limits["month_spent_usd"], None,
-        check_confirmation=False,
-    )
-    if problem:
-        result["blocked"] = {"code": problem.code, "message": problem.message}
-    result["requires_confirmation"] = bool(
-        force_confirmation or stored_limits["always_confirm"] or total > stored_limits["confirm_threshold_usd"]
-    )
-    warning = _balance_warning(result["balance"], total)
-    if warning:
-        result["warnings"].append(warning)
-    return result
-
-
-def _question_estimator(content: str, council: Dict[str, Any], mode: str, include_title: bool,
-                        context: Optional[Dict[str, Any]] = None):
-    return lambda: spending.estimate_run(
-        content, council["config"], include_title=include_title, mode=mode,
-        single_model=council["members"][0] if mode == "single" else None,
-        perspectives=council["perspectives"], project_text=(context or {}).get("text"),
-    )
-
-
-def _project_context(conversation: Dict[str, Any], question: str,
-                     exclude_conversation: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """
-    Instructions and retrieved material for a question in a project conversation,
-    computed once and used for both the estimate and the run. None outside a project.
-    """
-    project_id = conversation.get("project_id")
-    project = projects.get_project(project_id) if project_id else None
-    if project is None:
-        return None
-    try:
-        built = knowledge.build_context(project, question, exclude_conversation)
-    except Exception as e:  # retrieval is best-effort; instructions still apply
-        print(f"Retrieval failed for project {project_id}: {e}")
-        built = knowledge.build_context({**project, "retrieval": {"enabled": False}}, question)
-        built["retrieval_error"] = "Project search was unavailable; only the project instructions were included."
-    return {"project_id": project_id, "project_name": project["name"], **built}
-
-
-def _context_record(context: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """What is stored with an answer and shown to the owner: which project material the models saw."""
-    if not context:
-        return None
-    return {k: context.get(k) for k in ("project_id", "project_name", "instructions", "sources", "retrieval_error")}
-
-
-def _reindex(conversation_id: str) -> None:
-    try:
-        knowledge.index_conversation(conversation_id)
-    except Exception as e:
-        print(f"Could not index conversation {conversation_id}: {e}")
-
+# --- Questions and rounds (the work is in runs.py) ---------------------------
 
 @app.post("/api/conversations/{conversation_id}/estimate")
 async def estimate_message(conversation_id: str, request: EstimateRequest):
     """
-    Preview what a question would cost in the chosen mode. Nothing is sent or
-    reserved. Returns the itemised upper-bound estimate, limit status,
-    OpenRouter balance, whether confirmation is needed, and any blocking rule.
+    Preview what a question would do and cost. Nothing is sent or reserved.
+    Returns the plan (mode, models, reasoning effort, research), the itemised
+    upper bound, limit status, balance, and any rule that would block it.
     """
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    council = await _prepare_council(request.mode, request.single_model)
-    context = _project_context(conversation, request.content)
-    result = await _estimate_response(
-        council, _question_estimator(request.content, council, request.mode, len(conversation["messages"]) == 0, context)
-    )
-    result["context"] = _context_record(context)
-    return result
-
-
-def _launch(run_id: str, coro) -> Dict[str, Any]:
-    queue: asyncio.Queue = asyncio.Queue()
-    task = asyncio.create_task(coro(queue.put_nowait))
-    _jobs.add(task)
-    task.add_done_callback(_jobs.discard)
-    return {"run_id": run_id, "queue": queue, "task": task}
-
-
-async def _start_run(conversation_id: str, request: SendMessageRequest) -> Dict[str, Any]:
-    """
-    Validate, estimate and reserve; then start the run as a background job.
-    Raises HTTPException with a structured detail if any rule blocks the run.
-    """
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    is_first_message = len(conversation["messages"]) == 0
-
-    council = await _prepare_council(request.mode, request.single_model)
-    if council["error"]:
-        raise _blocked(409, {"code": "model_unavailable", "message": council["error"]})
-    context = _project_context(conversation, request.content)
-    try:
-        estimate = await _question_estimator(request.content, council, request.mode, is_first_message, context)()
-    except spending.CostBoundError as e:
-        raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
-    try:
-        run_id = spending.reserve(
-            conversation_id, request.idempotency_key, estimate, request.approved_max_usd,
-            council["config"]["name"], kind=request.mode,
-        )
-    except spending.SpendingBlocked as e:
-        raise _blocked(e.status, e.detail())
-
-    # Reserved: from here on the run proceeds even if the client disconnects
-    storage.add_user_message(conversation_id, request.content)
-    _reindex(conversation_id)
-    return _launch(run_id, lambda emit: _run_council_job(
-        run_id, conversation_id, request.content, council, estimate, emit, context
-    ))
-
-
-async def _tracked(run_id: str, reserved: float, reasoning: Dict[str, str], emit, body,
-                   project_text: Optional[str] = None) -> Dict[str, Any]:
-    """
-    Run `body(tracker)` under a spending tracker, then settle the run and emit
-    its cost. Every paid call inside goes through the tracker; none is retried.
-    Project text (if any) is added to every paid call except the title.
-    """
-    tracker = spending.RunTracker(run_id, reserved, reasoning)
-    current_run.set(tracker)  # task-local; inherited by tasks created below
-    current_project_text.set(project_text)
-    status, error = "completed", None
-    result: Dict[str, Any] = {}
-    try:
-        result = await body(tracker) or {}
-    except asyncio.CancelledError:
-        status, error = "interrupted", "cancelled"
-        raise
-    except Exception as e:
-        status, error = "failed", f"{type(e).__name__}: {e}"
-        print(f"Run {run_id} failed: {error}")
-        emit({"type": "error", "message": "The run failed. Spending so far has been recorded."})
-    finally:
-        spending.finish_run(run_id, status, error)
-        cost = spending.get_run(run_id)
-        result.setdefault("metadata", {})["cost"] = cost
-        emit({"type": "cost", "data": cost, "skipped_calls": tracker.refused})
-        if status == "completed":
-            emit({"type": "complete"})
-        emit(None)
-    return result
-
-
-async def _run_council_job(run_id, conversation_id, content, council, estimate, emit, context=None) -> Dict[str, Any]:
-    """Run the chosen mode. Stage 1 answers are always independent and in parallel."""
-    config = council["config"]
-    mode = council["record"]["mode"]
-    models = council["members"]
-    reasoning = council["reasoning"]
-    record = {**council["record"], "run_id": run_id}
-
-    async def body(tracker):
-        emit({
-            "type": "council", "data": council["record"], "warning": council["warning"],
-            "run_id": run_id, "mode": mode, "context": _context_record(context),
-            "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]},
-        })
-
-        title_task = None
-        if estimate["title_enabled"]:
-            title_task = asyncio.create_task(generate_conversation_title(content))
-
-        # Stage 1: independent answers
-        emit({"type": "stage1_start"})
-        stage1_results = await stage1_collect_responses(content, models, reasoning, council["perspectives"])
-        failed = _failed_models(models, stage1_results)
-        emit({"type": "stage1_complete", "data": stage1_results, "failed_models": failed})
-
-        stage2_results, stage3_result, metadata = [], None, {}
-        if mode in ("council", "extended"):
-            if not stage1_results:
-                # No answers, no ranking or synthesis
-                stage3_result = {"model": "error", "response": "All models failed to respond. Please try again.",
-                                 "error": True, "missing_sections": []}
-                emit({"type": "stage3_complete", "data": stage3_result})
-            else:
-                # Stage 2: anonymous peer evaluation
-                emit({"type": "stage2_start"})
-                stage2_results, label_to_model = await stage2_collect_rankings(content, stage1_results, models, reasoning)
-                metadata = {
-                    "label_to_model": label_to_model,
-                    "aggregate_rankings": calculate_aggregate_rankings(stage2_results, label_to_model),
-                    "dissent": dissent_record(stage1_results, stage2_results, label_to_model),
-                }
-                emit({"type": "stage2_complete", "data": stage2_results, "metadata": metadata,
-                      "failed_models": _failed_models(models, stage2_results)})
-
-                # Stage 3: structured chairman synthesis
-                emit({"type": "stage3_start"})
-                stage3_result = await stage3_synthesize_final(
-                    content, stage1_results, stage2_results, config["chairman_model"], reasoning
-                )
-                emit({"type": "stage3_complete", "data": stage3_result})
-        elif not stage1_results:
-            emit({"type": "error", "message": "No model responded. Nothing else was sent."})
-
-        if title_task:
-            title = await title_task
-            storage.update_conversation_title(conversation_id, title)
-            emit({"type": "title_complete", "data": {"title": title}})
-
-        extra = {"context": _context_record(context)} if context else {}
-        storage.add_assistant_message(
-            conversation_id, stage1_results, stage2_results, stage3_result, record,
-            mode=mode, metadata=metadata, failed_models=failed, **extra,
-        )
-        _reindex(conversation_id)
-        return {
-            "stage1": stage1_results, "stage2": stage2_results, "stage3": stage3_result,
-            "metadata": {
-                **metadata, "mode": mode, "council": council["record"], "failed_models": failed,
-                "skipped_calls": tracker.refused, "warning": council["warning"], "run_id": run_id,
-                "context": _context_record(context),
-            },
-        }
-
-    return await _tracked(run_id, estimate["total_usd"], config.get("reasoning") or {}, emit, body,
-                          (context or {}).get("text"))
+    return await runs.estimate_question(conversation_id, request)
 
 
 @app.post("/api/conversations/{conversation_id}/message")
@@ -834,15 +600,23 @@ async def send_message(conversation_id: str, request: SendMessageRequest):
     Send a message and run the chosen mode.
     Returns the complete response with all stages and its cost.
     """
-    started = await _start_run(conversation_id, request)
+    started = await runs.start_run(conversation_id, request)
     # Shielded: a dropped client doesn't cancel calls that are already paid for
     return await asyncio.shield(started["task"])
+
+
+# Long steps can be silent for minutes; phones and proxies drop a connection on which nothing arrives
+KEEP_ALIVE_SECONDS = 15
 
 
 def _sse(queue: asyncio.Queue) -> StreamingResponse:
     async def event_generator():
         while True:
-            event = await queue.get()
+            try:
+                event = await asyncio.wait_for(queue.get(), KEEP_ALIVE_SECONDS)
+            except asyncio.TimeoutError:
+                yield ": still working\n\n"
+                continue
             if event is None:
                 break
             yield f"data: {json.dumps(event)}\n\n"
@@ -865,73 +639,16 @@ async def send_message_stream(conversation_id: str, request: SendMessageRequest)
     Send a message and stream the run as Server-Sent Events. If the client
     disconnects, the run continues and is saved to the conversation.
     """
-    started = await _start_run(conversation_id, request)
+    started = await runs.start_run(conversation_id, request)
     return _sse(started["queue"])
 
 
 # --- Extended council rounds -------------------------------------------------
 
-async def _round_context(conversation_id: str, kind: str) -> Dict[str, Any]:
-    """The latest assistant message, checked as eligible for another round."""
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    messages = conversation["messages"]
-    index = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "assistant"), None)
-    if index is None or index == 0:
-        raise _blocked(409, {"code": "round_unavailable", "message": "There is no council answer to deliberate on."})
-    message = messages[index]
-    question = messages[index - 1].get("content", "")
-    record = message.get("council") or {}
-    rounds = message.get("rounds") or []
-    stage3 = message.get("stage3") or {}
-    if message.get("mode") != "extended":
-        raise _blocked(409, {"code": "round_unavailable",
-                             "message": "Rebuttal and reconsideration rounds are only available in Extended council mode."})
-    if not message.get("stage1") or not stage3 or stage3.get("error"):
-        raise _blocked(409, {"code": "round_unavailable",
-                             "message": "The council did not complete, so there is nothing to deliberate on."})
-    if len(rounds) >= MAX_ROUNDS:
-        raise _blocked(409, {"code": "round_limit", "message": f"This answer already has the maximum of {MAX_ROUNDS} rounds."})
-
-    members = [r["model"] for r in message["stage1"]]
-    chairman = record.get("chairman_model") or stage3.get("model")
-    check = await models_catalog.check_models(list(dict.fromkeys([*members, chairman])))
-    error = warning = None
-    if check["verified"] and check["missing"]:
-        error = ("The round did not run. These models are no longer available on OpenRouter: "
-                 + ", ".join(check["missing"]) + ". No substitute models are used.")
-    elif not check["verified"]:
-        warning = f"Model availability could not be verified ({check['error']})."
-    effort = record.get("reasoning") or {}
-    previous = rounds[-1]["synthesis"]["response"] if rounds else stage3.get("response", "")
-    # This conversation's own deliberation is already in the round prompts
-    context = _project_context(conversation, question, exclude_conversation=conversation_id)
-    return {
-        "context": context,
-        "index": index, "question": question, "message": message, "rounds": rounds,
-        "chairman": chairman, "effort": effort,
-        "reasoning": {m: {"effort": e} for m, e in effort.items() if e in settings_store.REASONING_EFFORTS},
-        "previous": previous, "record": {**record, "round_kind": kind, "round_number": len(rounds) + 1},
-        "error": error, "warning": warning,
-    }
-
-
-def _round_estimator(ctx: Dict[str, Any], kind: str):
-    return lambda: spending.estimate_round(
-        kind, ctx["question"], ctx["message"]["stage1"], ctx["message"].get("stage2") or [],
-        ctx["rounds"], ctx["previous"], ctx["chairman"], ctx["effort"],
-        project_text=(ctx.get("context") or {}).get("text"),
-    )
-
-
 @app.post("/api/conversations/{conversation_id}/rounds/estimate")
 async def estimate_round(conversation_id: str, request: RoundRequest):
-    """Cost of one more rebuttal or reconsideration round. Always needs confirmation."""
-    ctx = await _round_context(conversation_id, request.kind)
-    result = await _estimate_response(ctx, _round_estimator(ctx, request.kind), force_confirmation=True)
-    result["context"] = _context_record(ctx["context"])
-    return result
+    """Cost of one more deliberation round. Always needs confirmation."""
+    return await runs.estimate_round(conversation_id, request)
 
 
 @app.post("/api/conversations/{conversation_id}/rounds/stream")
@@ -940,45 +657,7 @@ async def run_round_stream(conversation_id: str, request: RunRoundRequest):
     Run one approved round. Every member who answered in stage 1 responds,
     then the chairman updates the synthesis. Earlier stages are preserved.
     """
-    ctx = await _round_context(conversation_id, request.kind)
-    if ctx["error"]:
-        raise _blocked(409, {"code": "model_unavailable", "message": ctx["error"]})
-    try:
-        estimate = await _round_estimator(ctx, request.kind)()
-    except spending.CostBoundError as e:
-        raise _blocked(503, {"code": "no_cost_bound", "message": str(e)})
-    try:
-        run_id = spending.reserve(
-            conversation_id, request.idempotency_key, estimate, request.approved_max_usd,
-            ctx["record"].get("config_name") or "Extended council", kind=request.kind, force_confirmation=True,
-        )
-    except spending.SpendingBlocked as e:
-        raise _blocked(e.status, e.detail())
-
-    async def job(emit):
-        async def body(tracker):
-            emit({"type": "round_start", "kind": request.kind, "run_id": run_id,
-                  "round_number": len(ctx["rounds"]) + 1, "warning": ctx["warning"],
-                  "context": _context_record(ctx["context"]),
-                  "estimate": {"total_usd": estimate["total_usd"], "by_model": estimate["by_model"]}})
-            msg = ctx["message"]
-            result = await run_round(
-                request.kind, ctx["question"], msg["stage1"], msg.get("stage2") or [], ctx["rounds"],
-                ctx["previous"], ctx["chairman"], ctx["reasoning"],
-                on_members_done=lambda r: emit({"type": "round_responses", "data": r}),
-            )
-            result.update(run_id=run_id, number=len(ctx["rounds"]) + 1)
-            if ctx["context"]:
-                result["context"] = _context_record(ctx["context"])
-            storage.append_round(conversation_id, ctx["index"], result)
-            _reindex(conversation_id)
-            emit({"type": "round_complete", "data": result})
-            return {"round": result}
-
-        return await _tracked(run_id, estimate["total_usd"], ctx["effort"], emit, body,
-                              (ctx["context"] or {}).get("text"))
-
-    return _sse(_launch(run_id, job)["queue"])
+    return _sse((await runs.start_round(conversation_id, request))["queue"])
 
 
 # --- Project workspaces -------------------------------------------------------
@@ -989,31 +668,61 @@ class ProjectIn(BaseModel):
     instructions: str = Field(default="", max_length=projects.MAX_INSTRUCTIONS)
 
 
-class RetrievalIn(BaseModel):
+class RetrievalIn(Strict):
     enabled: Optional[bool] = None
-    max_context_chars: Optional[int] = Field(default=None, ge=1000, le=60_000)
+    max_context_chars: Optional[int] = Field(default=None, ge=1000, le=200_000)  # null = automatic
 
 
-class ProjectPatch(BaseModel):
+class ProjectBudgetIn(Strict):
+    daily_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
+    monthly_usd: Optional[float] = Field(default=None, ge=0, le=100_000)
+
+
+class ProjectPatch(Strict):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     description: Optional[str] = Field(default=None, max_length=2000)
     instructions: Optional[str] = Field(default=None, max_length=projects.MAX_INSTRUCTIONS)
     retrieval: Optional[RetrievalIn] = None
+    # Overrides for this project; an explicit null returns to the council's setting
+    profile: Optional[Profile] = None
+    efforts: Optional[Dict[str, Effort]] = None
+    chairman: Optional[str] = Field(default=None, max_length=200)
+    specialists: Optional[SpecialistsIn] = None
+    budget: Optional[ProjectBudgetIn] = None
+    # Other projects whose material may be used here (the owner's authorisation, one way)
+    linked_projects: Optional[List[str]] = Field(default=None, max_length=50)
+    investigation: Optional[Depth] = None
+    approach: Optional[Approach] = None    # how research is shared out
+    resources: Optional[Resources] = None  # how much money a question may use
 
 
-class OwnerEntryIn(BaseModel):
-    kind: Literal["decision", "hypothesis", "rejected", "question"]
+class EntryDetails(BaseModel):
+    rationale: Optional[str] = Field(default=None, max_length=8000)
+    alternatives: Optional[str] = Field(default=None, max_length=8000)
+    evidence: Optional[str] = Field(default=None, max_length=8000)
+    evidence_against: Optional[str] = Field(default=None, max_length=8000)
+    reconsider_if: Optional[str] = Field(default=None, max_length=4000)
+    conditions: Optional[str] = Field(default=None, max_length=4000)
+    delegate: Optional[str] = Field(default=None, max_length=200)
+
+
+class OwnerEntryIn(EntryDetails):
+    kind: Literal["decision", "hypothesis", "rejected", "question", "founder_statement", "assumption", "parked",
+                  "conflict", "risk", "priority", "opportunity", "dependency"]
     text: str = Field(..., min_length=1, max_length=20_000)
     note: str = Field(default="", max_length=4000)
     # The entry this responds to, e.g. the AI recommendation being decided or rejected
     based_on: Optional[str] = None
+    # Decisions only: final (default), conditional or delegated; and the decision this one replaces
+    decision_type: Optional[Literal["final", "conditional", "delegated"]] = None
+    supersedes: Optional[str] = None
     # Required for decisions: the owner explicitly confirms this is their decision
     owner_confirmed: bool = False
 
 
 class AiEntryIn(BaseModel):
     """A verbatim quote from a stored AI output, saved as a recommendation, hypothesis or question."""
-    kind: Literal["recommendation", "hypothesis", "question"]
+    kind: Literal["recommendation", "hypothesis", "question", "assumption", "conflict", "risk", "opportunity", "dependency"]
     conversation_id: str
     message_index: int = Field(..., ge=0)
     part: Dict[str, Any]
@@ -1021,9 +730,14 @@ class AiEntryIn(BaseModel):
     note: str = Field(default="", max_length=4000)
 
 
-class EntryPatch(BaseModel):
+class EntryPatch(EntryDetails):
     text: Optional[str] = Field(default=None, min_length=1, max_length=20_000)
     note: Optional[str] = Field(default=None, max_length=4000)
+    resolved: Optional[bool] = None
+
+
+class DocumentPatch(BaseModel):
+    collection: str = Field(..., max_length=60)
 
 
 class ConversationPatch(BaseModel):
@@ -1045,9 +759,9 @@ def _project_summary(project: Dict[str, Any], conversations: List[Dict[str, Any]
     }
 
 
-def _reindex_entries(project_id: str) -> None:
+async def _reindex_entries(project_id: str) -> None:
     try:
-        knowledge.index_entries(project_id)
+        await run_in_threadpool(knowledge.index_entries, project_id)
     except Exception as e:
         print(f"Could not index entries of project {project_id}: {e}")
 
@@ -1071,6 +785,7 @@ async def get_project(project_id: str):
         "documents": projects.list_documents(project_id),
         "entries": projects.list_entries(project_id),
         "entry_kinds": projects.ENTRY_KINDS,
+        "spending": spending.project_spend(project_id),
         "conversations": [c for c in storage.list_conversations() if c.get("project_id") == project_id],
     }
 
@@ -1079,10 +794,22 @@ async def get_project(project_id: str):
 async def update_project(project_id: str, body: ProjectPatch):
     _require_project(project_id)
     changes = body.model_dump(exclude_none=True)
+    for key in ("profile", "chairman", "investigation", "approach", "resources"):
+        if key in body.model_fields_set and getattr(body, key) in (None, ""):
+            changes[key] = None
+    if body.budget is not None:
+        changes["budget"] = body.budget.model_dump()  # null = no project limit
+    if "specialists" in changes:
+        changes["specialists"] = {k: v.strip() for k, v in changes["specialists"].items() if v.strip()}
+    await _require_models([m for m in [changes.get("chairman"), *changes.get("specialists", {}).values()] if m])
+    if "efforts" in changes:
+        _check_efforts({m: e for m, e in changes["efforts"].items() if m != intelligence.CHAIRMAN_KEY})
     if "name" in changes:
         changes["name"] = changes["name"].strip()
     if "retrieval" in changes:
-        changes["retrieval"] = {k: v for k, v in changes["retrieval"].items() if v is not None}
+        changes["retrieval"] = body.retrieval.model_dump(exclude_unset=True)
+        if changes["retrieval"].get("enabled", True) is None:
+            del changes["retrieval"]["enabled"]
     try:
         return projects.update_project(project_id, changes)
     except projects.ProjectError as e:
@@ -1187,9 +914,11 @@ async def download_document(project_id: str, document_id: str, version: Optional
     if number != meta["versions"][-1]["version"]:
         stem, dot, ext = name.rpartition(".")
         name = f"{stem}.v{number}.{ext}" if dot else f"{name}.v{number}"
-    media = {"json": "application/json", "markdown": "text/markdown", "text": "text/plain"}[meta["kind"]]
+    media = {"json": "application/json; charset=utf-8", "markdown": "text/markdown; charset=utf-8",
+             "text": "text/plain; charset=utf-8", "code": "text/plain; charset=utf-8", "pdf": "application/pdf",
+             }.get(meta["kind"], "application/octet-stream")
     # Streamed from disk, byte for byte
-    return FileResponse(path, media_type=f"{media}; charset=utf-8", headers=_attachment(name))
+    return FileResponse(path, media_type=media, headers=_attachment(name))
 
 
 def _attachment(filename: str) -> Dict[str, str]:
@@ -1197,12 +926,61 @@ def _attachment(filename: str) -> Dict[str, str]:
     return {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"}
 
 
+@app.patch("/api/projects/{project_id}/documents/{document_id}")
+async def update_document(project_id: str, document_id: str, body: DocumentPatch):
+    """Move a document into a collection ("" = none). Its content can't be edited."""
+    _require_document(project_id, document_id)
+    return projects.set_collection(project_id, document_id, body.collection.strip())
+
+
+@app.get("/api/projects/{project_id}/compare")
+async def compare_documents(project_id: str, left: str, right: str,
+                            left_version: Optional[int] = None, right_version: Optional[int] = None):
+    """Line differences between two documents, or two versions of one."""
+    _require_document(project_id, left)
+    _require_document(project_id, right)
+    try:
+        return await run_in_threadpool(
+            knowledge.compare_documents, project_id, (left, left_version), (right, right_version))
+    except projects.ProjectError as e:
+        raise _project_error(e)
+
+
+@app.get("/api/projects/{project_id}/chronology")
+async def get_chronology(project_id: str, q: str = Query(default="", max_length=500)):
+    """Dated events from documents and the register, oldest first."""
+    _require_project(project_id)
+    return await run_in_threadpool(knowledge.chronology, project_id, q)
+
+
+@app.get("/api/projects/{project_id}/conflicts")
+async def get_conflicts(project_id: str):
+    """Statements that may contradict each other. Candidates for the owner to judge, found without any model."""
+    _require_project(project_id)
+    return await run_in_threadpool(knowledge.possible_conflicts, project_id)
+
+
+@app.get("/api/projects/{project_id}/brief")
+async def get_brief(project_id: str, linked: bool = False):
+    """The chief of staff's view of the project, assembled from stored records. Free."""
+    _require_project(project_id)
+    return await run_in_threadpool(chief_of_staff.brief, project_id, linked)
+
+
+@app.get("/api/projects/{project_id}/brief.md")
+async def get_brief_markdown(project_id: str, linked: bool = False):
+    """The same brief as a Markdown hand-off for another session or assistant."""
+    _require_project(project_id)
+    text = await run_in_threadpool(chief_of_staff.brief_markdown, project_id, linked)
+    return Response(text, media_type="text/markdown; charset=utf-8", headers=_attachment("project-brief.md"))
+
+
 @app.delete("/api/projects/{project_id}/documents/{document_id}")
 async def delete_document(project_id: str, document_id: str):
     _require_document(project_id, document_id)
     projects.delete_document(project_id, document_id)
     try:
-        knowledge.remove_document(document_id)
+        await run_in_threadpool(knowledge.remove_document, document_id)
     except Exception as e:
         print(f"Could not unindex document: {e}")
     return {"deleted": document_id}
@@ -1221,13 +999,17 @@ async def add_owner_entry(project_id: str, body: OwnerEntryIn):
     entry = {"kind": body.kind, "author": "owner", "text": body.text, "note": body.note.strip()}
     if body.based_on:
         entry["based_on"] = body.based_on
+    for key in ("decision_type", "supersedes", *projects.DETAIL_FIELDS):
+        value = getattr(body, key)
+        if value and value.strip():
+            entry[key] = value.strip()
     if body.kind == "decision":
         entry["owner_confirmed"] = body.owner_confirmed
     try:
         created = projects.add_entry(project_id, entry)
     except projects.ProjectError as e:
         raise _project_error(e)
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return created
 
 
@@ -1263,8 +1045,18 @@ async def add_ai_entry(project_id: str, body: AiEntryIn):
         created = projects.add_entry(project["id"], entry)
     except projects.ProjectError as e:
         raise _project_error(e)
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return created
+
+
+@app.get("/api/projects/{project_id}/entries/{entry_id}/history")
+async def entry_history(project_id: str, entry_id: str):
+    """How a decision evolved: every linked entry, oldest first, including replaced ones."""
+    _require_project(project_id)
+    chain = projects.decision_history(project_id, entry_id)
+    if not chain:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    return chain
 
 
 @app.patch("/api/projects/{project_id}/entries/{entry_id}")
@@ -1276,7 +1068,7 @@ async def update_entry(project_id: str, entry_id: str, body: EntryPatch):
         raise _project_error(e)
     if updated is None:
         raise HTTPException(status_code=404, detail="Entry not found")
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return updated
 
 
@@ -1289,7 +1081,7 @@ async def delete_entry(project_id: str, entry_id: str):
         raise HTTPException(status_code=409, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail="Entry not found")
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return {"deleted": entry_id}
 
 
@@ -1298,11 +1090,46 @@ async def search_project(
     project_id: str,
     q: str = Query(..., min_length=1, max_length=500),
     types: Optional[str] = Query(default=None, pattern=r"^(document|entry|conversation)(,(document|entry|conversation))*$"),
+    collection: Optional[str] = Query(default=None, max_length=60),
+    linked: bool = False,
 ):
-    """Local full-text search over this project's documents, knowledge entries and conversations."""
-    _require_project(project_id)
-    results = knowledge.search(project_id, q, limit=30, source_types=types.split(",") if types else None)
-    return [{**r, "reference": knowledge.reference(r)} for r in results]
+    """
+    Search by keywords and by meaning over this project's documents, knowledge
+    entries and conversations; `linked` adds the projects the owner linked to it.
+    """
+    project = _require_project(project_id)
+    names = {p["id"]: p["name"] for p in projects.list_projects()}
+    others = [i for i in project["linked_projects"] if i in names] if linked else None
+    results = await run_in_threadpool(
+        knowledge.search, project_id, q, limit=30, source_types=types.split(",") if types else None,
+        collection=collection, linked_projects=others)
+    return [{**r, "reference": knowledge.reference(r), "project_name": names.get(r["project_id"])} for r in results]
+
+
+# --- Research library ---------------------------------------------------------
+
+@app.get("/api/research")
+async def list_research(project_id: Optional[str] = None):
+    """Stored research reports of one project (or of no project), newest first."""
+    if project_id:
+        _require_project(project_id)
+    return [research.summary(r) for r in await run_in_threadpool(research.list_records, project_id)]
+
+
+@app.get("/api/research/{research_id}")
+async def get_research(research_id: str):
+    record = research.get(research_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Research not found")
+    return record
+
+
+@app.delete("/api/research/{research_id}")
+async def delete_research(research_id: str):
+    """Remove a report from the library. The conversation it came from keeps its copy."""
+    if not research.delete(research_id):
+        raise HTTPException(status_code=404, detail="Research not found")
+    return {"deleted": research_id}
 
 
 def _spool_file(prefix: str, suffix: str):
@@ -1442,7 +1269,7 @@ async def update_conversation(conversation_id: str, body: ConversationPatch):
     if body.project_id:
         _require_project(body.project_id)
     storage.set_conversation_project(conversation_id, body.project_id)
-    _reindex(conversation_id)
+    await runs.reindex(conversation_id)
     conversation = storage.get_conversation(conversation_id)
     return {k: conversation.get(k) for k in ("id", "title", "project_id")}
 
@@ -1468,6 +1295,16 @@ async def get_spending(period: Literal["day", "week", "month", "lifetime"] = "mo
     """Totals by period, limits, breakdowns by model/stage/conversation, balance."""
     titles = {c["id"]: c["title"] for c in storage.list_conversations()}
     data = spending.summary(titles, breakdown_period=period)
+    project_names = {p["id"]: p["name"] for p in projects.list_projects()}
+    for row in data["by_project"]:
+        row["name"] = project_names.get(row["project_id"], "Deleted project")
+    agent_names = {f"agent:{a['id']}": a["name"] for a in agents.list_agents()}
+    for row in data["by_source"]:
+        row["name"] = "You" if row["source"] == "owner" else agent_names.get(row["source"], "Removed assistant")
+    data["limit_status"] = spending.limit_status()
+    data["resources"] = resources.describe(settings_store.resource_amounts())
+    # Offered to the owner to review and save; nothing here applies by itself
+    data["proposed"] = {"limits": settings_store.PROPOSED_SPENDING, "autonomous": settings_store.PROPOSED_AUTONOMOUS}
     data["balance"] = await spending.get_balance()
     return data
 
@@ -1480,12 +1317,94 @@ async def get_balance(refresh: bool = False):
 @app.put("/api/spending/limits")
 async def update_spending_limits(limits: SpendingLimitsIn):
     data = limits.model_dump(exclude_none=True)
+    if "autonomous_daily_usd" in limits.model_fields_set:
+        data["autonomous_daily_usd"] = limits.autonomous_daily_usd  # null = no separate daily limit
+    amounts = {**settings_store.resource_amounts(), **{p: data[f"resource_{p}_usd"] for p in resources.PROFILES if f"resource_{p}_usd" in data}}
+    if [amounts[p] for p in resources.PROFILES] != sorted(amounts.values()):
+        raise HTTPException(status_code=422, detail={"message": "Each resource profile must allow at least as much as the one before it."})
     if "timezone" in data:
         try:
             ZoneInfo(data["timezone"])
         except (ZoneInfoNotFoundError, ValueError):
             raise HTTPException(status_code=422, detail={"message": f"Unknown time zone: {data['timezone']}"})
     return settings_store.update_spending_limits(data)
+
+
+@app.post("/api/spending/reconcile")
+async def reconcile_spending():
+    """Ask OpenRouter (read-only, free) what calls with an unknown outcome really cost, and compare the totals."""
+    return await spending.reconcile()
+
+
+# --- External assistants ------------------------------------------------------
+
+class AgentIn(Strict):
+    name: str = Field(..., min_length=1, max_length=60)
+    scopes: List[Literal["consult", "research", "knowledge"]] = Field(default_factory=list)
+    project_ids: List[str] = Field(default_factory=list, max_length=100)
+    per_request_usd: float = Field(default=0, ge=0, le=1_000)
+    daily_usd: float = Field(default=0, ge=0, le=1_000)
+    monthly_usd: float = Field(default=0, ge=0, le=10_000)
+
+
+class AgentPatch(Strict):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    scopes: Optional[List[Literal["consult", "research", "knowledge"]]] = None
+    project_ids: Optional[List[str]] = Field(default=None, max_length=100)
+    per_request_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    daily_usd: Optional[float] = Field(default=None, ge=0, le=1_000)
+    monthly_usd: Optional[float] = Field(default=None, ge=0, le=10_000)
+    enabled: Optional[bool] = None
+
+
+@app.get("/api/agents")
+async def list_agents():
+    """Assistants with access, their spending, and the latest activity. Tokens are never shown again."""
+    return {
+        "agents": [{**a, "spent": spending.agent_spend(a["id"])} for a in agents.list_agents()],
+        "scopes": agents.SCOPES, "activity": agents.activity(60), "limits": spending.limit_status(),
+    }
+
+
+@app.post("/api/agents")
+async def create_agent(body: AgentIn):
+    """Create an access token. The response is the only time the token is visible."""
+    for pid in body.project_ids:
+        _require_project(pid)
+    data = body.model_dump()
+    return agents.create(data.pop("name").strip(), data)
+
+
+@app.patch("/api/agents/{agent_id}")
+async def update_agent(agent_id: str, body: AgentPatch):
+    for pid in body.project_ids or []:
+        _require_project(pid)
+    saved = agents.update(agent_id, body.model_dump(exclude_none=True))
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Assistant not found")
+    return saved
+
+
+@app.delete("/api/agents/{agent_id}")
+async def delete_agent(agent_id: str):
+    if not agents.delete(agent_id):
+        raise HTTPException(status_code=404, detail="Assistant not found")
+    oauth.forget(agent_id)
+    return {"deleted": agent_id}
+
+
+@app.post("/mcp", include_in_schema=False)
+async def mcp_endpoint(request: Request):
+    return await mcp_server.handle(request)
+
+
+@app.api_route("/mcp", methods=["GET", "DELETE"], include_in_schema=False)
+async def mcp_other_methods():
+    return Response(status_code=405, headers={"Allow": "POST"})
+
+
+app.include_router(oauth.router)
+app.include_router(sources_api.router)
 
 
 # --- Built frontend (production) ------------------------------------------

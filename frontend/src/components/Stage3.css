@@ -135,3 +135,18 @@
   margin: 0;
   padding-left: 18px;
 }
+
+.further {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius);
+  background: var(--primary-soft);
+}
+
+.further h3 {
+  font-size: 16px;
+}

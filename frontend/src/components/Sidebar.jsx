@@ -56,7 +56,7 @@ export default function Sidebar({
                 {conv.title || 'New Conversation'}
               </div>
               <div className="conversation-meta">
-                {conv.message_count} messages
+                {conv.consultation && `${conv.consultation.agent_name} · `}{conv.message_count} messages
                 {conv.created_at && ` · ${new Date(conv.created_at + 'Z').toLocaleDateString()}`}
                 {scope === 'all' && conv.project_id && projectName[conv.project_id] && (
                   <span className="conversation-project"> · {projectName[conv.project_id]}</span>

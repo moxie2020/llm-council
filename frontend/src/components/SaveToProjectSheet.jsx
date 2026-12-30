@@ -8,6 +8,9 @@ const KIND_HELP = {
   recommendation: 'Advice from the model. Stays a recommendation until you record your own decision on it.',
   hypothesis: 'An idea to test. Not verified.',
   question: 'Something still to be answered.',
+  assumption: 'Something taken as true for now.',
+  conflict: 'Two things that do not fit together.',
+  risk: 'Something that could go wrong.',
 };
 
 /**

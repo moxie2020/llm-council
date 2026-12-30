@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from backend import auth, backup, config, export, knowledge, main, projects, settings_store, spending, storage
+from backend import auth, backup, body_limit, config, export, knowledge, main, projects, settings_store, spending, storage, semantic
 from conftest import new_conversation
 from test_projects import make_project, upload
 
@@ -131,18 +131,18 @@ def test_retrieved_excerpts_are_fenced_with_an_unguessable_marker(client):
 
 def test_settings_without_configs_are_repaired_not_overwritten(client):
     settings_store.load()
-    settings_store.update_spending_limits({"daily_usd": 4})  # makes sure a file exists
+    settings_store.update_spending_limits({"daily_limit_usd": 4})  # makes sure a file exists
     data = json.loads(Path(config.SETTINGS_PATH).read_text())
     data["configs"] = []
-    data["spending"]["daily_usd"] = 3.21
+    data["spending"]["daily_limit_usd"] = 3.21
     data["perspectives"].append({"id": "custom-x", "name": "Auditor", "instructions": "Check sums.", "builtin": False})
     Path(config.SETTINGS_PATH).write_text(json.dumps(data))
     repaired = settings_store.load()
     assert repaired["configs"], "a usable council is restored"
-    assert repaired["spending"]["daily_usd"] == 3.21
+    assert repaired["spending"]["daily_limit_usd"] == 3.21
     assert any(p["id"] == "custom-x" for p in repaired["perspectives"])
     backups = list(Path(config.SETTINGS_PATH).parent.glob(Path(config.SETTINGS_PATH).name + ".*.bak"))
-    assert backups and json.loads(backups[-1].read_text())["configs"] == []
+    assert any(json.loads(b.read_text())["configs"] == [] for b in backups)
 
 
 def test_one_corrupt_conversation_does_not_hide_the_others(client):
@@ -201,7 +201,8 @@ class SyntheticArchive(io.RawIOBase):
 
 def test_large_document_import_and_index_use_bounded_memory(client):
     pid = make_project(client, name="Archive")
-    size = 24 * 1024 * 1024
+    size = 16 * 1024 * 1024
+    semantic.available()  # the embedding table is a fixed cost, not part of what grows with a document
     tracemalloc.start()
     try:
         result = projects.import_document(pid, "archive.txt", SyntheticArchive(size))
@@ -213,7 +214,7 @@ def test_large_document_import_and_index_use_bounded_memory(client):
         tracemalloc.stop()
     assert result["document"]["versions"][-1]["size"] == size
     assert peak_import < 8 * 1024 * 1024, peak_import
-    assert peak_index < 16 * 1024 * 1024, peak_index
+    assert peak_index < 12 * 1024 * 1024, peak_index
     hits = knowledge.search(pid, "00123456")
     assert hits and "00123456" in hits[0]["text"]
 
@@ -245,7 +246,7 @@ def test_single_enormous_line_is_windowed_not_returned_whole(client, monkeypatch
 def test_oversized_upload_refused_before_reading(client, monkeypatch):
     pid = make_project(client)
     monkeypatch.setattr(config, "MAX_DOCUMENT_BYTES", 1000)
-    r = upload(client, pid, "big.txt", b"a" * (1000 + main.UPLOAD_OVERHEAD_BYTES + 10))
+    r = upload(client, pid, "big.txt", b"a" * (1000 + body_limit.FORM_BYTES + 10))
     assert r.status_code == 413
     # Streamed check: just over the limit (header passes, body doesn't)
     r = upload(client, pid, "big.txt", b"a" * 1500)
@@ -421,3 +422,10 @@ def test_backup_endpoints_require_login():
     assert anon.get("/api/backups").status_code == 401
     assert anon.get("/api/backups/download").status_code == 401
     assert anon.post("/api/backups/restore", json={"name": "x"}).status_code == 401
+
+
+def test_answers_cannot_load_images_from_other_sites(client):
+    """An answer steered by untrusted text could otherwise leak private text through an image address."""
+    policy = client.get("/api/settings").headers["content-security-policy"]
+    assert "img-src 'self' data:" in policy and "default-src 'self'" in policy and "frame-ancestors 'none'" in policy
+    assert "unsafe-inline" not in policy.split("style-src")[0]

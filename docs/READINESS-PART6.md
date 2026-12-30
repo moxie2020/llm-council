@@ -1,5 +1,8 @@
 # Predeployment audit and readiness report (Part 6)
 
+> **Superseded in part.** This is the Part 6 record. Later work added semantic search, web research, external assistants
+> and new models; see [PROGRESS.md](PROGRESS.md) and [DEPLOY.md](../DEPLOY.md).
+
 Date: 2026-12-17. Branch `claude/jolly-turing-60rnln`, draft PR #1. Scope: everything built in Parts 1–5, plus the Part 6 changes.
 
 ## How this audit was done

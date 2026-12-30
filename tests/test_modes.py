@@ -1,11 +1,14 @@
 """Operating modes, perspectives, structured chairman, dissent record and extended rounds."""
 
+import asyncio
 import json
 
-from backend import council, settings_store, spending
+import pytest
+
+from backend import council, main, settings_store, spending, voting
 from backend.config import TITLE_MODEL
 
-from conftest import PREFERRED, events_of, new_conversation, new_key, set_limits
+from conftest import PREFERRED, ballot, events_of, new_conversation, new_key, set_limits
 
 CHAIR = PREFERRED[0]
 SECTIONS = [title for title, _ in council.CHAIRMAN_SECTIONS]
@@ -19,7 +22,7 @@ def kind_of(body):
         return "title"
     if text.startswith("You are the Chairman"):
         return "round_synthesis" if "DELIBERATION ROUNDS" in text else "stage3"
-    if text.startswith("You are evaluating"):
+    if text.startswith("You are an independent reviewer"):
         return "stage2"
     if "REBUTTAL round" in text:
         return "rebuttal"
@@ -39,7 +42,7 @@ def structured_chair(provider, chair_text=FULL_SYNTHESIS):
         if k in ("stage3", "round_synthesis"):
             return chair_text
         if k == "stage2":
-            return "Evaluation.\n\nFINAL RANKING:\n1. Response A\n2. Response B\n3. Response C"
+            return ballot(body["messages"][-1]["content"])
         if k == "reconsideration":
             return "POSITION: CHANGED\nResponse B's cost argument persuaded me."
         if k == "rebuttal":
@@ -134,9 +137,11 @@ def test_comparison_mode_has_no_peer_review_or_synthesis(client, provider):
 
 def test_modes_are_estimated_in_increasing_cost(client):
     conv = new_conversation(client)
-    totals = {m: estimate(client, conv, m)["estimate"]["total_usd"] for m in ("single", "comparison", "council")}
-    assert totals["single"] < totals["comparison"] < totals["council"]
-    assert estimate(client, conv, "extended")["estimate"]["total_usd"] == totals["council"]
+    for figure in ("typical_usd", "room_usd"):
+        cost = {m: estimate(client, conv, m)["estimate"][figure] for m in ("single", "comparison", "council", "extended")}
+        assert cost["single"] < cost["comparison"] < cost["council"] == cost["extended"]
+    needed = {m: estimate(client, conv, m)["estimate"]["required_usd"] for m in ("single", "comparison", "council")}
+    assert needed["single"] < needed["comparison"] <= needed["council"]
 
 
 def test_stage1_answers_are_independent(client, provider):
@@ -182,32 +187,31 @@ def test_missing_chairman_sections_are_flagged_not_retried(client, provider):
 def test_original_answers_and_evaluations_are_persisted_with_dissent_record(client, provider):
     def respond(body):
         if kind_of(body) == "stage2":
-            # Evaluators disagree on the best answer
-            first = "Response C" if body["model"] == PREFERRED[2] else "Response A"
-            others = [l for l in ("Response A", "Response B", "Response C") if l != first]
-            return f"Eval.\n\nFINAL RANKING:\n1. {first}\n2. {others[0]}\n3. {others[1]}"
+            # The first model puts the third's answer first, the second puts it last, the third prefers the second's
+            order = {PREFERRED[0]: [2, 1], PREFERRED[1]: [0, 2], PREFERRED[2]: [1, 0]}[body["model"]]
+            return ballot(body["messages"][-1]["content"], lambda text: next(i for i, n in enumerate(order) if PREFERRED[n] in text))
         return None
     provider.responder = respond
     conv = new_conversation(client)
     events_of(send(client, conv, "council"))
     msg = assistant(client, conv)
     assert [r["response"] for r in msg["stage1"]] == [f"answer from {m}" for m in PREFERRED]
-    assert len(msg["stage2"]) == 3 and all("FINAL RANKING" in r["ranking"] for r in msg["stage2"])
+    assert len(msg["stage2"]) == 3 and all("FINAL RANKING" in r["ranking"] and r["status"] == "valid" for r in msg["stage2"])
     dissent = msg["metadata"]["dissent"]
     assert dissent["top_choice_split"] is True and dissent["unanimous_top"] is None
-    c = next(r for r in dissent["responses"] if r["label"] == "Response C")
-    assert c["first_place_votes"] == 1 and c["model"] == PREFERRED[2]
-    assert msg["metadata"]["label_to_model"]["Response A"] == PREFERRED[0]
+    c = next(r for r in dissent["responses"] if r["model"] == PREFERRED[2])
+    assert (c["first_place_votes"], c["last_place_votes"], c["eligible_ballots"]) == (1, 1, 2)
+    assert msg["metadata"]["label_to_model"][c["label"]] == PREFERRED[2]
 
 
 def test_dissent_record_reports_unanimity():
-    s1 = [{"model": m, "response": "x"} for m in PREFERRED]
-    s2 = [{"model": m, "ranking": "FINAL RANKING:\n1. Response B\n2. Response A\n3. Response C"} for m in PREFERRED]
-    labels = {f"Response {chr(65 + i)}": m for i, m in enumerate(PREFERRED)}
-    record = council.dissent_record(s1, s2, labels)
+    s1 = [{"model": m, "response": "x", "label": f"Response {c}"} for m, c in zip(PREFERRED, "ABC")]
+    tiers = {"A": [["Response B"], ["Response C"]], "B": [["Response A"], ["Response C"]], "C": [["Response B"], ["Response A"]]}
+    s2 = [{"model": m, "status": "valid", "tiers": tiers[c]} for m, c in zip(PREFERRED, "ABC")]
+    record = voting.dissent_record(s1, voting.tally(s1, s2, PREFERRED))
     assert record["unanimous_top"] == "Response B" and not record["top_choice_split"]
     c = next(r for r in record["responses"] if r["label"] == "Response C")
-    assert c["last_place_votes"] == 3 and c["average_rank"] == 3.0
+    assert c["last_place_votes"] == 2 and c["average_rank"] == 2.0
 
 
 # --- Perspectives -----------------------------------------------------------
@@ -225,6 +229,8 @@ def test_default_perspectives_are_seeded(client):
     assert names == [
         "Corporate strategist", "Financial analyst", "Technical architect", "Legal and regulatory analyst",
         "Customer advocate", "Driver advocate", "Devil's advocate", "Security and abuse auditor",
+        "Chief of staff", "Vision and innovation advocate", "Business advocate", "Research analyst",
+        "Principal software architect", "Operations specialist", "Security and privacy advisor",
     ]
 
 
@@ -266,7 +272,7 @@ def test_perspectives_shape_answers_but_not_evaluations(client, provider):
     for body in by_kind(provider, "stage2"):
         assert [m["role"] for m in body["messages"]] == ["user"]
         text = body["messages"][0]["content"]
-        assert "Response B (perspective: Devil's advocate)" in text
+        assert "Devil's advocate" not in text  # a role would reveal the author
         assert PREFERRED[1] not in text  # still anonymous
 
     msg = assistant(client, conv)
@@ -332,7 +338,7 @@ def test_rounds_always_need_their_own_approval(client, provider):
 
     r = run_round(client, conv)
     assert r.status_code == 409 and r.json()["detail"]["code"] == "confirmation_required"
-    r = run_round(client, conv, approve=est["estimate"]["total_usd"] / 2)
+    r = run_round(client, conv, approve=est["estimate"]["required_usd"] / 2)
     assert r.status_code == 409
     assert len(provider.requests) == sent  # nothing was sent
     assert len(conversation(client, conv)["costs"]) == 1
@@ -350,7 +356,8 @@ def test_rebuttal_round_preserves_originals_and_is_recorded(client, provider):
     rebuttals = by_kind(provider, "rebuttal")
     assert sorted(r["model"] for r in rebuttals) == sorted(PREFERRED)
     own = next(r for r in rebuttals if r["model"] == PREFERRED[1])["messages"][-1]["content"]
-    assert "yours is Response B" in own and "(YOUR ORIGINAL ANSWER)" in own
+    mine = next(a["label"] for a in assistant(client, conv)["stage1"] if a["model"] == PREFERRED[1])
+    assert f"yours is {mine}" in own and "(YOUR ORIGINAL ANSWER)" in own
     assert PREFERRED[0] not in own  # evaluations stay anonymous to members
     assert len(by_kind(provider, "round_synthesis")) == 1
 
@@ -365,7 +372,9 @@ def test_rebuttal_round_preserves_originals_and_is_recorded(client, provider):
     round_run = next(r for r in runs if r["kind"] == "rebuttal")
     assert round_run["status"] == "completed"
     assert {c["stage"] for c in round_run["calls"]} == {"rebuttal", "round_synthesis"}
-    assert sum(c["bound_usd"] for c in round_run["calls"]) <= round_run["reserved_usd"] + 1e-9
+    assert round_run["reserved_usd"] <= est["total_usd"] and round_run["totals"]["total"] <= round_run["reserved_usd"]
+    first = conversation(client, conv)["costs"][0]
+    assert round_run["assignment_id"] == first["assignment_id"]  # a round belongs to the assignment of its question
     stage_totals = {s["stage"] for s in client.get("/api/spending").json()["by_stage"]}
     assert {"rebuttal", "round_synthesis"} <= stage_totals
 
@@ -389,7 +398,7 @@ def test_round_estimate_grows_with_earlier_rounds(client, provider):
     first = round_estimate(client, conv).json()["estimate"]
     events_of(run_round(client, conv, approve=first["total_usd"]))
     second = round_estimate(client, conv).json()["estimate"]
-    assert second["total_usd"] > first["total_usd"]
+    assert second["required_usd"] > first["required_usd"]
 
 
 def test_rounds_are_limited_and_only_for_extended_mode(client, provider):
@@ -410,7 +419,7 @@ def test_round_respects_spending_limits(client, provider):
     conv = extended_conversation(client, provider)
     spent = client.get("/api/spending").json()["periods"]["day"]["total"]
     est = round_estimate(client, conv).json()["estimate"]
-    set_limits(client, daily_limit_usd=spent + est["total_usd"] / 2)
+    set_limits(client, daily_limit_usd=spent + est["required_usd"] / 2)
     assert round_estimate(client, conv).json()["blocked"]["code"] == "daily_limit"
     sent = len(provider.requests)
     r = run_round(client, conv, approve=est["total_usd"])
@@ -457,7 +466,7 @@ def test_round_without_catalog_is_blocked(client, provider):
 
 def test_round_output_cap_is_sent_and_configurable(client, provider):
     conv = extended_conversation(client, provider)
-    set_limits(client, round_max_tokens=1000)
+    set_limits(client, round_max_tokens=1000, flexible_output=False)
     est = round_estimate(client, conv).json()["estimate"]
     events_of(run_round(client, conv, approve=est["total_usd"]))
     assert {r["max_tokens"] for r in by_kind(provider, "rebuttal")} == {1000}
@@ -469,3 +478,58 @@ def test_missing_section_check():
     assert council.missing_sections("") == SECTIONS
     assert council.missing_sections("### executive recommendation:\nx") == SECTIONS[1:]
     assert spending.STAGES.index("rebuttal") < spending.STAGES.index("title")
+
+
+# ---- Recommending more investigation ------------------------------------------------
+
+MORE = """FURTHER INVESTIGATION
+QUESTION: What do airports in Texas charge per pickup, and from when?
+VALUE: It settles whether the margin holds; above $6 the recommendation flips.
+SOURCES: web
+RESOURCES: balanced"""
+
+
+@pytest.mark.parametrize("text,expected", [
+    (f"Wait for the figures.\n\n{MORE}", ("balanced", True, False)),
+    (f"Wait.\n\n**{MORE.replace(chr(10), chr(10) + '**', 1)}".replace("QUESTION:", "QUESTION:**").replace("SOURCES: web", "SOURCES: both"), ("balanced", True, True)),
+    ("Wait.\n\n## " + MORE.replace("RESOURCES: balanced", "RESOURCES: whatever it takes"), (None, True, False)),
+])
+def test_recommendation_to_investigate_further_is_read(text, expected):
+    found = council.parse_further(text)
+    assert (found["resources"], found["web"], found["project"]) == expected
+    assert found["question"].startswith("What do airports in Texas charge") and "margin" in found["value"]
+    assert text[:found["start"]].strip().startswith("Wait") and "FURTHER" not in text[:found["start"]]
+
+
+@pytest.mark.parametrize("text", ["Good enough to decide.", "Further investigation is not needed.", "FURTHER INVESTIGATION\nQUESTION: none"])
+def test_no_recommendation_is_made_up(text):
+    assert council.parse_further(text) is None
+
+
+def test_further_investigation_is_only_offered_and_belongs_to_the_same_assignment(client, provider):
+    provider.responder = lambda body: f"{FULL_SYNTHESIS}\n\n{MORE}" if body["messages"][-1]["content"].startswith("You are the Chairman") else None
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+    stage3 = assistant(client, conv)["stage3"]
+    assert stage3["further"]["question"].startswith("What do airports") and stage3["missing_sections"] == []
+    assert len(conversation(client, conv)["costs"]) == 1  # it runs only if the owner sends it
+    first = conversation(client, conv)["costs"][0]["run_id"]
+    events_of(client.post(f"/api/conversations/{conv}/message/stream", json={
+        "content": stage3["further"]["question"], "mode": "council", "web": True, "resources": stage3["further"]["resources"],
+        "continues": first, "idempotency_key": new_key(), "approved_max_usd": 5}))
+    assert [r["assignment_id"] for r in conversation(client, conv)["costs"]] == [first, first]
+
+
+def test_long_silent_steps_keep_the_connection_open(monkeypatch):
+    monkeypatch.setattr(main, "KEEP_ALIVE_SECONDS", 0.01)
+
+    async def read():
+        queue = asyncio.Queue()
+        body = main._sse(queue).body_iterator
+        silent = await body.__anext__()
+        for event in ({"type": "complete"}, None):
+            await queue.put(event)
+        return silent, [chunk async for chunk in body]
+    silent, rest = asyncio.run(asyncio.wait_for(read(), 5))
+    assert silent.startswith(":")  # a comment, which readers of the stream ignore
+    assert rest[-1] == 'data: {"type": "complete"}\n\n'

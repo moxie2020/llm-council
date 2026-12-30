@@ -2,10 +2,14 @@ import Collapsible from './Collapsible';
 import Stage1 from './Stage1';
 import Stage3 from './Stage3';
 import CostSummary from './CostSummary';
-import { ROUND_LABELS } from './money';
+import { ROUND_LABELS, ROUND_HELP, shortModel } from './money';
 
-const short = (model) => model?.split('/')[1] || model;
+const short = shortModel;
 const MAX_ROUNDS = 4;
+const ROUNDS = {
+  extended: ['rebuttal', 'cross_examination', 'reconsideration', 'minority'],
+  brainstorm: ['develop'],
+};
 
 /**
  * How the peer evaluations were spread. Computed by the server from the raw
@@ -16,7 +20,7 @@ export function DissentRecord({ dissent, defaultOpen = false }) {
   const summary = dissent.top_choice_split
     ? 'Evaluators disagreed on the best answer'
     : dissent.unanimous_top
-      ? `All evaluators ranked ${dissent.unanimous_top} first`
+      ? `Everyone who could vote on ${dissent.unanimous_top} ranked it first`
       : `${dissent.evaluations} evaluation${dissent.evaluations === 1 ? '' : 's'}`;
   return (
     <Collapsible className="dissent" title="Dissent record" subtitle={summary} defaultOpen={defaultOpen}>
@@ -52,12 +56,14 @@ function positionSummary(round) {
 }
 
 /** Extended council: stored rounds, a round in progress, and the actions to request another. */
-export function Rounds({ message, costs, onRequestRound, busy, error, canRequest, onSave }) {
+export function Rounds({ message, mode, costs, onRequestRound, busy, error, canRequest, onSave }) {
   const rounds = message.rounds || [];
   const pending = message.pendingRound;
   const costOf = (runId) => (costs || []).find((c) => c.run_id === runId) || null;
   const remaining = MAX_ROUNDS - rounds.length;
-  const lastKind = rounds.at(-1)?.kind;
+  const kinds = ROUNDS[mode] || [];
+  // Suggest the first kind that hasn't been used yet
+  const next = kinds.find((k) => !rounds.some((x) => x.kind === k)) || kinds[0];
 
   return (
     <div className="rounds">
@@ -65,6 +71,7 @@ export function Rounds({ message, costs, onRequestRound, busy, error, canRequest
         <section key={round.run_id || round.number} className="round">
           <div className="round-heading">
             Round {round.number}: {ROUND_LABELS[round.kind]}
+            {round.minority && <span className="round-sub"> · {round.minority}</span>}
             {positionSummary(round) && <span className="round-sub"> · {positionSummary(round)}</span>}
           </div>
           {round.failed_models?.length > 0 && (
@@ -106,28 +113,21 @@ export function Rounds({ message, costs, onRequestRound, busy, error, canRequest
         <div className="round-actions card">
           <div className="round-actions-title">Continue deliberating</div>
           <p className="settings-muted">
-            Each round asks every member to respond to the evaluations and earlier rounds, then the chairman updates
-            the synthesis. You approve each round’s cost separately. {remaining > 0
+            Every member responds, then the chairman updates the synthesis. You approve each round’s cost separately.{' '}
+            {remaining > 0
               ? `${remaining} round${remaining === 1 ? '' : 's'} left.`
               : 'The maximum number of rounds has been reached.'}
           </p>
           {error && <div className="notice notice-error" role="alert">{error}</div>}
           {remaining > 0 && (
-            <div className="button-row">
-              <button
-                className={`btn ${lastKind === 'rebuttal' ? '' : 'btn-primary'}`}
-                onClick={() => onRequestRound('rebuttal')}
-                disabled={busy}
-              >
-                Rebuttal round
-              </button>
-              <button
-                className={`btn ${lastKind === 'rebuttal' ? 'btn-primary' : ''}`}
-                onClick={() => onRequestRound('reconsideration')}
-                disabled={busy}
-              >
-                Reconsideration round
-              </button>
+            <div className="round-options">
+              {kinds.map((kind) => (
+                <button key={kind} className={`btn round-option ${kind === next ? 'btn-primary' : ''}`}
+                  onClick={() => onRequestRound(kind)} disabled={busy}>
+                  <strong>{ROUND_LABELS[kind]}</strong>
+                  <span>{ROUND_HELP[kind]}</span>
+                </button>
+              ))}
             </div>
           )}
         </div>

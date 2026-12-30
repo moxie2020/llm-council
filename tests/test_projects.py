@@ -85,7 +85,8 @@ def test_document_stored_verbatim_with_versions(client):
 
 def test_invalid_uploads_are_refused(client, monkeypatch):
     pid = make_project(client)
-    assert upload(client, pid, "deck.pdf", b"%PDF-1.7").status_code == 422
+    assert upload(client, pid, "deck.pdf", b"plain text").status_code == 422  # the content must match the type
+    assert upload(client, pid, "tool.exe", b"MZ").status_code == 422
     assert upload(client, pid, "data.json", b"{not json").status_code == 422
     assert upload(client, pid, "latin.txt", "café".encode("latin-1")).status_code == 422
     assert upload(client, pid, "empty.md", b"").status_code == 422
@@ -221,7 +222,7 @@ def test_projects_are_isolated(client, provider):
     a, b = make_project(client, "A"), make_project(client, "B")
     upload(client, a, "secret.md", b"# Plan\n\nThe Zanzibar acquisition closes in May.\n")
     assert client.get(f"/api/projects/{b}/search", params={"q": "Zanzibar"}).json() == []
-    _run_in_project(client, provider, b, "What about Zanzibar?")
+    _run_in_project(client, provider, b, "What do our notes say about Zanzibar?")
     for body in provider.chat_requests():
         assert "Zanzibar acquisition" not in json.dumps(body)
 
@@ -245,7 +246,7 @@ def test_project_context_is_sent_labelled_and_recorded(client, provider):
     # Same question outside any project costs less: the context is in the estimate
     plain = client.post("/api/conversations", json={}).json()["id"]
     est_plain = client.post(f"/api/conversations/{plain}/estimate", json={"content": "How should the night routing pilot run?"}).json()
-    assert est["estimate"]["total_usd"] > est_plain["estimate"]["total_usd"]
+    assert est["estimate"]["required_usd"] > est_plain["estimate"]["required_usd"]
     title_items = [i for i in est["estimate"]["items"] if i["stage"] == "title"]
     plain_title = [i for i in est_plain["estimate"]["items"] if i["stage"] == "title"]
     assert title_items[0]["input_tokens"] == plain_title[0]["input_tokens"]

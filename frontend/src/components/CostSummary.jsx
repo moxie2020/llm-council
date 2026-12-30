@@ -11,7 +11,7 @@ const STATUS_TEXT = {
 };
 
 /** Breakdown of what one council run cost, shown under its answer. */
-export default function CostSummary({ cost }) {
+export default function CostSummary({ cost, label = 'Cost' }) {
   const [open, setOpen] = useState(false);
   if (!cost) return null;
   const t = cost.totals;
@@ -21,10 +21,10 @@ export default function CostSummary({ cost }) {
     <div className="cost-summary">
       <button className="cost-summary-header" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <span className="cost-summary-main">
-          <span className="cost-summary-amount">Cost {formatUsd(t.total, { precise: t.total < 1 })}</span>
+          <span className="cost-summary-amount">{label} {formatUsd(t.total, { precise: t.total < 1 })}</span>
           <span className="cost-row-sub">
             {parts.length ? parts.map((k) => `${CATEGORY_LABELS[k].toLowerCase()} ${formatUsd(t[k])}`).join(' · ') : 'nothing charged'}
-            {' · '}reserved up to {formatUsd(cost.reserved_usd)}
+            {' · '}approved up to {formatUsd(cost.reserved_usd)}
           </span>
         </span>
         {cost.status !== 'completed' && <span className="badge badge-warn">{STATUS_TEXT[cost.status] || cost.status}</span>}
@@ -60,6 +60,8 @@ export default function CostSummary({ cost }) {
                     {STAGE_LABELS[c.stage] || c.stage}
                     {c.prompt_tokens != null && ` · ${c.prompt_tokens} in / ${c.completion_tokens} out`}
                     {c.reasoning_tokens ? ` (${c.reasoning_tokens} reasoning)` : ''}
+                    {c.cached_tokens ? ` · ${c.cached_tokens} re-read at a lower price` : ''}
+                    {c.searches ? ` · ${c.searches} search${c.searches === 1 ? '' : 'es'}` : ''}
                     {c.error ? ` · ${c.error}` : ''}
                   </span>
                 </span>

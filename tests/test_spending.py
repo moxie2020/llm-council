@@ -6,7 +6,7 @@ import threading
 import httpx
 import pytest
 
-from backend import main, openrouter, spending, settings_store
+from backend import main, openrouter, planning, runs, spending, settings_store
 from backend.config import TITLE_MODEL
 from backend.run_context import current_run
 
@@ -59,9 +59,13 @@ def test_estimate_covers_every_stage_model_and_title(client, provider):
     assert ("openai/gpt-6.3-astra", "stage3") in stages
     assert (TITLE_MODEL, "title") in stages
     assert est["title_enabled"] is True
-    assert abs(sum(i["max_cost_usd"] for i in est["items"]) - est["total_usd"]) < 1e-5
-    assert abs(sum(m["max_cost_usd"] for m in est["by_model"]) - est["total_usd"]) < 1e-5
-    assert data["requires_confirmation"] is False  # below the $1 default
+    # Every step can pay its own worst case, and the usual cost is far below the maximum
+    for stage in ("stage1", "stage2", "stage3"):
+        assert sum(i["max_cost_usd"] for i in est["items"] if i["stage"] == stage) <= est["required_usd"]
+    assert 0 < est["typical_usd"] < est["required_usd"] <= est["total_usd"]
+    assert sum(m["typical_usd"] for m in est["by_model"]) == pytest.approx(est["typical_usd"], abs=1e-5)
+    # Spare money for longer answers is only planned up to the amount that needs no confirmation
+    assert est["total_usd"] <= 1.0 and data["requires_confirmation"] is False
     assert data["blocked"] is None
     assert data["balance"]["available"] is True
     assert data["balance"]["credits_remaining_usd"] == 12.5
@@ -70,16 +74,16 @@ def test_estimate_covers_every_stage_model_and_title(client, provider):
 
 def test_reasoning_raises_the_estimate(client):
     conv_id = new_conversation(client)
-    base = estimate(client, conv_id)["estimate"]["total_usd"]
+    base = estimate(client, conv_id)["estimate"]
     config = client.get("/api/settings").json()["configs"][0]
     client.put(f"/api/configs/{config['id']}", json={
         "name": config["name"], "council_models": config["council_models"],
-        "chairman_model": config["chairman_model"], "reasoning": {"anthropic/claude-opus-5.5": "medium"},
+        "chairman_model": config["chairman_model"], "reasoning": {"anthropic/claude-opus-5.6": "medium"},
     })
     with_reasoning = estimate(client, conv_id)["estimate"]
-    assert with_reasoning["total_usd"] > base
+    assert with_reasoning["required_usd"] > base["required_usd"] and with_reasoning["typical_usd"] > base["typical_usd"]
     opus_s1 = next(i for i in with_reasoning["items"]
-                   if i["model"] == "anthropic/claude-opus-5.5" and i["stage"] == "stage1")
+                   if i["model"] == "anthropic/claude-opus-5.6" and i["stage"] == "stage1")
     assert opus_s1["max_output_tokens"] == 4096 + 8192
 
 
@@ -93,8 +97,8 @@ def test_estimate_is_an_upper_bound_of_counted_cost(client, provider):
 
 
 def test_variable_priced_model_blocks_paid_requests(client, provider):
-    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "google/gemini-4-argon"]
-                + [catalog_entry("google/gemini-4-argon", completion="-1")])
+    set_catalog([e for e in DEFAULT_CATALOG if e["id"] != "google/gemini-4-neon"]
+                + [catalog_entry("google/gemini-4-neon", completion="-1")])
     conv_id = new_conversation(client)
     assert estimate(client, conv_id)["blocked"]["code"] == "no_cost_bound"
     r = submit(client, conv_id)
@@ -159,8 +163,13 @@ def test_always_confirm(client, provider):
 
 def test_per_request_limit(client, provider):
     conv_id = new_conversation(client)
-    total = estimate(client, conv_id)["estimate"]["total_usd"]
-    set_limits(client, per_request_limit_usd=round(total / 2, 4))
+    needed = estimate(client, conv_id)["estimate"]["required_usd"]
+    # Between what is needed and what could be used, the run simply gets the limit
+    set_limits(client, per_request_limit_usd=round(needed + 0.05, 2))
+    data = estimate(client, conv_id)
+    assert data["blocked"] is None and data["estimate"]["total_usd"] == pytest.approx(round(needed + 0.05, 2))
+    assert data["resources"]["limited_by"] == "The limit for one assignment"
+    set_limits(client, per_request_limit_usd=round(needed / 2, 4))
     assert estimate(client, conv_id)["blocked"]["code"] == "per_request_limit"
     r = submit(client, conv_id, approve=100)
     assert r.status_code == 402 and r.json()["detail"]["code"] == "per_request_limit"
@@ -175,7 +184,7 @@ def test_daily_limit_counts_recorded_spending(client, provider):
 
     second = new_conversation(client)
     data = estimate(client, second)
-    total = data["estimate"]["total_usd"]
+    total = data["estimate"]["required_usd"]
     assert data["limits"]["day_spent_usd"] == pytest.approx(spent)
 
     # Just too little room: blocked, nothing sent
@@ -193,8 +202,7 @@ def test_daily_limit_counts_recorded_spending(client, provider):
 
 def test_monthly_limit(client, provider):
     conv_id = new_conversation(client)
-    total = estimate(client, conv_id)["estimate"]["total_usd"]
-    set_limits(client, monthly_limit_usd=round(total / 2, 4))
+    set_limits(client, monthly_limit_usd=round(estimate(client, conv_id)["estimate"]["required_usd"] / 2, 4))
     r = submit(client, conv_id)
     assert r.status_code == 402 and r.json()["detail"]["code"] == "monthly_limit"
 
@@ -203,24 +211,36 @@ def test_limits_validation_and_persistence(client):
     assert client.put("/api/spending/limits", json={"daily_limit_usd": -1}).status_code == 422
     assert client.put("/api/spending/limits", json={"timezone": "Mars/Base"}).status_code == 422
     assert client.put("/api/spending/limits", json={"stage1_max_tokens": 10}).status_code == 422
+    assert client.put("/api/spending/limits", json={"per_request_usd": 1}).status_code == 422  # not a limit: refused, not ignored
+    assert client.put("/api/spending/limits", json={"resource_economy_usd": 9}).status_code == 422  # more than the profile above it
     set_limits(client, daily_limit_usd=3, timezone="America/Chicago", stage1_max_tokens=2000)
     limits = settings_store.get_spending_limits()
     assert limits["daily_limit_usd"] == 3 and limits["timezone"] == "America/Chicago"
     assert limits["monthly_limit_usd"] == 25.0  # untouched
 
 
-def test_output_cap_setting_is_sent(client, provider):
-    set_limits(client, stage1_max_tokens=1000, stage2_max_tokens=500, stage3_max_tokens=700, title_max_tokens=20)
+def test_output_limits_are_sent_and_may_flex_only_within_the_approved_money(client, provider):
+    caps = {"stage1_max_tokens": 1000, "stage2_max_tokens": 500, "stage3_max_tokens": 700, "title_max_tokens": 20}
+    set_limits(client, **caps, flexible_output=False)
     events_of(submit(client, new_conversation(client)))
-    caps = sorted({r["max_tokens"] for r in provider.requests})
-    assert caps == [20, 500, 700, 1000]
+    assert sorted({r["max_tokens"] for r in provider.requests}) == [20, 500, 700, 1000]
+
+    # Otherwise spare money makes room for longer answers, so none is cut off at the planned length
+    provider.requests.clear()
+    set_limits(client, flexible_output=True)
+    conv_id = new_conversation(client)
+    events_of(submit(client, conv_id))
+    assert all(r["max_tokens"] > 1000 for r in provider.requests if r["model"] != TITLE_MODEL)
+    run = run_of(client, conv_id)
+    for stage in ("stage1", "stage2", "stage3"):
+        assert sum(c["bound_usd"] for c in run["calls"] if c["stage"] == stage) <= run["reserved_usd"] + 1e-9
 
 
 # ---- Recording actual costs ------------------------------------------------------
 
 def test_provider_reported_costs_recorded_by_model_stage_and_conversation(client, provider):
-    provider.costs = {"openai/gpt-6.3-astra": 0.01, "anthropic/claude-opus-5.5": 0.02,
-                      "google/gemini-4-argon": 0.005, TITLE_MODEL: 0.0001}
+    provider.costs = {"openai/gpt-6.3-astra": 0.01, "anthropic/claude-opus-5.6": 0.02,
+                      "google/gemini-4-neon": 0.005, TITLE_MODEL: 0.0001}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     cost_event = next(e for e in events if e["type"] == "cost")
@@ -258,37 +278,37 @@ def test_cost_computed_from_tokens_is_marked_estimated(client, provider):
 
 
 def test_missing_usage_is_counted_at_upper_bound(client, provider):
-    provider.behaviour["google/gemini-4-argon"] = "no_usage"
+    provider.behaviour["google/gemini-4-neon"] = "no_usage"
     conv_id = new_conversation(client)
     events_of(submit(client, conv_id))
     run = run_of(client, conv_id)
-    gem = [c for c in run["calls"] if c["model"] == "google/gemini-4-argon"]
+    gem = [c for c in run["calls"] if c["model"] == "google/gemini-4-neon"]
     assert all(c["category"] == "unconfirmed" and c["amount_usd"] == c["bound_usd"] for c in gem)
 
 
 # ---- Failures -----------------------------------------------------------------
 
 def test_failures_are_not_retried_and_are_counted_conservatively(client, provider):
-    provider.behaviour = {"anthropic/claude-opus-5.5": "http500", "google/gemini-4-argon": "timeout"}
+    provider.behaviour = {"anthropic/claude-opus-5.6": "http500", "google/gemini-4-neon": "timeout"}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     # Exactly one attempt per stage (original methodology asks every member
     # to rank in stage 2); nothing is retried
-    for model in ("anthropic/claude-opus-5.5", "google/gemini-4-argon"):
+    for model in ("anthropic/claude-opus-5.6", "google/gemini-4-neon"):
         reqs = provider.chat_requests(model)
-        stage2 = [r for r in reqs if "FINAL RANKING" in r["messages"][-1]["content"]]
+        stage2 = [r for r in reqs if r["messages"][-1]["content"].startswith("You are an independent reviewer")]
         assert len(reqs) == 2 and len(stage2) == 1
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
-    assert set(stage1["failed_models"]) == {"anthropic/claude-opus-5.5", "google/gemini-4-argon"}
+    assert set(stage1["failed_models"]) == {"anthropic/claude-opus-5.6", "google/gemini-4-neon"}
     run = run_of(client, conv_id)
     unknown = [c for c in run["calls"] if c["status"] == "unknown"]
-    assert {c["model"] for c in unknown} == {"anthropic/claude-opus-5.5", "google/gemini-4-argon"}
+    assert {c["model"] for c in unknown} == {"anthropic/claude-opus-5.6", "google/gemini-4-neon"}
     assert all(c["amount_usd"] == c["bound_usd"] > 0 for c in unknown)
     assert run["totals"]["unconfirmed"] == pytest.approx(sum(c["bound_usd"] for c in unknown))
 
 
 def test_rejected_request_counts_zero(client, provider):
-    provider.behaviour = {"anthropic/claude-opus-5.5": "http400"}
+    provider.behaviour = {"anthropic/claude-opus-5.6": "http400"}
     conv_id = new_conversation(client)
     events_of(submit(client, conv_id))
     run = run_of(client, conv_id)
@@ -301,17 +321,17 @@ def test_all_members_fail_skips_paid_stages_2_and_3(client, provider):
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     stages = {r["model"] for r in provider.requests if "Title:" not in r["messages"][-1]["content"]}
-    assert len([r for r in provider.requests if "FINAL RANKING" in r["messages"][-1]["content"]]) == 0
+    assert len([r for r in provider.requests if r["messages"][-1]["content"].startswith("You are an independent reviewer")]) == 0
     assert stages == set(PREFERRED)
     assert next(e for e in events if e["type"] == "stage3_complete")["data"]["model"] == "error"
 
 
 def test_error_body_with_http_200_is_handled(client, provider):
-    provider.behaviour = {"google/gemini-4-argon": "error200"}
+    provider.behaviour = {"google/gemini-4-neon": "error200"}
     conv_id = new_conversation(client)
     events = events_of(submit(client, conv_id))
     stage1 = next(e for e in events if e["type"] == "stage1_complete")
-    assert "google/gemini-4-argon" in stage1["failed_models"]
+    assert "google/gemini-4-neon" in stage1["failed_models"]
 
 
 def test_untracked_paid_call_is_refused(provider):
@@ -330,7 +350,7 @@ def test_call_exceeding_reservation_is_skipped(client, provider):
     finally:
         current_run.reset(token)
     assert result is None and provider.requests == []
-    assert tracker.refused and "reservation" in tracker.refused[0]["reason"]
+    assert tracker.refused and "more than the $0.0001 left" in tracker.refused[0]["reason"]
 
 
 # ---- Interruption --------------------------------------------------------------
@@ -358,10 +378,10 @@ def test_restart_marks_interrupted_runs_and_keeps_charges(client, provider):
 def test_cancelled_run_records_in_flight_calls(client, provider):
     provider.behaviour = {m: "hang" for m in PREFERRED}
     conv_id = new_conversation(client)
-    request = main.SendMessageRequest(content="hi", idempotency_key=new_key())
+    request = planning.SendMessageRequest(content="hi", idempotency_key=new_key())
 
     async def scenario():
-        started = await main._start_run(conv_id, request)
+        started = await runs.start_run(conv_id, request)
         while len(provider.chat_requests()) < 3:
             await asyncio.sleep(0.01)
         started["task"].cancel()
@@ -399,8 +419,9 @@ async def _login(ac):
 def test_concurrent_submissions_cannot_exceed_daily_limit(client, provider):
     provider.delay = 0.05
     probe = new_conversation(client)
-    total = estimate(client, probe)["estimate"]["total_usd"]
-    set_limits(client, daily_limit_usd=round(total * 1.5, 4))  # room for exactly one
+    needed = estimate(client, probe)["estimate"]["required_usd"]
+    limit = round(needed * 1.5, 4)  # room for exactly one
+    set_limits(client, daily_limit_usd=limit)
     convs = [new_conversation(client) for _ in range(4)]
 
     async def scenario():
@@ -417,7 +438,7 @@ def test_concurrent_submissions_cannot_exceed_daily_limit(client, provider):
     statuses = sorted(r.status_code for r in responses)
     assert statuses == [200, 402, 402, 402]
     assert all(r.json()["detail"]["code"] == "daily_limit" for r in responses if r.status_code == 402)
-    assert spending.limit_status()["day_spent_usd"] <= total * 1.5
+    assert spending.limit_status()["day_spent_usd"] <= limit
 
 
 def test_concurrent_submissions_to_same_conversation(client, provider):
