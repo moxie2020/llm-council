@@ -113,9 +113,14 @@ Paid tools return an ID at once. The assistant collects the result with `get_con
   shown to an assistant, so these budgets replace it: set them no higher than you would approve unseen. One-time
   approvals above a limit are only for you.
 - **Splitting.** Consultations about one task share one allowance: those with the same task name, those that resemble a
-  recent question whatever they are called, and unnamed ones about the same project within a day.
+  recent question whatever they are called, and unnamed ones about the same project within a day. Really different work
+  under a new name gets a new allowance, up to the monthly one. To slow that down, also set a daily amount (for example
+  $5).
 - **Loops and repeats.** An identical question within 24 hours returns the earlier result. Each token may start 10
   consultations an hour and make 200 requests an hour. Council models have no tool for calling the council.
+- **Projects.** A question about a project needs the permission *Read the projects you select*, because its answer rests
+  on that project's documents.
+- **Links.** Addresses in an assistant's text are not opened, only those a web search returns or your own material holds.
 - **Reach.** A token cannot read or change settings, limits, keys, other projects or other assistants' consultations. It
   cannot record a decision.
 - **Authority.** Every result says that it is advice, not your decision, and permits nothing new.

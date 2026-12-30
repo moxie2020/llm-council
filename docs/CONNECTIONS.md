@@ -54,7 +54,9 @@ How it behaves:
 ## What a model can do with a connection
 
 - Each member investigates on its own through tools that run on the server: list, search and read files, commit history,
-  comparisons, pull requests. There is no tool that writes, runs code or opens other addresses.
+  comparisons, pull requests. There is no tool that writes or runs code.
+- A web page is opened only if a search returned it, or if the link stands in your question, your project instructions,
+  or your own documents and records. An address a model makes up is never requested: it could carry text out.
 - A repository is fixed at one commit for the whole run, so every member and evaluator refers to the same version.
 - Files that normally hold credentials (`.env`, keys, service accounts) are refused, and values that look like secrets
   are blanked. This catches the common patterns, **not every secret**. Don't connect a repository that contains live

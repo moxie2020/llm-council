@@ -11,7 +11,8 @@ services:
     # requires a paid instance type; "starter" is the smallest one.
     plan: starter
     region: oregon
-    autoDeploy: true
+    # A push to the default branch goes live only once all its GitHub checks have passed
+    autoDeployTrigger: checksPass
     healthCheckPath: /api/health
     envVars:
       # Required secrets: entered once in the dashboard, never committed.

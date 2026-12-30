@@ -206,6 +206,8 @@ Snapshots live on the same disk as the data. They protect against a bad update o
 2. Open the Render dashboard → your service → **Manual Deploy → Restart service** (or **Restart** in the menu). The restore runs at startup, before anything opens the data.
 3. Back in **Settings → Backups**, a notice confirms the restore. The data that was replaced is **moved** into a `before-restore` snapshot, never deleted, so a restore can itself be undone.
 
+A restore also brings back the **spending records** of that day. The limits then don't know what was spent since, so look at **Compare with OpenRouter** afterwards.
+
 The search index is rebuilt from the restored files automatically. From a Render Shell, the same is available as `python -m backend.backup list | snapshot | archive | restore-snapshot NAME | restore-archive PATH` (then restart).
 
 ### Spending controls (Spending tab)
@@ -240,6 +242,8 @@ In the Spending tab, **Fill in this budget** puts the second column into the for
 4. OpenRouter is told the highest price it may route to, so a dearer provider is refused.
 5. Failed calls are **not** sent again. The one exception: a call turned away because the provider was busy (HTTP 429) is sent once more, inside the same reservation.
 6. Council models have no way to start another run, and an assistant's identical question returns the earlier answer.
+
+**If something fails**, what was paid for is kept. An answer whose synthesis failed can be finished later for the price of the synthesis, and a lookup that breaks costs that lookup, not the run. An interrupted *extended round* is the exception: it has to be asked for again.
 
 **After a run**, each answer has a **Cost** card by model, stage and call. Amounts are labelled:
 
@@ -287,7 +291,7 @@ Saving an environment change triggers a redeploy.
 
 `COUNCIL_MODELS` and `CHAIRMAN_MODEL` only seed the **first** saved council, when no settings file exists yet. After that, use the Settings tab.
 
-Code changes merged to the default branch deploy automatically (`autoDeploy: true`). To roll back, open **Events**, pick an earlier deploy and choose **Rollback**.
+Code changes merged to the default branch deploy automatically once all checks on GitHub have passed (`autoDeployTrigger: checksPass`). If one fails, the running version stays. To roll back, open **Events**, pick an earlier deploy and choose **Rollback**.
 
 ## Security model
 
@@ -295,7 +299,9 @@ Code changes merged to the default branch deploy automatically (`autoDeploy: tru
 - A session is an HMAC-signed, HttpOnly cookie that is Secure over HTTPS. There is no database of sessions.
 - After 5 failed sign-ins from one IP, that IP is locked out for 15 minutes. The IP is taken from the address Render's proxy adds (`TRUSTED_PROXY_HOPS`, default 1), not from the part of `X-Forwarded-For` a client can forge. After 30 failed sign-ins from all addresses within 15 minutes (`LOGIN_GLOBAL_MAX_FAILURES`), every sign-in is refused until the window passes; this also briefly locks out the owner during an attack.
 - The `/mcp` endpoint for external assistants uses its own revocable tokens, or OAuth approval by you, instead of the password. A token reaches only its permitted tools and projects.
-- When checking quotes, the server opens public web addresses only; private and internal addresses are refused, also after redirects.
+- The server opens a web page only if a search returned it or if you gave the link: in your question, your project instructions or your own material. An address that only a model wrote is never requested, because it could carry your text to a stranger. Private and internal addresses are refused, also after redirects.
+- Uploaded files and web PDFs are read one at a time in a separate process with limits on memory and time and without the app's keys. A damaged or hostile file ends only its own reading.
+- Before sign-in, a request may be at most 64 KB; bigger ones are cut off while they arrive.
 - State-changing requests from other websites are refused (Origin / `Sec-Fetch-Site` check), on top of the SameSite=Lax cookie.
 - Project material sent to models is fenced with a random per-run code, so text inside a document can't pose as a label or an owner decision.
 - Pages may load images, scripts and data only from the app itself, so an answer manipulated by a hostile document can't send text out through an image address.
