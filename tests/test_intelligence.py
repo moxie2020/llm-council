@@ -233,11 +233,56 @@ def test_saved_council_accepts_numbered_seats(client):
     ("Compare the models on this question.", "comparison", None, None),
     ("What is the capital of France?", "single", ASTRA, None),
     ("Why does this database deploy fail?", "single", OPUS, None),
+    # Weighty in plain words
+    ("Should I fire my operations manager?", "council", None, None),
+    ("Should we shut down the Austin branch?", "council", None, None),
+    ("Is it a good idea to give my cofounder 50% equity?", "council", None, None),
+    ("A driver hit a pedestrian last night. What should I say to the press and to the family?", "council", None, None),
+    ("Should we let drivers set their own fares?", "council", None, None),
+    ("Develop a national standard for accessible airport transfers.", "council", None, None),
+    # ... and light ones
+    ("Should I tip $5?", "single", ASTRA, None),
+    ("Which font should we use for the logo?", "single", ASTRA, None),
+    ("Convert 45 miles to kilometres.", "single", ASTRA, None),
 ])
 def test_natural_language_routing(text, mode, model, role):
     settings = settings_store._seed()
     r = router.route(text, settings["configs"][0], settings["specialists"], settings_store.default_perspectives())
     assert (r["mode"], r["model"], r["role"]) == (mode, model, role), r
+
+
+@pytest.mark.parametrize("text", [
+    "¿Deberíamos aceptar la inversión de dos millones de dólares por el 30% de la empresa?",
+    "Sollen wir unsere Fahrer als Angestellte oder Selbstständige beschäftigen?", "我们应该现在出售公司吗？"])
+def test_importance_is_not_guessed_in_other_languages(client, text):
+    council = estimate(client, content=text, mode="auto")["council"]
+    assert council["mode"] == "single" and "only be judged automatically in English" in council["routing"]["reason"]
+    assert router.needs_web(text)  # it can look things up and find out for itself
+
+
+@pytest.mark.parametrize("text", ["Fix: el mapa no carga", "Should we expand to Los Angeles and La Jolla?", "EBITDA?", "What does 'je ne sais quoi' mean in the brief?"])
+def test_english_with_foreign_names_is_english(text):
+    assert intelligence.is_english(text)
+
+
+def test_material_that_is_not_connected_is_not_sent_for_examination(client):
+    text = "Review our repository and tell me whether the dispatch code retries failed payments."
+    alone = estimate(client, content=text, mode="auto")["council"]
+    assert alone["mode"] == "single" and "No document or repository is connected" in alone["routing"]["reason"]
+    pid = client.post("/api/projects", json={"name": "Fleet"}).json()["id"]
+    client.post(f"/api/projects/{pid}/documents", files={"file": ("dispatch.md", b"Dispatch retries twice.")})
+    conv = client.post("/api/conversations", json={"project_id": pid}).json()["id"]
+    linked = estimate(client, conv, content=text, mode="auto")["council"]
+    assert linked["mode"] == "council" and "No document" not in linked["routing"]["reason"]
+
+
+def test_one_member_always_answers_without_a_role():
+    settings, roles = settings_store._seed(), settings_store.default_perspectives()
+    text, members = "Should we sign the airport contract, given the regulations?", settings["configs"][0]["council_models"]
+    given = router.pick_roles(text, members, roles, general=ASTRA)
+    assert ASTRA not in given and len(given) == 2 and "devils-advocate" in given.values()
+    assert len(router.pick_roles(text, members, roles, general="other/model")) == 2
+    assert router.pick_roles(text, members[:2], roles, general=ASTRA) == {}
 
 
 def test_routing_spends_little_on_simple_and_more_on_consequential_questions(client):

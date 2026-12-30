@@ -126,13 +126,17 @@ async def pin_repositories(project: Optional[Dict[str, Any]]) -> List[Dict[str, 
     return pinned
 
 
+SEARCH_RESULTS = 12  # of one project search
+
+
 class Kit:
     """The tools of one run, limited to what the owner authorised."""
 
     def __init__(self, project: Optional[Dict[str, Any]], packet: Packet, linked: List[str], links: Iterable[str] = (),
-                 exclude_conversation: Optional[str] = None, collection: Optional[str] = None, web: bool = False):
+                 exclude_conversation: Optional[str] = None, collection: Optional[str] = None, web: bool = False,
+                 question: Optional[str] = None):
         self.project, self.packet, self.linked, self.collection, self.web = project, packet, linked, collection, web
-        self.exclude = exclude_conversation
+        self.exclude, self.question = exclude_conversation, question
         self.repos = {r["repo"].lower(): r for r in packet.data["common"]["repositories"]}
         self.links = set(links)            # pages anyone may open: in the owner's own words or material, or found by the common research
         self.found: Dict[str, set] = {}    # pages an investigator's own searches returned
@@ -230,14 +234,17 @@ class Kit:
         if name == "search_project":
             kind = args.get("source") if args.get("source") in ("document", "entry", "conversation") else None
             try:
-                found = knowledge.search(self.project["id"], str(args["query"])[:500], limit=12, source_types=[kind] if kind else None,
-                                         exclude_conversation=self.exclude, collection=self.collection, linked_projects=self.linked)
+                found = knowledge.search(self.project["id"], str(args["query"])[:500], limit=SEARCH_RESULTS, source_types=[kind] if kind else None,
+                                         exclude_conversation=self.exclude, collection=self.collection, linked_projects=self.linked,
+                                         fresh_for=self.question)
             except knowledge.IndexBuilding:
                 raise SourceError("Search isn't available right now. List the documents and read the ones you need.")
             if not found:
                 raise SourceError("Nothing in the project matches.")
             text = "\n\n".join(f"{i}. {r['label']} — {('linked project “' + self.names[r['project_id']] + '”, ') if r['project_id'] in self.names else ''}"
-                               f"{knowledge.reference(r, anonymous=True)}\n{safety.old_labels(r['text'].strip()[:3000])}" for i, r in enumerate(found, 1))
+                               f"{knowledge.reference(r, anonymous=True)}\n{knowledge.for_models({**r, 'text': r['text'].strip()[:3000]})}" for i, r in enumerate(found, 1))
+            if len(found) == SEARCH_RESULTS:
+                text += f"\n\n(Only the {SEARCH_RESULTS} best matches are shown. There may be more: search in other words or for something narrower.)"
             return {"reference": f"project search for “{str(args['query'])[:100]}”", "text": text, "kind": "search"}
         docs = [d for d in projects.list_documents(self.project["id"]) if not self.collection or d.get("collection") == self.collection]
         if name == "list_documents":

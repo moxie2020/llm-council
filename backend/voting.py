@@ -17,6 +17,7 @@ Blindness has limits: a model may still recognise a style of writing.
 
 import random
 import re
+from functools import lru_cache
 from itertools import combinations
 from typing import Any, Dict, List, Optional
 
@@ -59,29 +60,57 @@ def criteria_for(question: str, limit: int = 6) -> List[str]:
 # --- Concealing authorship ---------------------------------------------------------------
 
 # Only plain statements of who is writing are withheld. An answer about these products keeps every word of its content.
-_PRODUCTS = (r"(?:Claude(?: (?:Opus|Sonnet|Haiku|Fable|Mythos))?|ChatGPT|GPT|Gemini|Grok|Llama|Mistral|DeepSeek)(?:[- ]?\d[\d.]*\w?)?"
-             r"(?: (?:Astra|Neon|Pro|Flash|Ultra|Mini|Nano|Turbo))?")
-_MAKERS = r"(?:Anthropic|OpenAI|Google(?: DeepMind)?|xAI|Meta(?: AI)?|Mistral AI|DeepSeek)"
-_AI = r"(?:an? )?(?:(?:AI|large language|language) )?(?:model|assistant|AI)"
-_MADE = rf"(?:made|built|created|developed|trained) by {_MAKERS}"
-_IDENTITY = [
-    re.compile(rf"\b(I am|I'm|I’m|my name is) (?:{_AI} (?:called|named|based on) |{_MAKERS}['’]s )?{_PRODUCTS}\b(?!['’])"
-               rf"(?:,? (?:{_AI} )?{_MADE})?", re.I),
-    re.compile(rf"\b(I am|I'm|I’m|I was) (?:{_AI} )?{_MADE}\b", re.I),
-    re.compile(rf"\b(as) (?:{_AI} (?:called |named |(?:from|by) {_MAKERS}|{_MADE}))?(?:{_PRODUCTS})?(?<!as )(?=, (?:I|my)\b)", re.I),
-]
+_FAMILIES = ["Claude", "ChatGPT", "GPT", "Gemini", "Grok", "Llama", "Mistral", "DeepSeek", "Qwen", "Kimi", "Command", "Copilot"]
+_COMPANIES = ["Anthropic", "OpenAI", "Google(?: DeepMind)?", "xAI", "Meta(?: AI)?", "Mistral AI", "DeepSeek", "Alibaba(?: Cloud)?", "Moonshot(?: AI)?",
+              "Cohere", "Amazon", "Microsoft"]
+_TIERS = "Opus|Sonnet|Haiku|Fable|Mythos|Astra|Neon|Pro|Flash|Ultra|Mini|Nano|Turbo|Max|Large|Medium|Small|A|R"
+_AI = r"(?:an? )?(?:(?:large |multimodal )?(?:AI|language) )?(?:model|assistant|AI)"
+_START = r"(?:^|(?<=[.!?:;(,]\s)|(?<=\n))"  # of a sentence, clause or line
+
+
+@lru_cache(maxsize=64)
+def _identity(author: str) -> List[re.Pattern]:
+    """How an answer says who wrote it. `author`: its model ID, whose own names are added to the well-known ones."""
+    vendor, _, name = base_model(author).partition("/")
+    word = re.match(r"[a-z]{3,}", name)
+    families = "|".join([*_FAMILIES, *([word[0]] if word else [])])
+    companies = "|".join([*_COMPANIES, *([re.escape(vendor)] if len(vendor) > 3 else [])])
+    maker = rf"(?:{companies})"
+    named = rf"(?:{maker}['’]s )?(?:{families})(?:[- ]?(?:\d+(?:\.\d+)*[a-z]?|{_TIERS})(?!\w))*"
+    product = named + r"(?![\w'’])"
+    made = rf"(?:(?:made|built|created|developed|trained|provided) (?:by|at)|from|by) {maker}"
+    who = rf"(?:{product}(?:,? (?:{_AI} )?{made})?|(?:{_AI},? )?{made}|an? {maker} {_AI})"
+    return [re.compile(p, re.I | re.M) for p in (
+        rf"\b(I am|I'm|I’m|my name is|I,) (?:{_AI} (?:called|named|based on) )?{product}(?:,? (?:{_AI} )?{made})?",
+        rf"\b(I am|I'm|I’m|I was) (?:{_AI},? (?:and )?(?:was )?)?(?:made|built|created|developed|trained) (?:by|at) {maker}",
+        rf"\b(I am|I'm|I’m) (?:{_AI} (?:from|by) {maker}|an? {maker} {_AI})",
+        rf"{_START}(this is) {product}(?=\s*(?:[.!\n]|$|speaking\b|here\b))",
+        rf"{_START}()(?:{product}) here\b",
+        rf"{_START}((?:speaking |writing |answering )?as|being) {who}(?=,? (?:I|my)\b)",
+        rf"\b((?:answer|response|reply|knowledge|training|position|role|view|speaking|writing) as) {who}",
+        rf"\b(my (?:training|creators?|developers?|makers?)(?: (?:is|are|by|at|from))?,?) {maker}",
+        # Headings and signatures, which stand on a line of their own
+        rf"^(\W*(?:assistant|author|(?:answer|response|written|review(?:ed)?) (?:by|from)|signed)\W+){product}\W*$",
+        rf"^(\W*){named}['’]s (?=(?:answer|response|view|proposal|take|review|evaluation|recommendation)\W*$)",
+        rf"(\n\s*(?:[—–]|--|(?:best|kind|warm)? ?regards,|sincerely,)\s*){product}(?: \({maker}\))?\W*\Z",
+    )]
 
 
 def conceal(result: Dict[str, Any]) -> str:
     """An answer as other members see it: without statements of who wrote it or in which role. The original is kept."""
     text = result["response"]
-    for pattern in _IDENTITY:
-        text = pattern.sub(lambda m: f"{m[1]} [identity withheld]", text)
+    for pattern in _identity(result.get("model") or ""):
+        text = pattern.sub(lambda m: f"{m[1].rstrip(' ')} [identity withheld]".lstrip(" ") + (" " if m[0].endswith(" ") else ""), text)
     role = (result.get("perspective") or {}).get("name")
     if role:
-        name = r"(?:the|an?|your) (?:council['’]s )?" + re.escape(role).replace("'", "['’]")
+        role = re.escape(role).replace("'", "['’]")
+        name = r"(?:the|an?|your) (?:council['’]s )?" + role
         text = re.sub(rf"\b(speaking as|in my role as) {name}\b|\b(as) {name}(?=,? I\b)",
                       lambda m: f"{m[1] or m[2]} [role withheld]", text, flags=re.I)
+        text = re.sub(rf"\b(from|through) (?:the|an?|my) {role}(?:['’]s)? (?:perspective|point of view|viewpoint|standpoint|side|lens)\b",
+                      lambda m: f"{m[1]} [role withheld]", text, flags=re.I)
+        text = re.sub(rf"^(\W*)(?:(?:assigned )?(?:perspective|role|view)\W+)?{role}(?:['’]s)?(?: (?:perspective|view|response|answer|analysis))?(\W*)$",
+                      lambda m: f"{m[1]}[role withheld]{m[2]}", text, flags=re.I | re.M)
     return re.sub(r"\bmy (?:assigned )?(?:perspective|role)\b", "my view", text, flags=re.I)
 
 
@@ -132,19 +161,34 @@ def translate(text: str, codes: Optional[Dict[str, str]]) -> str:
 
 # --- Reading a ballot --------------------------------------------------------------------------
 
-_RANK_LINE = re.compile(r"^\W*\d+[.)]\s*\W*(P-\d{3}(?:\W*(?:=|&|and)\W*P-\d{3})*)\W*$", re.M)
+_TIED = r"P-\d{3}(?:\W*(?:=|&|and|tied with)\W*P-\d{3})*"
+_RANK_LINE = re.compile(rf"^\W*(\d+)(?:st|nd|rd|th)?\W+({_TIED})\b", re.M | re.I)  # a remark may follow
+_PLAIN_LINE = re.compile(rf"^\W*({_TIED})\W*$", re.M | re.I)
+_CHAIN = re.compile(rf"^\W*({_TIED}(?:\W*>\W*{_TIED})+)\W*$", re.M | re.I)  # P-111 > P-222 = P-333
 _COMPONENT = re.compile(r"^\W*(P-\d{3})\W*\|(?P<name>[^|\n]+)\|\s*(?P<rating>[1-5])(?:\s*/\s*5)?\s*\|(?P<use>[^|\n]+)(?:\|(?P<why>[^\n]*))?$", re.M)
 USES = ("combine", "conflict", "standalone", "drop")
 
 
 def _section(text: str, title: str) -> Optional[str]:
     """Text after the last line that is this heading, up to the next ballot heading."""
-    found = list(re.finditer(rf"^\W*{title}\W*$", text, re.M | re.I))
+    found = list(re.finditer(rf"^\W*{title}\W*(?:\([^)\n]*\)\W*)?$", text, re.M | re.I))
     if not found:
         return None
     rest = text[found[-1].end():]
     end = re.search(r"^\W*(?:SELF-REVIEW|SCORES|COMPONENTS|FINAL RANKING)\W*$", rest, re.M | re.I)
     return rest[:end.start()] if end else rest
+
+
+def _order(ranking: str) -> tuple[List[List[str]], Optional[str]]:
+    """(codes best first, tied ones together; what makes the order unclear). The numbers count, not the order of the lines."""
+    lines = [(int(m[1]), CODE.findall(m[2])) for m in _RANK_LINE.finditer(ranking)]
+    if not lines:
+        chain = _CHAIN.search(ranking)
+        parts = chain[1].split(">") if chain else [m[1] for m in _PLAIN_LINE.finditer(ranking)]
+        return [CODE.findall(p) for p in parts], None
+    places = sorted({n for n, _ in lines})
+    tiers = [[c for n, codes in lines if n == place for c in codes] for place in places]
+    return tiers, "Gives every proposal the same number, so its order can't be told." if len(lines) > 1 and len(places) == 1 else None
 
 
 def read_ballot(text: str, paper: Dict[str, Any], truncated: bool = False) -> Dict[str, Any]:
@@ -174,7 +218,7 @@ def read_ballot(text: str, paper: Dict[str, Any], truncated: bool = False) -> Di
                 "problems": ["The answer was cut off before the ranking." if truncated else "No “FINAL RANKING” section."]}
     if re.match(r"\W*ABSTAIN\b", ranking, re.I):
         return {**out, "status": "abstained", "problems": [" ".join(ranking.split())[:200]]}
-    tiers = [CODE.findall(m[1]) for m in _RANK_LINE.finditer(ranking)]
+    tiers, unclear = _order(ranking)
     named = [c for tier in tiers for c in tier]
     unknown = [c for c in dict.fromkeys(named) if c not in codes]
     repeated = [c for c in dict.fromkeys(named) if named.count(c) > 1]
@@ -183,9 +227,9 @@ def read_ballot(text: str, paper: Dict[str, Any], truncated: bool = False) -> Di
     out["tiers"] = [t for t in out["tiers"] if t]
     if not named:
         return {**out, "status": "malformed", "problems": ["The ranking has no readable lines."]}
-    if unknown or repeated:
+    if unknown or repeated or unclear:
         out["status"] = "invalid"
-        out["problems"] = ([f"Names a proposal that wasn't on its ballot ({', '.join(unknown)})."] if unknown else []) + (
+        out["problems"] = ([unclear] if unclear else []) + ([f"Names a proposal that wasn't on its ballot ({', '.join(unknown)})."] if unknown else []) + (
             [f"Lists {', '.join(codes.get(c, c) for c in repeated)} more than once."] if repeated else [])
     elif missing:
         out.update(status="incomplete", problems=[f"Leaves out {', '.join(missing)}."])
@@ -236,6 +280,8 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
     per_pair: List[int] = []
     unjudged = []
     for x, y in combinations(sorted(author), 2):
+        if author[x] == author[y]:
+            continue  # beating another answer by one's own model says nothing about the rest
         won = total = 0.0
         pair = set()
         for b in counted:
@@ -246,8 +292,7 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
                 pair.add(base_model(b["model"]))
         for label in (x, y):
             judges[label] |= pair
-        if author[x] != author[y]:
-            per_pair.append(len(pair))
+        per_pair.append(len(pair))
         if total:
             share[x, y], share[y, x] = won / total, 1 - won / total
         else:
@@ -289,21 +334,21 @@ def tally(results: List[Dict[str, Any]], evaluations: List[Dict[str, Any]], eval
         caution = ("At least one comparison was decided by a single independent model, so this order is a few separate opinions, not a consensus. "
                    "With three distinct models every pair has only one neutral judge; a fourth distinct model gives each pair two.")
 
-    criteria: Dict[str, Dict[str, List[int]]] = {}
+    criteria: Dict[str, Dict[str, Dict[str, List[int]]]] = {}  # label -> criterion -> model -> its seats' scores
     components = []
     for e in evaluations:
         if e.get("status") not in ("valid", "abstained", "incomplete"):
             continue
         for label, given in (e.get("scores") or {}).items():
             for name, value in given.items():
-                criteria.setdefault(label, {}).setdefault(name, []).append(value)
+                criteria.setdefault(label, {}).setdefault(name, {}).setdefault(base_model(e["model"]), []).append(value)
         components += [{**c, "by": e["model"]} for c in e.get("components") or []]
     components.sort(key=lambda c: (-c["rating"], c["label"]))
     return {
         "method": METHOD, "sufficient": reason is None, "reason": reason, "caution": caution, "judges_per_pair": fewest,
         "independent_voters": voters,
         "distinct_models": len(set(author.values())), "seats": len(evaluators), "ballots": ballots, "ranking": ranked,
-        "criteria": {label: {n: round(sum(v) / len(v), 2) for n, v in c.items()} for label, c in criteria.items()},
+        "criteria": {label: {n: round(sum(sum(v) / len(v) for v in by.values()) / len(by), 2) for n, by in c.items()} for label, c in criteria.items()},
         "components": components,
     }
 

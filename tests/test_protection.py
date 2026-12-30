@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import body_limit, config, extract, knowledge, main, packets, planning, projects, research, safety, storage
+from backend import body_limit, config, council, extract, knowledge, main, packets, planning, projects, research, runs, safety, storage
 from conftest import events_of, new_conversation, new_key, tool_call
 from test_projects import make_project, project_conversation, upload
 from test_research import ASTRA, part_of, respond, roomy, run, web  # noqa: F401 (web is a fixture)
@@ -72,6 +72,32 @@ def test_an_address_in_an_earlier_answer_is_not_followed_but_the_owners_is(web, 
     assert "Search for this page instead" in json.dumps(provider.requests[-1]["messages"])
     follow("https://city.example/fees")
     run(web, conv, content="Compare it with https://city.example/fees.", mode="single", single_model=ASTRA, investigation="quick", web=True)
+    assert outside == ["city.example/fees?"]
+
+
+def test_the_owners_link_can_still_be_opened_after_a_restart(web, provider, outside, monkeypatch):  # noqa: F811
+    conv, content = new_conversation(web), "Does https://city.example/fees apply to us?"
+    options = {"content": content, "mode": "single", "single_model": ASTRA, "investigation": "quick", "web": True}
+
+    async def killed(*_args, **_kwargs):
+        raise RuntimeError("server stopped")
+    with monkeypatch.context() as m:
+        m.setattr(runs, "investigate", killed)
+        m.setattr(council, "stage1_collect_responses", killed)
+        m.setattr(runs, "stage1_collect_responses", killed)
+        run(web, conv, **options)
+
+    def follow(b):
+        if part_of(b) == "member" and b.get("tools") and not any(m["role"] == "tool" for m in b["messages"]):
+            return {"content": "", "tool_calls": [tool_call("open_web_page", url="https://city.example/fees")]}
+        return "done" if part_of(b) == "member" else None
+    provider.responder = follow
+    r = web.post(f"/api/conversations/{conv}/resume", json={"idempotency_key": new_key(), "approved_max_usd": 100})
+    assert r.status_code == 200, r.text
+    for _ in range(100):
+        if storage.get_conversation(conv)["messages"][-1]["role"] == "assistant":
+            break
+        time.sleep(0.05)
     assert outside == ["city.example/fees?"]
 
 

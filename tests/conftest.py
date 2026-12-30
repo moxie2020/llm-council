@@ -31,7 +31,7 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from backend import main, models_catalog, settings_store, spending  # noqa: E402
+from backend import knowledge, main, models_catalog, settings_store, spending  # noqa: E402
 from backend.config import SETTINGS_PATH, SPENDING_DB_PATH, TITLE_MODEL  # noqa: E402
 
 RealAsyncClient = httpx.AsyncClient
@@ -243,6 +243,8 @@ def _reset_state():
         if os.path.exists(path):
             os.remove(path)
     spending._schema_ready = False
+    if not os.path.exists(knowledge.KNOWLEDGE_DB_PATH):
+        knowledge._ready = False  # a restore in an earlier test took the index away, as only a starting app does
     spending._balance_cache.update(value=None, at=0.0)
     spending._balance_lock = asyncio.Lock()
     models_catalog._lock = asyncio.Lock()

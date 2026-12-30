@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from . import projects, safety, semantic, storage
+from . import projects, safety, semantic, storage, voting
 from .config import KNOWLEDGE_DB_PATH
 
 SCHEMA_VERSION = "5"
@@ -580,12 +580,16 @@ def search(
     require_all: bool = True,
     collection: Optional[str] = None,
     linked_projects: Optional[List[str]] = None,
+    fresh_for: Optional[str] = None,
+    skipped: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Passages for a query, best first. Keyword matches (all terms first, any
     term as a fallback) and matches in meaning are merged by rank, so a
     passage found both ways comes first. Only `project_id`, plus any
     `linked_projects` the caller has checked the owner authorised, is read.
+    fresh_for: a question; earlier AI answers to nearly the same one are left out
+    (and added to `skipped`), so that asking again gives a second opinion.
     """
     terms = _terms(query)
     if not terms:
@@ -646,7 +650,31 @@ def search(
             "snippet": r["snippet"] if "snippet" in r.keys() else r["text"][:220] + ("…" if len(r["text"]) > 220 else ""),
         })
     results.sort(key=lambda x: -x["score"])
+    if fresh_for:
+        old = [r for r in results if _answered_before(r, fresh_for)]
+        results = [r for r in results if r not in old]
+        if skipped is not None:
+            skipped += old
     return results[:limit]
+
+
+def _answered_before(result: Dict[str, Any], question: str) -> bool:
+    """Whether a passage is from an AI answer to nearly this question."""
+    ref = result["ref"]
+    if result["source_type"] != "conversation" or ref["part"]["type"] == "question":
+        return False
+    messages = (storage.get_conversation(ref["conversation_id"]) or {}).get("messages") or []
+    asked = next((m.get("content", "") for m in reversed(messages[:ref["message_index"]]) if m.get("role") == "user"), "")
+    a, b = set(_terms(question)), set(_terms(asked))
+    return bool(a) and len(a & b) >= 0.6 * len(a | b)
+
+
+def for_models(result: Dict[str, Any]) -> str:
+    """A passage as models may see it: without credentials, and earlier answers without their author and their old labels."""
+    text = safety.redact(result["text"].strip())
+    if result["source_type"] == "conversation":
+        text = voting.conceal({"response": safety.old_labels(text), "model": result["ref"]["part"].get("model")})
+    return text
 
 
 def reference(result: Dict[str, Any], anonymous: bool = False) -> str:
@@ -723,26 +751,28 @@ def build_context(
     """
     The project text added to every paid model call in a project run:
     instructions plus retrieved, labelled excerpts. Returns
-    {'text': str|None, 'sources': [...], 'instructions': bool, 'left_out': int, 'links': [...]}.
+    {'text': str|None, 'sources': [...], 'instructions': bool, 'left_out': int, 'earlier_answers': int, 'links': [...]}.
+    left_out: at least so many further matches; search stops counting at some point.
+    earlier_answers: passages withheld because they answer nearly the same question.
     max_chars: size of the excerpts, unless the owner fixed one for the project.
     links: addresses in what the owner or a document wrote, not in earlier AI output.
     """
     instructions = (project.get("instructions") or "").strip()
     settings = project.get("retrieval") or projects.DEFAULT_RETRIEVAL
-    sources, blocks, used, left_out, links = [], [], 0, 0, safety.links(instructions)
+    sources, blocks, used, left_out, skipped, links = [], [], 0, 0, 0, safety.links(instructions)
     # Unguessable per-run fence so text inside a document can't imitate a label
     nonce = secrets.token_hex(4)
     if settings.get("enabled", True):
         budget = int(settings.get("max_context_chars") or max_chars or 12_000)
-        limit = max(16 if grounded else 12, budget // 1000)
+        limit, earlier = max(16 if grounded else 12, budget // 1000), []
         names = {p["id"]: p["name"] for p in projects.list_projects()}
         linked = [i for i in project.get("linked_projects") or [] if i in names]
         found = search(project["id"], question, limit=limit, require_all=False,
-                        exclude_conversation=exclude_conversation, collection=collection, linked_projects=linked)
+                        exclude_conversation=exclude_conversation, collection=collection, linked_projects=linked,
+                        fresh_for=question, skipped=earlier)
+        skipped = len(earlier)
         for r in found:
-            text = safety.redact(r["text"].strip())
-            if r["source_type"] == "conversation":
-                text = safety.old_labels(text)
+            text = for_models(r)
             if used + len(text) > budget:
                 if budget - used < 300:
                     break
@@ -761,15 +791,17 @@ def build_context(
         raise NothingToGround("Nothing in this project matches the question, so it can't be answered from its "
                               "sources alone. Rephrase it, or turn off “Only from my sources”.")
     if not instructions and not blocks:
-        return {"text": None, "sources": [], "instructions": False, "left_out": 0, "links": []}
+        return {"text": None, "sources": [], "instructions": False, "left_out": 0, "earlier_answers": skipped, "links": []}
     parts = [f"PROJECT: {project['name']}"]
     if instructions:
         parts.append(f"PROJECT INSTRUCTIONS (written by the owner):\n{instructions}")
     if blocks:
         parts.append("PROJECT MATERIAL retrieved for this question:\n\n" + "\n\n".join(blocks)
-                     + (f"\n\n({left_out} further matching excerpt(s) did not fit and are not shown.)" if left_out else ""))
+                     + (f"\n\n(At least {left_out} further matching excerpt(s) did not fit and are not shown.)" if left_out else
+                        "\n\n(These are the best matches; the project may hold more.)" if len(found) >= limit else ""))
         parts.append(CONTEXT_RULES.format(nonce=nonce) + (GROUNDED_RULES if grounded else ""))
-    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions), "left_out": left_out, "links": sorted(links)}
+    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions), "left_out": left_out,
+            "earlier_answers": skipped, "links": sorted(links)}
 
 
 def reset_for_tests() -> None:

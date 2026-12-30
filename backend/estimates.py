@@ -295,6 +295,10 @@ class Plan:
             return self.reasoning[CHAIRMAN_KEY]
         return self.reasoning.get(model)
 
+    def longest(self, cap: int, stage: str, effort: Optional[str], model: str) -> int:
+        """Most an answer may grow to with money to spare, if the owner allows that."""
+        return output_room(cap, stage, effort, model) if self.limits["flexible_output"] else cap
+
     def written(self, stage: str) -> Tokens:
         """An answer still to be written, once it is pasted into a later prompt. Hidden reasoning never is."""
         return Tokens(math.ceil(output_cap(self.limits, stage, None) * REUSED_TEXT_FACTOR), TYPICAL_TEXT.get(stage, 900))
@@ -319,7 +323,7 @@ class Plan:
             prompt.most * rate_in + LIKELY_SHARE * cap * rate_out) / 1e6 + price["request"]
         out = TYPICAL_TEXT.get(stage, 900) + (0 if stage in NO_CONTEXT_STAGES else TYPICAL_REASONING.get(effort or "medium", 2000))
         self._add(model, stage, prompt.most, cap, worst, likely, worst,
-                  call_bound(price, prompt.most, output_room(cap, stage, effort, model)),
+                  call_bound(price, prompt.most, self.longest(cap, stage, effort, model)),
                   (prompt.usual * price["input"] + min(out, cap) * price["output"]) / 1e6 + price["request"])
 
     def add_lookups(self, model: str, stage: str, prompt: Tokens, tier: str, web: bool) -> None:
@@ -357,7 +361,7 @@ class Plan:
         self._add(
             model, stage, prompt.most, cap, worst, LIKELY_SHARE * worst,
             turns_cost(prompt.usual, usual) + reserve_at(prompt.usual + usual * STEP_GROWTH, cap),
-            turns_cost(prompt.usual, full) + reserve_at(prompt.usual + full * STEP_GROWTH, output_room(cap, stage, effort, model)),
+            turns_cost(prompt.usual, full) + reserve_at(prompt.usual + full * STEP_GROWTH, self.longest(cap, stage, effort, model)),
             turns_cost(prompt.usual, usual) + (
                 (prompt.usual + usual * STEP_GROWTH) * price["input"]
                 + (TYPICAL_TEXT.get(stage, 1500) + TYPICAL_REASONING.get(effort or "medium", 2000)) * price["output"]) / 1e6,

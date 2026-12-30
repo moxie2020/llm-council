@@ -150,24 +150,44 @@ _SIGNALS = {
         r"\bif (we|i)('re| are| am)? wrong\b", r"\bis it (legal|safe|wise|realistic|possible)\b", r"\b(un|not )(clear|sure)\b", r"\bconsequence",
     ],
     "financial": [
-        r"[$£€]\s?\d", r"\b\d+(\.\d+)?\s?(k|m|bn|million|billion)\b", r"\binvest", r"\bbudget", r"\bpric(e|es|ed|ing)\b", r"\bcosts?\b",
+        r"[$£€]\s?\d+([,.]?\d{3})+|[$£€]\s?\d+(\.\d+)?\s?(k|m|bn|thousand|million|billion)\b", r"\b\d+(\.\d+)?\s?(k|m|bn|million|billion)\b", r"\binvest", r"\bbudget", r"\bpric(e|es|ed|ing)\b", r"\bcosts?\b",
         r"\brevenue", r"\bprofit", r"\bmargin", r"\bfund(ing|rais)", r"\b(loan|debt|equity|valuation)\b", r"\bcash ?flow",
-        r"\bpay(roll|out)?\b|\bwages?\b|\bsalar",
+        r"\bpay(roll|out)?\b|\bwages?\b|\bsalar", r"\b(commissions?|fares?|fees?|rent|lease|landlord|discounts?)\b",
     ],
     "strategic": [
         r"\bstrateg", r"\bcompetit", r"\bexpan(d|sion)", r"\bacqui(re|ring|sition)", r"\bpartner", r"\blaunch",
         r"\bbusiness model", r"\bhire\b|\bhiring\b|\blay ?offs?\b", r"\blong[- ]term", r"\bmarkets?\b", r"\bfranchis",
-        r"\bmerg(e|er|ing)\b", r"\b(sell|close|shut down) (the|our|my) (company|business)\b",
+        r"\bmerg(e|er|ing)\b", r"\bpilot\b", r"\b(national|nationwide|industry|worldwide)\b", r"\b(co-?founders?|investors?|shareholders?)\b",
     ],
     "legal": [
-        r"\b(il)?legal", r"\blaws?\b(?! of)|\b(un)?lawful", r"\bregulat", r"\blicen[cs]", r"\bcomplian", r"\bliab", r"\bcontract",
+        r"\b(il)?legal", r"\blaws?\b(?! of)|\b(un)?lawful", r"\bregulat", r"\blicen[cs]", r"\bcomplian", r"\bliab", r"\bcontract|\bagreement\b",
         r"\blawsuit|\bsued?\b|\blitigat", r"\bpermits?\b", r"\btax(es|ation)?\b", r"\binsur", r"\bpenalt|\bfine[ds]\b", r"\b(mis)?classif",
         r"\bsafety\b", r"\bprivacy\b|\bgdpr\b|\bccpa\b", r"\bpatent|\btrademark|\bintellectual property\b",
     ],
 }
 # One of these alone makes a decision hard to undo, however briefly it is asked
-_MAJOR = re.compile(r"\b(acqui(re|ring|sition)|merg(e|er|ing)|(sell|close|shut down) (the|our|my) (company|business)|bankrupt\w*|lawsuit|sued?"
-                    r"|misclassif\w*|lay ?offs?|raise (money|funding|capital))\b")
+_MAJOR = re.compile(
+    r"\b(acqui(re|ring|sition)|merg(e|er|ing)|bankrupt\w*|insolven\w*|lawsuits?|sued?|litigation|misclassif\w*|lay ?offs?|raise (money|funding|capital)"
+    r"|(sell|close|shut(ting)? down|wind down|leave|exit) (the|our|my|an?|this) (\w+ ){0,2}(company|business|branch|office|depot|division|market|city|location)"
+    r"|co-?founders?|equity|shareholders?|dilut\w*|exclusiv\w*|non-?compete|personal guarantee"
+    r"|(fire|dismiss|let go of|terminate) (\w+ ){0,3}(manager|employee|driver|staff|partner|director|worker|him|her|them)s?|(quit|leave) my (day )?job"
+    r"|accident|injur(y|ies|ed)|killed|died|fatal\w*|assault\w*|harass\w*|discriminat\w*|data breach"
+    r"|hit (a|an|my|our|someone)\b.{0,20}\b(pedestrian|cyclist|person|child|car|passenger))\b")
+_ENGLISH = re.compile(r"\b(the|an?|is|are|do|does|did|what|how|why|when|where|which|who|should|can|could|would|will|we|i|you|our|my|your|to|of|for|in|on"
+                      r"|and|or|with|it|this|that|be|have|has|me|us|from|at|by|if|not|as)\b", re.I)
+_OTHER = re.compile(r"\b(el|la|los|las|del?|que|por|para|con|una?|nos|le|les|des|est|une|pour|avec|nous|vous|der|die|das|den|und|wir|ich|ist|sind|nicht"
+                    r"|für|oder|ein|eine|het|een|van|voor|niet|ik|wij|onze|os|uma?|não|com|il|gli|che|per|sono|och|att|som|är|jest|nie|czy)\b|[^\W\d_a-z]", re.I)
+
+
+def is_english(text: str) -> bool:
+    """Whether the word lists of this module and of router.py say anything about a text. Too short to tell counts as English."""
+    letters = re.findall(r"[^\W\d_]", text[:4000])
+    foreign = sum(1 for c in letters if ord(c) > 0x24F)  # another script altogether
+    if foreign > 0.3 * len(letters):
+        return False
+    words = [w for w in re.findall(r"[^\W\d_]+", text[:4000])]
+    known, other = (sum(1 for w in words if p.fullmatch(w)) for p in (_ENGLISH, _OTHER))
+    return len(words) < 4 or other < 2 or known >= other
 
 
 def assess(question: str) -> Dict[str, int]:

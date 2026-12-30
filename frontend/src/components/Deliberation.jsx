@@ -20,7 +20,7 @@ export function DissentRecord({ dissent, defaultOpen = false }) {
   const summary = dissent.top_choice_split
     ? 'Evaluators disagreed on the best answer'
     : dissent.unanimous_top
-      ? `All evaluators ranked ${dissent.unanimous_top} first`
+      ? `Everyone who could vote on ${dissent.unanimous_top} ranked it first`
       : `${dissent.evaluations} evaluation${dissent.evaluations === 1 ? '' : 's'}`;
   return (
     <Collapsible className="dissent" title="Dissent record" subtitle={summary} defaultOpen={defaultOpen}>

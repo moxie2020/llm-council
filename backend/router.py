@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from .config import base_model
-from .intelligence import assess, stakes
+from .intelligence import assess, is_english, stakes
 
 _RESEARCH = re.compile(
     r"\b(research|investigate|look into|dig into|find (?:sources|evidence|out)|fact[- ]?check|verify (?:whether|that|if)"
@@ -27,11 +27,22 @@ _CURRENT = re.compile(
     r"this (?:week|month|year)|recent(?:ly)?|news|up[- ]to[- ]date)\b", re.I)
 # Rules, prices and what others do change, and models remember them from some time ago
 _OUTSIDE = re.compile(
-    r"\b(?:laws?\b(?! of)|legal(?:ly)?\b|illegal\b|regulat\w*|licen[cs]\w*|permits?\b|statut\w*|tax(?:es|ation)?\b|competitors?\b"
+    r"\b(?:laws?\b(?! of)|legal(?:ly)?\b|illegal\b|sued?\b|lawsuits?\b|overtime\b|regulat\w*|licen[cs]\w*|permits?\b|statut\w*|tax(?:es|ation)?\b|competitors?\b"
     r"|market (?:size|share|rates?|prices?)\b|how much (?:is|are|does|do)\b[^.?!]{1,80}\b(?:cost|charge|pay)"
-    r"|(?:costs?|price[sd]?|rates?|open|available|worth|weather)\b[^.?!]{0,60}\b(?:today|now|at the moment)\b)", re.I)
+    r"|(?:costs?|price[sd]?|rates?|open|available|worth|weather)\b[^.?!]{0,60}\b(?:today|now|at the moment)\b"
+    r"|(?:must|do) (?:we|i) (?:have to )?(?:keep|retain|report|register|file)\b|(?:are|am) (?:we|i) (?:required|obliged|allowed)\b|mandatory\b"
+    r"|medications?\b|medicines?\b|dosages?\b|side effects?\b|symptoms?\b|vaccin\w*"
+    r"|(?:compare|choos\w+|pick|switch|which|best|better)\b[^.?!]{0,60}\b(?:providers?|vendors?|suppliers?|software|platforms?|insurers?|banks?)\b)", re.I)
+_AGENCY = re.compile(r"\b(?:FMCSA|DOT|OSHA|IRS|FTC|FCC|FDA|EPA|NHTSA|TSA|FAA|DMV|TNC|ADA|HIPAA|HMRC|SEC (?:rules?|filings?))\b")
 _DECISION = re.compile(r"\b(?:should|shall|can|may|could) (?:we|i)\b|\bis it (?:legal|safe|wise|worth|realistic)\b|\bdo we (?:need|have) to\b"
                        r"|\b(?:decide|recommend|evaluate|assess)\b", re.I)
+# The owner is choosing, not just asking
+_CHOICE = re.compile(r"\b(?:should|shall) (?:we|i)\b|\bis it (?:a good idea|wise|smart|better|worth)\b|\b(?:would|are) (?:we|i) (?:be )?better off\b"
+                     r"|\b(?:what|which) (?:would|should) (?:you|we|i) (?:do|choose|pick)\b", re.I)
+# Open-ended work, where different proposals are worth more than one
+_PROPOSAL = re.compile(
+    r"\b(?:design|develop|create|devise|draft|propose|outline|write|build|need)\b[^.?!]{0,40}\b(?:strateg\w*|plan|standards?|polic(?:y|ies)|program(?:me)?"
+    r"|roadmap|business model|framework|pricing model)\b|\bbest (?:way|approach|strategy|options?|route)\b", re.I)
 _WEB = re.compile(r"\b(web|online|internet|sources|competitors?|market|latest)\b", re.I)
 _COUNCIL = re.compile(r"\b(full council|whole council|convene|entire council|council'?s (?:view|opinion|advice)|deliberate)\b", re.I)
 _EXTENDED = re.compile(r"\b(rebut\w*|reconsider\w*|cross[- ]examin\w*|debate (?:this|it)|extended (?:council|deliberation))\b", re.I)
@@ -46,7 +57,8 @@ _CHALLENGE = re.compile(
     r"|counter-?arguments?|poke holes|argue against|what'?s wrong with|stress[- ]test)\b", re.I)
 _ENGINEERING = re.compile(
     r"\b(code|software|architect\w*|api|database|deploy\w*|server|bug|framework|library|integration|backend|frontend"
-    r"|app|technical|refactor\w*|schema|infrastructure|algorithm)\b", re.I)
+    r"|app|technical|refactor\w*|schema|infrastructure|algorithm|codebase|repositor(?:y|ies)|login|sql|postgres\w*|mysql|mongodb|redis|kubernetes"
+    r"|docker|python|javascript|typescript|react)\b", re.I)
 _PERSPECTIVE = re.compile(r"\b(?:from|through|take)\s+(?:the|a|an|our)\s+([\w /&-]{3,40}?)(?:'s|s'|’s)?\s+"
                           r"(?:perspective|point of view|viewpoint|standpoint|side|eyes|lens)\b", re.I)
 _PROFILES = [
@@ -81,7 +93,9 @@ def needs_web(question: str) -> bool:
     """Whether the answer depends on information outside the models and the owner's own material."""
     if _OWN_SOURCES.search(question) and not _WEB.search(question):
         return False
-    return any(p.search(question) for p in (_CURRENT, _RESEARCH, _OUTSIDE))
+    if not is_english(question):
+        return True  # these words tell nothing then, so the models can look and decide for themselves
+    return any(p.search(question) for p in (_CURRENT, _RESEARCH, _OUTSIDE, _AGENCY))
 
 
 def named_role(question: str, perspectives: List[Dict[str, Any]]) -> Optional[str]:
@@ -100,7 +114,8 @@ def _name_words(p: Dict[str, Any]) -> set:
 
 # Subject of a question -> roles that usually see different things in it, most useful first
 _ROLE_RULES = [
-    (re.compile(r"\b(legal\w*|law|regulat\w*|licen[cs]\w*|complian\w*|liab\w*|contract\w*|permit\w*)\b", re.I),
+    (re.compile(r"\b(legal\w*|laws?|lawsuit\w*|sued?|litigat\w*|overtime|misclassif\w*|regulat\w*|licen[cs]\w*|complian\w*|liab\w*|contract\w*"
+                r"|agreement|permit\w*)\b", re.I),
      ["legal-regulatory", "operations-specialist"]),
     (re.compile(r"\b(price\w*|pricing|cost\w*|revenue|invest\w*|fund\w*|budget|margin\w*|profit\w*|cash)\b|[$£€]\s?\d", re.I),
      ["financial-analyst", "business-advocate"]),
@@ -112,11 +127,12 @@ _ROLE_RULES = [
 ]
 
 
-def pick_roles(question: str, members: List[str], perspectives: List[Dict[str, Any]], brainstorm: bool = False) -> Dict[str, str]:
+def pick_roles(question: str, members: List[str], perspectives: List[Dict[str, Any]], brainstorm: bool = False,
+               general: Optional[str] = None) -> Dict[str, str]:
     """
     member -> role for a council without assigned roles, or {} if the subject
-    suggests fewer than two. One member stays without a role in councils of
-    four or more, as a general view.
+    suggests fewer than two or there are fewer than three members. One member,
+    `general` if it has a seat, always answers without a role.
     """
     available = {p["id"] for p in perspectives}
     wanted = ["vision-innovation"] if brainstorm else []
@@ -124,24 +140,28 @@ def pick_roles(question: str, members: List[str], perspectives: List[Dict[str, A
     for depth in range(3):  # one role per subject first, then seconds
         wanted += [ids[depth] for ids in groups if len(ids) > depth]
     if not brainstorm:
-        wanted.insert(min(2, len(wanted)), CHALLENGE_ROLE)
+        wanted.insert(min(1, len(wanted)), CHALLENGE_ROLE)
     wanted = [w for w in dict.fromkeys(wanted) if w in available]
-    seats = len(members) - (1 if len(members) >= 4 else 0)
-    if len(groups) == 0 or len(wanted) < 2 or len(members) < 2:
+    if not groups or len(wanted) < 2 or len(members) < 3:
         return {}
-    return dict(zip(members[:seats], wanted))
+    free = general if general in members else members[-1]
+    return dict(zip([m for m in members if m != free], wanted))
 
 
 def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
-          perspectives: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """{'mode', 'model', 'role', 'profile', 'reason'} for an automatic question."""
+          perspectives: List[Dict[str, Any]], material: bool = True) -> Dict[str, Any]:
+    """{'mode', 'model', 'role', 'profile', 'reason'} for an automatic question. `material`: the models can open documents or code of the owner's."""
     known = [*specialists.values(), *config["council_models"], config["chairman_model"]]
     model, role = named_model(question, known), named_role(question, perspectives)
     profile = next((p for pattern, p in _PROFILES if pattern.search(question)), None)
     plan = {"model": model, "role": role, "profile": profile}
 
+    about_own = bool(_OWN_SOURCES.search(question) and _EXAMINE.search(question) and not _WEB.search(question))
+    # A long question probably brings the text along
+    note = " No document or repository is connected here, so models see only what you write." if about_own and not material and len(question) < 600 else ""
+
     def pick(mode: str, reason: str, **more: Any) -> Dict[str, Any]:
-        return {**plan, "mode": mode, "reason": reason, **more}
+        return {**plan, "mode": mode, "reason": reason + note, **more}
 
     if _EXTENDED.search(question):
         return pick("extended", "You asked for rebuttal or reconsideration.", model=None, role=None)
@@ -156,7 +176,7 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
                     model=model or specialists["strategy"])
     if _OVERLOOKED.search(question):
         return pick("brainstorm", "You asked for overlooked opportunities, so ideas come first and nothing is ranked away.", model=None)
-    if _OWN_SOURCES.search(question) and _EXAMINE.search(question) and not _WEB.search(question):
+    if about_own and material:
         if model:
             return pick("single", "You asked this model to examine your own material.")
         return pick("council", "You asked to examine your own material, so several models investigate it independently.", role=None)
@@ -167,10 +187,17 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
     if model:
         return pick("single", "You asked for this model by name.")
 
+    if not is_english(question):
+        return pick("single", "How much depends on a question can only be judged automatically in English. If this one matters, choose Full council.",
+                    model=specialists["strategy"])
     scores = assess(question)
     weighty = sum(scores.values()) >= 5 or stakes(scores) >= 4 or (stakes(scores) >= 3 and _DECISION.search(question))
     if role is None and weighty:
         return pick("council", "Consequential and complex enough to benefit from independent answers and peer review.")
+    if role is None and stakes(scores) and _CHOICE.search(question):
+        return pick("council", "A choice with something at stake, which benefits from independent answers and peer review.")
+    if role is None and scores["strategic"] and _PROPOSAL.search(question):
+        return pick("council", "An open strategic question, which benefits from different proposals.")
     if _RESEARCH.search(question):
         return pick("research", "You asked for research.", role=None)
     field = "engineering" if _ENGINEERING.search(question) else "strategy"

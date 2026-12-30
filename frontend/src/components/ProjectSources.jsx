@@ -35,7 +35,12 @@ export default function ProjectSources({ context }) {
       )}
       {context.left_out > 0 && (
         <p className="settings-hint">
-          {context.left_out} more matching excerpt{context.left_out === 1 ? '' : 's'} did not fit and {context.left_out === 1 ? 'was' : 'were'} not sent.
+          At least {context.left_out} more matching excerpt{context.left_out === 1 ? '' : 's'} did not fit and {context.left_out === 1 ? 'was' : 'were'} not sent.
+        </p>
+      )}
+      {context.earlier_answers > 0 && (
+        <p className="settings-hint">
+          Earlier answers to nearly the same question were not sent, so that this is a fresh opinion.
         </p>
       )}
     </Collapsible>

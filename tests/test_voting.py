@@ -1,6 +1,7 @@
 """Blind ballots: codes, order, eligibility, validation, counting and concealment. No model is called."""
 
 import random
+import re
 
 import pytest
 
@@ -70,11 +71,24 @@ def test_labels_and_positions_are_evenly_spread():
     ("FINAL RANKING\nABSTAIN: I can't judge law.", "abstained", "can't judge law"),
     ("I like the second one.", "malformed", "No “FINAL RANKING”"),
     ("FINAL RANKING\nthe first is best", "malformed", "no readable lines"),
+    # Ordinary ways to write a ranking
+    ("## FINAL RANKING (best first)\n1. P-202: the only one with numbers\n2. P-101, close behind\n3. P-303 (risky)", "valid", None),
+    ("FINAL RANKING\n3. P-303\n2. P-101\n1. P-202", "valid", None),
+    ("FINAL RANKING\n- P-202\n- P-101\n- P-303", "valid", None),
+    ("FINAL RANKING\nP-202 > P-101 > P-303", "valid", None),
+    ("FINAL RANKING\n1. P-202\n1. P-101\n1. P-303", "invalid", "the same number"),
 ])
 def test_ballots_are_checked_by_rules(text, status, problem):
     read = voting.read_ballot(text, PAPER)
     assert read["status"] == status
     assert problem is None or problem in read["problems"][0]
+    if status == "valid":
+        assert read["tiers"][0][0] == "Response A" and read["tiers"][-1] == ["Response C"]
+
+
+@pytest.mark.parametrize("ranking", ["1. P-202\n1. P-101\n3. P-303", "1. P-202 tied with P-101\n2. P-303", "P-101 = P-202 > P-303"])
+def test_a_tie_is_a_tie_however_it_is_written(ranking):
+    assert [set(t) for t in voting.read_ballot(f"FINAL RANKING\n{ranking}", PAPER)["tiers"]] == [{"Response A", "Response B"}, {"Response C"}]
 
 
 def test_a_cut_off_ballot_is_incomplete_and_ties_are_kept():
@@ -124,6 +138,35 @@ def test_several_proposals_by_one_model_count_as_one_opponent():
     assert votes["sufficient"] and top[A] + top[C] == pytest.approx(1.5)  # (1 against B + their duel) / 2 each
 
 
+def test_a_ballot_with_a_tie_favours_nobody():
+    results = answers(A, B, C)
+    label = {r["model"]: r["label"] for r in results}
+    tied = [{"model": m, "status": "valid", "tiers": [[label[o] for o in (A, B, C) if o != m]]} for m in (A, B, C)]
+    votes = voting.tally(results, tied, [A, B, C])
+    assert [r["score"] for r in votes["ranking"]] == [0.5] * 3 and all(r["tied"] for r in votes["ranking"])
+    # Nobody is the least favoured then, and two that share the last place are both named
+    assert council.minority_label(results, {"aggregate_rankings": votes["ranking"]}) == "the answer furthest from the majority view"
+    last = sorted((label[B], label[C]))
+    assert council.minority_label(results, {"aggregate_rankings": [
+        {"model": A, "rank": 1}, {"model": B, "rank": 2}, {"model": C, "rank": 2}]}) == " or ".join(last)
+
+
+def test_answers_of_one_model_dont_compete_with_each_other():
+    """How a model's two seats compare says nothing about how good they are next to the others."""
+    results = answers(A, B, f"{B}#2", C)
+    prefer = {A: 0, f"{B}#2": 1, B: 2, C: 3}
+    votes = voting.tally(results, evaluate(results, [A, B, C], lambda e, m: prefer[m]), [A, B, C])
+    score = {r["model"]: r["score"] for r in votes["ranking"]}
+    assert votes["sufficient"] and score[B] == score[f"{B}#2"] == 0.5  # both lose to A and win against C
+
+
+def test_a_models_seats_share_one_opinion_on_the_criteria():
+    results = answers(A, B, C)
+    label = next(r["label"] for r in results if r["model"] == C)
+    ev = [{"model": m, "status": "abstained", "scores": {label: {"feasibility": given}}} for m, given in ((A, 5), (B, 1), (f"{B}#2", 1), (f"{B}#3", 1))]
+    assert voting.tally(results, ev, [A, B, f"{B}#2", f"{B}#3"])["criteria"][label]["feasibility"] == 3
+
+
 @pytest.mark.parametrize("members, fail, words", [
     ([A, B], [], "Response"), ([A, f"{A}#2", f"{A}#3"], [], "0 independent"), ([A, B, C], [B, C], "Only 1 independent"), ([A], [], "only one proposal"),
 ])
@@ -147,6 +190,25 @@ def test_too_few_independent_voters_give_no_ranking(members, fail, words):
 def test_statements_of_authorship_are_withheld(text, gone):
     shown = voting.conceal({"response": text, "perspective": {"name": "Devil's advocate"}})
     assert all(g not in shown for g in gone) and "withheld" in shown
+
+
+@pytest.mark.parametrize("text", [
+    "As Claude, I think we should wait.", "This is Claude. I advise waiting.", "Claude here: wait.", "I, Claude, advise waiting.",
+    "Speaking as Anthropic's Claude, I advise waiting.", "As an Anthropic model, I can't verify this.", "My training by OpenAI ended in 2026.",
+    "I'm Qwen, created by Alibaba Cloud.", "I am Kimi, an assistant by Moonshot AI.", "I'm Command A from Cohere.", "As GPT-6.3 Astra, I would wait.",
+    "I am a large language model, trained by Google.", "As a model from Google, my view is wait.", "Wait.\n\n— Claude",
+    "In my previous answer as ChatGPT I said wait.", "Note: I was developed by Anthropic.", "My knowledge as Claude ends in October 2026.",
+    "As Grok, my answer is no.", "Assistant: Gemini 4 Neon\nWait.", "## Claude's answer\nWait."])
+def test_ordinary_ways_to_give_oneself_away_are_withheld(text):
+    shown = voting.conceal({"response": text})
+    names = "claude|anthropic|openai|gpt|gemini|google|grok|qwen|alibaba|kimi|moonshot|command a|cohere"
+    assert not re.search(names, shown, re.I) and "withheld" in shown
+
+
+def test_a_model_nobody_has_heard_of_is_withheld_by_its_own_name():
+    text = "As Zephyr 9, I would wait. Zephyr is also a kind of wind."
+    assert voting.conceal({"response": text, "model": "newlab/zephyr-9"}) == "As [identity withheld], I would wait. Zephyr is also a kind of wind."
+    assert voting.conceal({"response": text}) == text
 
 
 def test_subject_matter_about_ai_companies_is_kept():

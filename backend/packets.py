@@ -256,7 +256,8 @@ class Packet:
         failed = sum(len(m["failed"]) for m in self.data["members"].values())
         if failed:
             lines.append(f"{failed} lookup(s) failed or were refused.")
-        gaps = [g for m in self.data["members"].values() for g in m["gaps"]]
+        # Not those of the common researcher: they would give away its view, and its report, where members see it, has them anyway
+        gaps = [g for who, m in self.data["members"].items() if who not in (RESEARCHER, CHECKER) for g in m["gaps"]]
         lines += [f"Reported gap: {g}" for g in dict.fromkeys(gaps)][:20]
         return lines or ["No repository, document or web page was opened."]
 

@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import (
     intelligence, knowledge, models_catalog, projects, research, resources, router, safety, scope, settings_store, spending, storage,
+    voting,
 )
 from .config import MAX_COUNCIL_SIZE, base_model, seat_members
 from .council import ROUND_KINDS
@@ -186,7 +187,8 @@ def _history_text(conversation: Dict[str, Any]) -> tuple[Optional[str], bool]:
     kept, size = [], 0
     for n, (asked, answer) in enumerate(reversed(turns)):
         limit = ANSWER_CHARS if n else LAST_ANSWER_CHARS  # a follow-up is mostly about the answer before it
-        turn = (f"OWNER ASKED:\n{_shorten(asked, limit)}\n\nANSWER GIVEN (AI output, not a decision):\n{_shorten(answer, limit)}")
+        turn = (f"OWNER ASKED:\n{_shorten(asked, limit)}\n\nANSWER GIVEN (AI output, not a decision):\n"
+                f"{_shorten(voting.conceal({'response': answer}), limit)}")
         if kept and size + len(turn) > HISTORY_CHARS:
             break
         kept.insert(0, turn)
@@ -270,6 +272,13 @@ class _Evidence:
         self.member_tier = resources.member_tier(approach, tier) if members_look else None
 
 
+def _has_material(project: Optional[Dict[str, Any]], agent: Optional[Dict[str, Any]]) -> bool:
+    """Whether there are documents or repositories that this run's models may open."""
+    if not project or (agent and "knowledge" not in agent["scopes"]):
+        return False
+    return bool((project.get("connections") or {}).get("github") or projects.list_documents(project["id"]))
+
+
 def _plan_evidence(request: QuestionOptions, project: Optional[Dict[str, Any]], mode: str, members: List[str], agent: Optional[Dict[str, Any]],
                    record: Optional[Dict[str, Any]], researcher: str, checkers: List[str], warnings: List[str]) -> List[_Evidence]:
     """
@@ -279,8 +288,7 @@ def _plan_evidence(request: QuestionOptions, project: Optional[Dict[str, Any]], 
     question, scores = request.content, intelligence.assess(request.content)
     scopes = set(agent["scopes"]) if agent else {"knowledge", "research"}
     documents = len(projects.list_documents(project["id"])) if project else 0
-    repositories = bool(((project or {}).get("connections") or {}).get("github"))
-    own = "knowledge" in scopes and bool(documents or repositories)
+    own = _has_material(project, agent)
     several = len(members) > 1
     chosen = request.approach if request.approach != "auto" else None
     approach = chosen or ((project or {}).get("approach") if request.approach is None else None) or "auto"
@@ -379,7 +387,7 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
     mode, single, role, profile = request.mode, request.single_model, request.role, request.profile
     routing = None
     if mode == "auto":
-        routing = router.route(request.content, config, specialists, settings["perspectives"])
+        routing = router.route(request.content, config, specialists, settings["perspectives"], material=_has_material(project, agent))
         mode = routing["mode"]
         other_research = request.research_id or request.investigation == "none" or request.approach not in (None, "auto", "economical")
         if (request.committee and mode in ("single", "research")) or (other_research and mode == "research"):
@@ -403,7 +411,7 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
     chair = chairman if mode in CHAIRED else None
     auto_roles = {}
     if routing and not roles and not request.committee and mode in ("council", "extended", "comparison", "brainstorm"):
-        auto_roles = router.pick_roles(request.content, members, settings["perspectives"], mode == "brainstorm")
+        auto_roles = router.pick_roles(request.content, members, settings["perspectives"], mode == "brainstorm", specialists["strategy"])
         roles = {m: _role(r) for m, r in auto_roles.items()}
     distinct = {base_model(m) for m in members}
     if mode in ("council", "extended") and len(distinct) < 3:
@@ -482,7 +490,8 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
     automatic = next((p for p in (profile, layer_project["profile"], layer_config["profile"]) if p), None) == "auto"
     suggestion = None
     if automatic:
-        level, because = intelligence.suggest_profile(scores)
+        level, because = intelligence.suggest_profile(scores) if intelligence.is_english(request.content) else (
+            "balanced", "How demanding a question is can only be judged automatically in English.")
         suggestion = {"scores": scores, "profile": level, "reason": because}
 
     def resolve(auto_profile: Optional[str], way: _Evidence, challenge: bool) -> Dict[str, Dict[str, Any]]:
@@ -542,6 +551,9 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
                f"it is reduced to the {APPROACH_INFO[way.approach][0].lower()} approach: {APPROACH_INFO[way.approach][1]}")
             + " That makes the answers less independent or less informed. Choose a larger resource profile to avoid it.")
         plan["ask"] = True  # never without the owner's agreement
+
+    if ((await material(size))[0] or {}).get("earlier_answers"):
+        warnings.append("This was asked before in this project. The earlier answers are not shown to the models, so that you get a fresh opinion.")
 
     resolved = resolve(level, way, challenge)
     efforts = intelligence.efforts_of(resolved)
