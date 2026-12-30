@@ -68,6 +68,14 @@ change. Twelve went unnoticed at first and got a new or sharper test; then every
    assistants.
 4. Connecting GitHub, Drive and a first assistant.
 
+## Outstanding enhancements
+
+Requested by the owner on 30 December 2026. Recorded only; none is started.
+
+1. A phone-friendly control for each external assistant: Disabled, Approval Required or Autonomous.
+2. A direct Gemini Notebook connection through officially supported interfaces, once those are verified.
+3. Optional participation of Claude Fable 5.2 for exceptional engineering questions and independent technical review.
+
 ## Picking it up
 
 `uv sync && uv run pytest -n 4` (no network, no keys, nothing spent), then `npm ci && npm run lint && npm run build` in
