@@ -2,6 +2,8 @@ import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
 import Citations from './Citations';
+import Marks from './Marks';
+import { withoutFurther } from './answers';
 import { shortModel } from './money';
 import './Stage1.css';
 
@@ -56,13 +58,10 @@ export default function Stage1({
           )}
         </div>
         <div className="response-text markdown-content">
-          <ReactMarkdown>{active.response}</ReactMarkdown>
+          <ReactMarkdown>{withoutFurther(active)}</ReactMarkdown>
         </div>
-        {active.truncated && (
-          <div className="notice notice-warning">
-            This answer reached its length limit and may be cut off. You can raise the limit under Spending.
-          </div>
-        )}
+        <Marks reply={active} />
+        {active.investigation?.stopped && <div className="notice">Its own lookups ended early: {active.investigation.stopped}.</div>}
         <Citations items={active.citations} />
         {onSave && (
           <button type="button" className="btn btn-ghost save-link" onClick={() => onSave(active)}>

@@ -3,7 +3,7 @@ import { api } from '../api';
 import { CloseIcon, PlusIcon } from './Icons';
 import { baseModel, shortModel, MODE_LABELS, MODE_HELP } from './money';
 import {
-  BLANK_OPTIONS, EFFORT_LABELS, INVESTIGATION_OPTIONS, MODES, PROFILES, RESEARCH_OPTIONS, changedCount,
+  APPROACHES, BLANK_OPTIONS, DEPTHS, EFFORT_LABELS, MODES, PROFILES, changedCount, resourceChoices,
 } from './questionOptions';
 import './CouncilSettings.css';
 
@@ -45,6 +45,8 @@ function OptionsSheet({ mode, options, onChange, settings, activeConfig, project
   const roleOptions = roles.map((r) => <option key={r.id} value={r.id}>{r.name}</option>);
 
   const single = mode === 'single' || mode === 'auto' || mode === 'research';
+  const budgets = resourceChoices(settings?.spending);
+  const looks = options.investigation !== 'none' || options.web === 'yes';
   const council = !['single', 'research'].includes(mode);
   const chaired = council && mode !== 'comparison';
   const seats = options.committee || [];
@@ -64,26 +66,51 @@ function OptionsSheet({ mode, options, onChange, settings, activeConfig, project
           <p className="settings-muted">
             All optional, and cleared after sending. You can also just say it: “have Gemini research this”, “ask Opus…”.
           </p>
-          <Select label="Web research" value={options.research} onChange={(research) => onChange({ research })}
-            disabled={Boolean(options.researchId)}
-            hint="Finds current sources before answering. Its cost is part of the estimate.">
-            {RESEARCH_OPTIONS.filter(([v]) => mode !== 'research' || !['none', 'each'].includes(v))
-              .map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          <Select label="Budget" value={options.resources} onChange={(resources) => onChange({ resources })}
+            hint={budgets.find((b) => b.id === options.resources)?.about
+              || 'The most this question may use, not a target: what isn’t needed is not spent.'}>
+            <option value="">{projectId ? 'Project setting' : 'Usual setting'}</option>
+            <option value="auto">Automatic</option>
+            {budgets.map((b) => <option key={b.id} value={b.id}>{b.text}</option>)}
           </Select>
+
+          {council && (
+            <Select label="Research approach" value={options.approach} onChange={(approach) => onChange({ approach })} disabled={!looks}
+              hint={APPROACHES.find(([v]) => v === options.approach)?.[2] || 'Who investigates, and what the others see of it.'}>
+              <option value="">{projectId ? 'Project setting' : 'Automatic'}</option>
+              {APPROACHES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </Select>
+          )}
+          <Select label="How far to look" value={options.investigation} onChange={(investigation) => onChange({ investigation })}
+            hint={projectId ? 'In this project’s documents, connected repositories and, if allowed, the web.' : 'On the web.'}>
+            <option value="">{projectId ? 'Project setting' : 'Automatic'}</option>
+            {DEPTHS.filter(([v]) => (projectId || v !== 'auto') && (mode !== 'research' || v !== 'none')).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </Select>
+          {mode !== 'research' && (
+            <Select label="Web access" value={options.web} onChange={(web) => onChange({ web })}>
+              <option value="">When the question needs it</option>
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
+            </Select>
+          )}
+          {(mode === 'research' || options.approach === 'economical') && (
+            <Select label="Second model checks the findings" value={options.check} onChange={(check) => onChange({ check })}>
+              <option value="">{mode === 'research' ? 'Yes, as usual' : 'No, as usual'}</option>
+              <option value="yes">Yes</option>
+              <option value="no">No</option>
+            </Select>
+          )}
           {options.researchId && (
             <div className="notice">
               Using earlier research: “{options.researchTitle}”.{' '}
-              <button className="link-btn" onClick={() => onChange({ researchId: null, researchTitle: '', research: '' })}>Remove</button>
+              <button className="link-btn" onClick={() => onChange({ researchId: null, researchTitle: '' })}>Remove</button>
             </div>
           )}
-
-          {projectId && mode !== 'research' && (
-            <Select label="Look through this project’s sources" value={options.investigation}
-              onChange={(investigation) => onChange({ investigation })}
-              hint="Each member can search and read documents and connected repositories before answering. Deeper costs more; the estimate includes it.">
-              <option value="">Project setting</option>
-              {INVESTIGATION_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-            </Select>
+          {options.continues && (
+            <div className="notice">
+              Continues an earlier assignment, so both count towards the same limit.{' '}
+              <button className="link-btn" onClick={() => onChange({ continues: null })}>Treat as a new question</button>
+            </div>
           )}
 
           {single && (

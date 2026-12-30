@@ -464,7 +464,7 @@ async def run_research(question: str, kit: Any, researcher: str, reasoning: Dict
         "id": str(uuid.uuid4()), "kind": "findings" if findings else "sources", "question": question, "created_at": _now(),
         "researcher": researcher, "report": text, "truncated": reply["truncated"], "claims": claims,
         "sources": collect_sources(text, packet, RESEARCHER, claims), "check": None, "pages_checked": check_pages,
-        "selected": selected, "lookups": _lookup_lines(packet, RESEARCHER),
+        "selected": selected, "lookups": _lookup_lines(packet, RESEARCHER), "served_model": reply.get("served_model"),
     }
     await check_claims(packet, claims, record["sources"], check_pages)
     record["notes"] = quality_notes(record)

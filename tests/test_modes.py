@@ -1,8 +1,11 @@
 """Operating modes, perspectives, structured chairman, dissent record and extended rounds."""
 
+import asyncio
 import json
 
-from backend import council, settings_store, spending, voting
+import pytest
+
+from backend import council, main, settings_store, spending, voting
 from backend.config import TITLE_MODEL
 
 from conftest import PREFERRED, ballot, events_of, new_conversation, new_key, set_limits
@@ -475,3 +478,58 @@ def test_missing_section_check():
     assert council.missing_sections("") == SECTIONS
     assert council.missing_sections("### executive recommendation:\nx") == SECTIONS[1:]
     assert spending.STAGES.index("rebuttal") < spending.STAGES.index("title")
+
+
+# ---- Recommending more investigation ------------------------------------------------
+
+MORE = """FURTHER INVESTIGATION
+QUESTION: What do airports in Texas charge per pickup, and from when?
+VALUE: It settles whether the margin holds; above $6 the recommendation flips.
+SOURCES: web
+RESOURCES: balanced"""
+
+
+@pytest.mark.parametrize("text,expected", [
+    (f"Wait for the figures.\n\n{MORE}", ("balanced", True, False)),
+    (f"Wait.\n\n**{MORE.replace(chr(10), chr(10) + '**', 1)}".replace("QUESTION:", "QUESTION:**").replace("SOURCES: web", "SOURCES: both"), ("balanced", True, True)),
+    ("Wait.\n\n## " + MORE.replace("RESOURCES: balanced", "RESOURCES: whatever it takes"), (None, True, False)),
+])
+def test_recommendation_to_investigate_further_is_read(text, expected):
+    found = council.parse_further(text)
+    assert (found["resources"], found["web"], found["project"]) == expected
+    assert found["question"].startswith("What do airports in Texas charge") and "margin" in found["value"]
+    assert text[:found["start"]].strip().startswith("Wait") and "FURTHER" not in text[:found["start"]]
+
+
+@pytest.mark.parametrize("text", ["Good enough to decide.", "Further investigation is not needed.", "FURTHER INVESTIGATION\nQUESTION: none"])
+def test_no_recommendation_is_made_up(text):
+    assert council.parse_further(text) is None
+
+
+def test_further_investigation_is_only_offered_and_belongs_to_the_same_assignment(client, provider):
+    provider.responder = lambda body: f"{FULL_SYNTHESIS}\n\n{MORE}" if body["messages"][-1]["content"].startswith("You are the Chairman") else None
+    conv = new_conversation(client)
+    events_of(send(client, conv, "council"))
+    stage3 = assistant(client, conv)["stage3"]
+    assert stage3["further"]["question"].startswith("What do airports") and stage3["missing_sections"] == []
+    assert len(conversation(client, conv)["costs"]) == 1  # it runs only if the owner sends it
+    first = conversation(client, conv)["costs"][0]["run_id"]
+    events_of(client.post(f"/api/conversations/{conv}/message/stream", json={
+        "content": stage3["further"]["question"], "mode": "council", "web": True, "resources": stage3["further"]["resources"],
+        "continues": first, "idempotency_key": new_key(), "approved_max_usd": 5}))
+    assert [r["assignment_id"] for r in conversation(client, conv)["costs"]] == [first, first]
+
+
+def test_long_silent_steps_keep_the_connection_open(monkeypatch):
+    monkeypatch.setattr(main, "KEEP_ALIVE_SECONDS", 0.01)
+
+    async def read():
+        queue = asyncio.Queue()
+        body = main._sse(queue).body_iterator
+        silent = await body.__anext__()
+        for event in ({"type": "complete"}, None):
+            await queue.put(event)
+        return silent, [chunk async for chunk in body]
+    silent, rest = asyncio.run(asyncio.wait_for(read(), 5))
+    assert silent.startswith(":")  # a comment, which readers of the stream ignore
+    assert rest[-1] == 'data: {"type": "complete"}\n\n'

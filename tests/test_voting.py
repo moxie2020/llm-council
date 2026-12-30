@@ -183,3 +183,23 @@ def test_run_reports_failed_and_unreadable_ballots_and_keeps_self_review_out_of_
     chair = next(r["messages"][-1]["content"] for r in provider.requests if r["messages"][-1]["content"].startswith("You are the Chairman"))
     assert "My own cost figure is weak" in chair.split("AUTHORS' CRITICISM OF THEIR OWN PROPOSALS")[1]
     assert not voting.CODE.search(chair.split("PEER")[-1]) and votes["reason"] in chair
+
+
+@pytest.mark.parametrize("text", [
+    "Should you build on Claude or GPT? Claude Opus costs less per token; I am comparing Gemini with both.",
+    "Hire someone as a devil's advocate for each launch. As Google, the company, expands, margins shrink.",
+    "The model made by OpenAI is cheaper. I would use Gemini for the long documents.",
+    "I have looked at how Anthropic prices its API, and I think it is fair.",
+])
+def test_advice_about_products_and_roles_stays_readable(text):
+    assert voting.conceal({"response": text, "perspective": {"name": "Devil's advocate"}}) == text
+
+
+def test_an_order_decided_by_single_judges_is_not_presented_as_a_consensus():
+    results = answers(A, B, C)
+    three = voting.tally(results, evaluate(results, [A, B, C], lambda e, m: m), [A, B, C])
+    assert three["sufficient"] and three["judges_per_pair"] == 1 and "not a consensus" in three["caution"]
+    four = [A, B, C, "x-ai/grok-9"]
+    results = answers(*four)
+    more = voting.tally(results, evaluate(results, four, lambda e, m: m), four)
+    assert more["sufficient"] and more["judges_per_pair"] == 2 and more["caution"] is None

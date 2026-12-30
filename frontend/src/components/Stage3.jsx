@@ -1,5 +1,7 @@
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
+import Marks from './Marks';
+import { withoutFurther } from './answers';
 import { shortModel } from './money';
 import './Stage3.css';
 
@@ -21,11 +23,9 @@ export default function Stage3({ finalResponse, defaultOpen = true, title = 'Sta
             evaluations above for anything that may be missing. It was not asked again.
           </div>
         )}
-        {finalResponse.truncated && (
-          <div className="notice notice-warning stage-notice">This synthesis reached its length limit and may be cut off.</div>
-        )}
+        <Marks reply={finalResponse} />
         <div className="final-text markdown-content">
-          <ReactMarkdown>{finalResponse.response}</ReactMarkdown>
+          <ReactMarkdown>{withoutFurther(finalResponse)}</ReactMarkdown>
         </div>
         {labelToModel && Object.keys(labelToModel).length > 0 && (
           <div className="identity-key">

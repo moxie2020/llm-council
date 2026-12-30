@@ -100,7 +100,6 @@ export default function ExternalAssistants({ projects = [], onOpenConversation }
   };
 
   const allowance = data?.limits;
-  const off = allowance && !(allowance.autonomous_daily_usd > 0 && allowance.autonomous_monthly_usd > 0);
 
   return (
     <section className="card">
@@ -120,9 +119,11 @@ export default function ExternalAssistants({ projects = [], onOpenConversation }
           Tools that can’t sign in that way can use a token: tap “Add assistant”. New connections start with $0 to spend.
         </p>
       </details>
-      {off && (
+      {allowance && (
         <div className="notice">
-          Paid consultations are off for every assistant until you set an allowance under Spending › Edit limits.
+          {allowance.autonomous_on
+            ? `Together they may use ${formatUsd(allowance.autonomous_per_assignment_usd)} per assignment and ${formatUsd(allowance.autonomous_monthly_usd)} a month; ${formatUsd(allowance.autonomous_month_spent_usd)} used this month.`
+            : 'Paid consultations are off for every assistant until you set an allowance under Spending › Edit limits. Reading projects is free.'}
         </div>
       )}
       {created && <NewToken agent={created} onClose={() => setCreated(null)} />}

@@ -339,16 +339,16 @@ export const api = {
     return request('/api/perspectives/restore-defaults', { method: 'POST' });
   },
 
-  /** Cost of one more extended-council round. Sends nothing to any model. */
-  estimateRound(conversationId, kind) {
-    return request(`/api/conversations/${conversationId}/rounds/estimate`, { method: 'POST', body: { kind } });
+  /** Cost of one more extended-council round. Sends nothing to any model. `extra`: a one-time approval (exception_usd). */
+  estimateRound(conversationId, kind, extra = {}) {
+    return request(`/api/conversations/${conversationId}/rounds/estimate`, { method: 'POST', body: { ...extra, kind } });
   },
 
   /** Run an approved round and stream its events. */
-  runRoundStream(conversationId, kind, onEvent, { idempotencyKey, approvedMaxUsd } = {}) {
+  runRoundStream(conversationId, kind, onEvent, { idempotencyKey, approvedMaxUsd, ...extra } = {}) {
     return streamEvents(
       `${API_BASE}/api/conversations/${conversationId}/rounds/stream`,
-      { kind, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+      { ...extra, kind, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
       onEvent
     );
   },
@@ -369,6 +369,11 @@ export const api = {
 
   updateLimits(limits) {
     return request('/api/spending/limits', { method: 'PUT', body: limits });
+  },
+
+  /** Ask OpenRouter what calls with an unknown outcome really cost, and compare totals. Free. */
+  reconcile() {
+    return request('/api/spending/reconcile', { method: 'POST' });
   },
 
   /**
@@ -519,13 +524,13 @@ export const api = {
   },
 
   /** An interrupted run: what finishing it would cost, finish it, or let it go. */
-  estimateResume(conversationId) {
-    return request(`/api/conversations/${conversationId}/resume/estimate`, { method: 'POST' });
+  estimateResume(conversationId, extra = {}) {
+    return request(`/api/conversations/${conversationId}/resume/estimate`, { method: 'POST', body: extra });
   },
 
-  resume(conversationId, idempotencyKey, approvedMaxUsd) {
+  resume(conversationId, { idempotencyKey, approvedMaxUsd, ...extra }) {
     return request(`/api/conversations/${conversationId}/resume`, {
-      method: 'POST', body: { idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
+      method: 'POST', body: { ...extra, idempotency_key: idempotencyKey, approved_max_usd: approvedMaxUsd },
     });
   },
 

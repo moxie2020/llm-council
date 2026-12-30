@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api';
 import { baseModel, formatUsd, shortModel } from './money';
-import { INVESTIGATION_OPTIONS, PROFILES } from './questionOptions';
+import { APPROACHES, DEPTHS, PROFILES, resourceChoices } from './questionOptions';
 import { Field, Money, Status } from './ui';
 
 const AREAS = [['research', 'Research specialist'], ['engineering', 'Engineering specialist'], ['strategy', 'Strategy specialist']];
@@ -11,7 +11,7 @@ const amount = (v) => (v === '' || v == null ? null : Number(v));
 export default function ProjectIntelligence({ project, settings, projects, onChanged }) {
   const initial = {
     profile: project.profile || '', chairman: project.chairman || '', specialists: { ...project.specialists },
-    investigation: project.investigation || 'auto',
+    investigation: project.investigation || 'auto', approach: project.approach || 'auto', resources: project.resources || '',
     daily: project.budget?.daily_usd ?? '', monthly: project.budget?.monthly_usd ?? '', linked: [...project.linked_projects],
   };
   const [form, setForm] = useState(initial);
@@ -28,7 +28,7 @@ export default function ProjectIntelligence({ project, settings, projects, onCha
     try {
       await api.updateProject(project.id, {
         profile: form.profile || null, chairman: form.chairman || null,
-        specialists: form.specialists, investigation: form.investigation,
+        specialists: form.specialists, investigation: form.investigation, approach: form.approach, resources: form.resources || null,
         budget: { daily_usd: amount(form.daily), monthly_usd: amount(form.monthly) },
         linked_projects: form.linked,
       });
@@ -49,10 +49,24 @@ export default function ProjectIntelligence({ project, settings, projects, onCha
           {PROFILES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
       </Field>
-      <Field label="Looking through this project’s sources"
-        hint="Automatic decides per question and gives way to your spending limits, always saying so.">
+      <Field label="Budget per question" hint="The most a question here may use, within your limits.">
+        <select className="field" value={form.resources} onChange={(e) => setForm({ ...form, resources: e.target.value })}>
+          <option value="">Usual setting</option>
+          <option value="auto">Automatic</option>
+          {resourceChoices(settings?.spending).map((b) => <option key={b.id} value={b.id}>{b.text}</option>)}
+        </select>
+      </Field>
+      <Field label="Research approach"
+        hint={APPROACHES.find(([v]) => v === form.approach)?.[2] || 'Decided per question, by how much is at stake and how much there is to find.'}>
+        <select className="field" value={form.approach} onChange={(e) => setForm({ ...form, approach: e.target.value })}>
+          <option value="auto">Automatic</option>
+          {APPROACHES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      </Field>
+      <Field label="How far to look in this project’s sources"
+        hint="Automatic decides per question. If money is short it looks less far, and says so.">
         <select className="field" value={form.investigation} onChange={(e) => setForm({ ...form, investigation: e.target.value })}>
-          {INVESTIGATION_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          {DEPTHS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
         </select>
       </Field>
       <Field label="Chairman">

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { RefreshIcon } from './Icons';
 import { api } from '../api';
 import { formatUsd, shortModel, MODE_LABELS, ROUND_LABELS, STAGE_LABELS, CATEGORY_LABELS, CATEGORY_HELP } from './money';
+import { RESOURCES, resourceChoices } from './questionOptions';
+import { Field, Money } from './ui';
 import './Spending.css';
 import './CouncilSettings.css';
 
@@ -12,15 +14,24 @@ const PERIODS = [
   ['lifetime', 'All time'],
 ];
 
-const MONEY_FIELDS = [
-  ['confirm_threshold_usd', 'Ask for confirmation above', 'Runs whose maximum cost is above this need your approval.'],
-  ['per_request_limit_usd', 'Per-request limit', 'A single run that could cost more than this is blocked.'],
-  ['daily_limit_usd', 'Daily limit', 'Blocks runs that could push today past this amount.'],
-  ['monthly_limit_usd', 'Monthly limit', 'Blocks runs that could push this month past this amount.'],
-  ['research_daily_limit_usd', 'Web research per day', 'Counts research and search calls, within the daily limit.'],
-  ['autonomous_daily_usd', 'External assistants per day', '$0 keeps paid consultations by assistants switched off.'],
-  ['autonomous_monthly_usd', 'External assistants per month', 'For all assistants together, within your overall limits.'],
+const LIMIT_FIELDS = [
+  ['confirm_threshold_usd', 'Ask me above', 'Runs that could cost more than this need your approval first.'],
+  ['per_request_limit_usd', 'Per assignment', 'The most one question may use, with everything that continues it.'],
+  ['daily_limit_usd', 'Per day', 'Stops runs that could push today past this amount.'],
+  ['monthly_limit_usd', 'Per month', 'Stops runs that could push this month past this amount.'],
+  ['research_daily_limit_usd', 'Web research per day', 'For calls that may search the web. Part of the daily limit.'],
 ];
+const ASSISTANT_FIELDS = [
+  ['autonomous_per_assignment_usd', 'Per assignment', 'With $0 here or per month, assistants cannot spend anything.'],
+  ['autonomous_monthly_usd', 'Per month', 'For all assistants together. Part of your overall monthly limit.'],
+  ['autonomous_daily_usd', 'Per day', 'Leave empty for no separate daily limit.'],
+];
+const RESOURCE_FIELDS = RESOURCES.map(([id, name, about]) => [`resource_${id}_usd`, name, about]);
+const MONEY_FIELDS = [...LIMIT_FIELDS, ...ASSISTANT_FIELDS, ...RESOURCE_FIELDS];
+const FIELD_NAMES = {
+  ...Object.fromEntries(LIMIT_FIELDS), ...Object.fromEntries(ASSISTANT_FIELDS.map(([k, name]) => [k, `Assistants, ${name.toLowerCase()}`])),
+  exceptions_enabled: 'One-time approvals above the limits',
+};
 
 const KIND_LABELS = { ...MODE_LABELS, ...Object.fromEntries(Object.entries(ROUND_LABELS).map(([k, v]) => [k, `${v} round`])) };
 
@@ -29,8 +40,7 @@ const TOKEN_FIELDS = [
   ['stage2_max_tokens', 'Stage 2 ranking'],
   ['stage3_max_tokens', 'Stage 3 chairman (also round updates)'],
   ['round_max_tokens', 'Extended rounds (each member)'],
-  ['research_max_tokens', 'Web research report'],
-  ['research_max_searches', 'Searches per research call (1–10)'],
+  ['research_max_tokens', 'Research report'],
   ['title_max_tokens', 'Title'],
 ];
 
@@ -73,7 +83,85 @@ function LimitBar({ label, spent, limit }) {
   );
 }
 
-export default function SpendingDashboard({ onOpenConversation }) {
+const shown = (v) => (v == null ? 'none' : typeof v === 'boolean' ? (v ? 'on' : 'off') : formatUsd(v));
+
+/** The proposed operating budget next to what applies now. Filling it in changes nothing until it is saved. */
+function ProposedBudget({ proposed, limits, onFill }) {
+  const parts = [
+    ['Operating budget', proposed.limits, 'Fill in this budget'],
+    ['Allowance for external assistants', proposed.autonomous, 'Fill in this allowance'],
+  ].map(([title, values, action]) => ({ title, values, action, changes: Object.entries(values).filter(([k, v]) => limits[k] !== v) }));
+  if (parts.every((p) => p.changes.length === 0)) return null;
+  return (
+    <details className="history-details">
+      <summary>Proposed budget (not active)</summary>
+      {parts.filter((p) => p.changes.length > 0).map(({ title, values, action, changes }) => (
+        <div key={title}>
+          <h3 className="cost-section-title">{title}</h3>
+          <ul className="cost-rows">
+            {changes.map(([k, v]) => (
+              <li key={k} className="cost-row">
+                <span className="cost-row-name">{FIELD_NAMES[k] || k}</span>
+                <span className="cost-row-amount">{shown(limits[k])} → {shown(v)}</span>
+              </li>
+            ))}
+          </ul>
+          <button className="btn btn-block" onClick={() => onFill(values)}>{action}</button>
+        </div>
+      ))}
+      <p className="settings-hint">This only fills in the form below. Your limits change when you tap “Save limits”.</p>
+    </details>
+  );
+}
+
+/** Compare the app's own record with OpenRouter's, and settle calls whose answer never arrived. */
+function Reconcile({ unsettled, onDone }) {
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const check = async () => {
+    setBusy(true);
+    try {
+      setResult(await api.reconcile());
+      await onDone();
+    } catch (e) {
+      setResult({ error: e.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const compared = result?.ledger && result.provider;
+  return (
+    <>
+      <p className="settings-hint">
+        {unsettled > 0
+          ? `${unsettled} call${unsettled === 1 ? '' : 's'} ended without an answer and still count${unsettled === 1 ? 's' : ''} at the maximum. OpenRouter may know the real cost.`
+          : 'Every call has a confirmed or computed cost.'}
+      </p>
+      <button className="btn btn-block" onClick={check} disabled={busy}>{busy ? 'Checking…' : 'Compare with OpenRouter'}</button>
+      {result && (
+        <div className={`notice ${result.error ? 'notice-error' : ''}`} role="status">
+          {result.error || [
+            result.settled > 0 && `${result.settled} call${result.settled === 1 ? '' : 's'} settled, ${formatUsd(result.released_usd)} less than counted before.`,
+            result.not_found > 0 && `OpenRouter has no record yet of ${result.not_found}; ${result.not_found === 1 ? 'it stays' : 'they stay'} at the maximum.`,
+            result.settled + result.not_found === 0 && 'Nothing was left to settle.',
+          ].filter(Boolean).join(' ')}
+          {compared && (
+            <ul className="brief-list">
+              {[['Today', 'day'], ['This month', 'month']].map(([label, p]) => (
+                <li key={p}>
+                  {label} (UTC): {formatUsd(result.ledger[p])} here, {result.provider[p] == null ? 'not reported' : formatUsd(result.provider[p])} at OpenRouter
+                </li>
+              ))}
+            </ul>
+          )}
+          {compared && 'OpenRouter’s totals cover everything done with this key, also outside this app.'}
+        </div>
+      )}
+    </>
+  );
+}
+
+export default function SpendingDashboard({ onOpenConversation, onLimitsChange, defaultResources = 'auto', onDefaultResources }) {
   const [period, setPeriod] = useState('month');
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
@@ -122,10 +210,11 @@ export default function SpendingDashboard({ onOpenConversation }) {
     try {
       const payload = { ...form };
       for (const [k] of MONEY_FIELDS) payload[k] = Number(payload[k]);
+      if (form.autonomous_daily_usd === '' || form.autonomous_daily_usd == null) payload.autonomous_daily_usd = null;
       for (const [k] of TOKEN_FIELDS) payload[k] = Math.round(Number(payload[k]));
       const limits = await api.updateLimits(payload);
       setForm({ ...limits });
-      await load(period);
+      await Promise.all([load(period), onLimitsChange?.()]);
       setStatus({ type: 'success', text: 'Limits saved. They apply to the next run.' });
     } catch (e) {
       setStatus({ type: 'error', text: e.message });
@@ -145,7 +234,11 @@ export default function SpendingDashboard({ onOpenConversation }) {
     );
   }
 
-  const { periods, limits, balance } = data;
+  const { periods, limits, balance, accuracy } = data;
+  const money = ([key, label, help]) => (
+    <Money key={key} label={label} hint={help} value={form[key]} placeholder={key === 'autonomous_daily_usd' ? 'No daily limit' : undefined}
+      onChange={(v) => setForm({ ...form, [key]: v })} />
+  );
   const credit = [balance?.credits_remaining_usd, balance?.key_limit_remaining_usd].filter((v) => v != null);
 
   return (
@@ -157,8 +250,8 @@ export default function SpendingDashboard({ onOpenConversation }) {
           <LimitBar label="Today" spent={periods.day.total} limit={limits.daily_limit_usd} />
           <LimitBar label="This month" spent={periods.month.total} limit={limits.monthly_limit_usd} />
           <LimitBar label="Web research today" spent={data.limit_status.research_day_spent_usd} limit={limits.research_daily_limit_usd} />
-          {limits.autonomous_daily_usd > 0 && (
-            <LimitBar label="External assistants today" spent={data.limit_status.autonomous_day_spent_usd} limit={limits.autonomous_daily_usd} />
+          {data.limit_status.autonomous_on && (
+            <LimitBar label="External assistants this month" spent={data.limit_status.autonomous_month_spent_usd} limit={limits.autonomous_monthly_usd} />
           )}
           <div className="stat-grid">
             <div className="stat"><span className="cost-row-sub">This week</span><strong>{formatUsd(periods.week.total)}</strong></div>
@@ -168,6 +261,25 @@ export default function SpendingDashboard({ onOpenConversation }) {
             Totals include confirmed charges, costs computed from token counts, calls whose outcome is unknown
             (counted at their maximum) and reservations for runs in progress.
           </p>
+          <Reconcile unsettled={data.unsettled} onDone={() => load(period)} />
+        </section>
+
+        <section className="card">
+          <h2 className="card-title">Budget per question</h2>
+          <Field label="Usual budget" hint="Automatic picks one from the question and says why. You can choose another for a single question under Options.">
+            <select className="field" value={defaultResources} onChange={(e) => onDefaultResources(e.target.value)}>
+              <option value="auto">Automatic</option>
+              {resourceChoices(limits).map((b) => <option key={b.id} value={b.id}>{b.text}</option>)}
+            </select>
+          </Field>
+          <p className="settings-hint">A budget is what a question may use, not what it should. It never changes which models answer or how hard they think.</p>
+          {accuracy.runs > 0 && (
+            <p className="settings-hint">
+              {accuracy.runs} finished run{accuracy.runs === 1 ? '' : 's'} in the period below: {formatUsd(accuracy.approved_usd)} approved,{' '}
+              {formatUsd(accuracy.expected_usd)} expected, {formatUsd(accuracy.actual_usd)} spent.
+              {accuracy.over_approved > 0 && ` ${accuracy.over_approved} went over what was approved.`}
+            </p>
+          )}
         </section>
 
         {/* ---- Balance ---- */}
@@ -294,24 +406,21 @@ export default function SpendingDashboard({ onOpenConversation }) {
         {form && (
           <section className="card">
             <h2 className="card-title">Edit limits</h2>
-            {MONEY_FIELDS.map(([key, label, help]) => (
-              <label key={key} className="form-field">
-                <span className="form-label">{label}</span>
-                <span className="money-input">
-                  <span aria-hidden="true">$</span>
-                  <input
-                    className="field"
-                    type="number"
-                    inputMode="decimal"
-                    min="0"
-                    step="0.5"
-                    value={form[key]}
-                    onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-                  />
-                </span>
-                <span className="settings-hint">{help}</span>
-              </label>
-            ))}
+            <ProposedBudget proposed={data.proposed} limits={limits} onFill={(values) => { setForm({ ...form, ...values }); setStatus(null); }} />
+            {LIMIT_FIELDS.map(money)}
+            <label className="toggle toggle-row">
+              <input type="checkbox" checked={!!form.exceptions_enabled} onChange={(e) => setForm({ ...form, exceptions_enabled: e.target.checked })} />
+              <span>
+                Let me approve single runs above these limits
+                <span className="settings-hint">Each needs its own approval with a stated maximum. Assistants can never do this.</span>
+              </span>
+            </label>
+            <h3 className="cost-section-title">External assistants, on their own</h3>
+            {ASSISTANT_FIELDS.map(money)}
+            <details className="advanced">
+              <summary>What each budget allows</summary>
+              {RESOURCE_FIELDS.map(money)}
+            </details>
             <label className="toggle toggle-row">
               <input
                 type="checkbox"
@@ -342,11 +451,14 @@ export default function SpendingDashboard({ onOpenConversation }) {
             </label>
 
             <details className="advanced">
-              <summary>Output limits (tokens)</summary>
+              <summary>Planned answer length (tokens)</summary>
               <p className="settings-hint">
-                Sent as max_tokens on every request, so they cap what each call can cost. Reasoning settings
-                add 2,048 / 8,192 / 16,384 tokens (low / medium / high). Too low a limit can cut answers short.
+                What every step is sure to get, plus room for reasoning. The estimate is based on these.
               </p>
+              <label className="toggle toggle-row">
+                <input type="checkbox" checked={!!form.flexible_output} onChange={(e) => setForm({ ...form, flexible_output: e.target.checked })} />
+                <span>Let answers run longer while approved money is left, instead of cutting them off</span>
+              </label>
               {TOKEN_FIELDS.map(([key, label]) => (
                 <label key={key} className="form-field">
                   <span className="form-label">{label}</span>
@@ -385,7 +497,8 @@ export default function SpendingDashboard({ onOpenConversation }) {
                   <span className="cost-row-main">
                     <span className="cost-row-name">{new Date(r.created_at).toLocaleString()}</span>
                     <span className="cost-row-sub">
-                      {KIND_LABELS[r.kind] || r.kind} · {r.config_name} · {r.status} · reserved {formatUsd(r.reserved_usd)}
+                      {KIND_LABELS[r.kind] || r.kind} · {r.config_name} · {r.status} · at most {formatUsd(r.reserved_usd)}
+                      {r.exception_usd != null && ' · one-time approval'}{r.assignment_id !== r.run_id && ' · continues an earlier run'}
                     </span>
                   </span>
                   <span className="cost-row-amount">{formatUsd(r.totals.total, { precise: true })}</span>

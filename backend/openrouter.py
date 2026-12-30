@@ -337,9 +337,12 @@ async def query_model(
     truncated = finish == "length"
     citations = _citations(message)
     tool_calls = [c for c in message.get("tool_calls") or [] if isinstance(c, dict) and c.get("function")] if tools else []
-    empty = not (isinstance(content, str) and content.strip()) and not (tool_calls and not truncated) and not (stage == "search" and citations)
+    cut_request = truncated and bool(tool_calls)  # half a request for lookups: neither usable nor an answer
+    empty = cut_request or not ((isinstance(content, str) and content.strip()) or tool_calls or (stage == "search" and citations))
     problem = None
-    if empty:
+    if cut_request:
+        problem = "cut off at the output limit while asking for lookups"
+    elif empty:
         # Billed, but there is nothing to use: typically reasoning took the whole output limit
         problem = "no answer text returned" + (" (output limit used up by reasoning)" if truncated else "")
     elif truncated and stage != "search":
@@ -352,7 +355,7 @@ async def query_model(
         return None
     return {
         'content': content or '',
-        'tool_calls': [] if truncated else tool_calls,
+        'tool_calls': tool_calls,
         'counted_usd': counted,
         'reasoning_details': replayable(message.get('reasoning_details')),
         'citations': citations,

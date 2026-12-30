@@ -10,6 +10,8 @@ import Evidence, { LiveLookups } from './Evidence';
 import Collapsible from './Collapsible';
 import AnswerFeedback from './AnswerFeedback';
 import ReactMarkdown from 'react-markdown';
+import Further from './Further';
+import Marks from './Marks';
 import { MODE_LABELS, baseModel, shortModel } from './money';
 
 /** Models that did not answer, from live events or the saved record. */
@@ -51,7 +53,7 @@ function Challenge({ challenge }) {
       {challenge.response && !challenge.error ? (
         <div className="markdown-content"><ReactMarkdown>{challenge.response}</ReactMarkdown></div>
       ) : <div className="notice notice-warning">The challenger did not answer. It was not asked again.</div>}
-      {challenge.truncated && <div className="notice notice-warning">This text reached its length limit and may be cut off.</div>}
+      <Marks reply={challenge} />
     </Collapsible>
   );
 }
@@ -65,7 +67,7 @@ const STAGE1_TITLE = {
 };
 
 export default function AssistantMessage({
-  msg, index, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError, onSave,
+  msg, index, conversation, expandAll, isLast, isLoading, onRefresh, onRequestRound, roundBusy, roundError, onSave, onInvestigateFurther,
 }) {
   // onSave(part, response, label): offered only for project conversations, once the answer is stored
   const save = onSave && !msg.loading?.stage1 && !msg.loading?.stage3 && !isLoadingLast(isLast, isLoading) ? onSave : null;
@@ -76,6 +78,7 @@ export default function AssistantMessage({
   const unknown = msg.unknownCitations || msg.metadata?.unknown_citations || [];
   const failed = failedMembers(msg);
   const answerOnly = mode === 'single' || mode === 'comparison';
+  const further = msg.stage3?.further || (mode === 'single' ? msg.stage1?.[0]?.further : null);
 
   return (
     <div className="assistant-message">
@@ -99,7 +102,12 @@ export default function AssistantMessage({
 
       <RunDetails council={msg.council} />
 
-      {msg.loading?.research && <Loading text="Searching the web…" />}
+      {msg.loading?.research && (
+        <>
+          <Loading text={msg.loading.research === 'gather' ? 'One model is gathering the sources for everyone…' : 'Investigating…'} />
+          <LiveLookups lookups={msg.lookups} />
+        </>
+      )}
       {msg.research && (
         <ResearchReport record={msg.research} reused={!!msg.council?.research?.reused} defaultOpen={mode === 'research'}
           onSave={save && ((part, r, label) => save(part, r, label))} />
@@ -112,10 +120,10 @@ export default function AssistantMessage({
         </div>
       )}
 
-      {msg.loading?.evidence && <Loading text="Fixing the evidence every member gets…" />}
+      {msg.loading?.evidence && <Loading text="Getting the sources ready…" />}
       {/* Stage 1: independent answers */}
       {msg.loading?.stage1 && (
-        <Loading text={mode === 'single' ? 'Waiting for the answer…' : msg.lookups?.length ? 'Members are looking through your sources…' : 'Collecting independent responses…'} />
+        <Loading text={mode === 'single' ? 'Waiting for the answer…' : 'Every member is working on its own answer…'} />
       )}
       {msg.loading?.stage1 && <LiveLookups lookups={msg.lookups} />}
       {msg.stage1 && (
@@ -147,6 +155,7 @@ export default function AssistantMessage({
             labelToModel={msg.metadata?.label_to_model}
             votes={msg.metadata?.votes}
             aggregateRankings={msg.metadata?.aggregate_rankings}
+            chairman={msg.stage3?.model}
             defaultOpen={expandAll}
           />
           <DissentRecord dissent={msg.metadata?.dissent} defaultOpen={expandAll} />
@@ -161,6 +170,9 @@ export default function AssistantMessage({
 
       {msg.loading?.challenge && <Loading text="Another model is challenging the conclusion…" />}
       <Challenge challenge={msg.challenge} />
+      {!msg.loading && further && (
+        <Further further={further} inProject={Boolean(conversation.project_id)} onInvestigate={isLast && onInvestigateFurther ? () => onInvestigateFurther(further, msg.council?.run_id) : null} />
+      )}
       <Evidence evidence={msg.evidence} />
 
       {msg.error && (

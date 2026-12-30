@@ -473,13 +473,18 @@ Use these Markdown headings, in this order; one line is enough where there is li
 {_sections_spec(CHALLENGE_SECTIONS)}"""
 
 
+def _marks(reply: Dict[str, Any]) -> Dict[str, Any]:
+    """What a reader must know about an answer: that it was cut off, or that another model than the one asked wrote it."""
+    return {k: reply[k] for k in ("truncated", "served_model") if reply.get(k)}
+
+
 async def challenge_synthesis(user_query: str, stage1_results: List[Dict[str, Any]], synthesis: str, challenger: str,
                               reasoning: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
     reply = await query_model(challenger, [{"role": "user", "content": build_challenge_prompt(user_query, stage1_results, synthesis)}],
                               reasoning=(reasoning or {}).get(challenger), stage="challenge")
     if reply is None:
         return {"model": challenger, "response": "The independent challenge could not be completed.", "error": True}
-    return {"model": challenger, "response": reply["content"], **({"truncated": True} if reply.get("truncated") else {})}
+    return {"model": challenger, "response": reply["content"], **_marks(reply)}
 
 
 def parse_position(text: str) -> Optional[str]:
@@ -535,7 +540,8 @@ async def stage1_collect_responses(
 
     Returns:
         List of dicts with 'model', 'response' and, if assigned, 'perspective';
-        'truncated' if cut off at the output limit; 'investigation' if it gathered
+        'truncated' if cut off at the output limit; 'served_model' if another model
+        answered than the one asked; 'investigation' if it gathered
         evidence; 'further' if it recommends more (single mode)
     """
     models = council_models or COUNCIL_MODELS
@@ -549,14 +555,12 @@ async def stage1_collect_responses(
             response = await query_model(model, messages, reasoning=reasoning.get(model), stage="stage1")
         if response is None:  # Only include successful responses
             return
-        result = {"model": model, "response": response.get("content", "")}
+        result = {"model": model, "response": response.get("content", ""), **_marks(response)}
         if perspectives.get(model):
             result["perspective"] = perspectives[model]
         further = parse_further(result["response"]) if mode == "single" else None
         if further:
             result["further"] = further
-        if response.get("truncated"):
-            result["truncated"] = True
         if response.get("investigation"):
             result["investigation"] = response["investigation"]
         results[model] = result
@@ -594,7 +598,7 @@ async def stage2_collect_rankings(
         text = response.get("content", "")
         ballot = voting.read_ballot(text, papers[model], bool(response.get("truncated")))
         evaluations.append({
-            "model": model, "ranking": text, "codes": papers[model]["codes"], **ballot,
+            "model": model, "ranking": text, "codes": papers[model]["codes"], **ballot, **_marks(response),
             # Best first, in the shared labels
             "parsed_ranking": [label for tier in ballot["tiers"] for label in tier],
         })
@@ -615,9 +619,7 @@ async def _chairman(prompt: str, chairman: str, reasoning, stage: str, sections=
             "missing_sections": [],
         }
     text = response.get('content', '')
-    result = {"model": chairman, "response": text, "missing_sections": missing_sections(text, sections)}
-    if response.get("truncated"):
-        result["truncated"] = True
+    result = {"model": chairman, "response": text, "missing_sections": missing_sections(text, sections), **_marks(response)}
     further = parse_further(text)
     if further:
         result["further"] = further
@@ -671,9 +673,7 @@ async def run_round(
         if responses[m] is not None:
             text = responses[m].get("content", "")
             own = next(r for r in stage1_results if r["model"] == m)
-            entry = {"model": m, "response": text}
-            if responses[m].get("truncated"):
-                entry["truncated"] = True
+            entry = {"model": m, "response": text, **_marks(responses[m])}
             if own.get("perspective"):
                 entry["perspective"] = own["perspective"]
             if kind == "reconsideration":

@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import Collapsible from './Collapsible';
-import { shortModel } from './money';
+import Marks from './Marks';
+import { baseModel, shortModel } from './money';
 import './Stage2.css';
 
 const nameOf = (label, labelToModel) => (labelToModel?.[label] ? shortModel(labelToModel[label]) : label);
@@ -25,10 +26,11 @@ function withNames(evaluation, labelToModel) {
 }
 
 /** The count: who won, or why there is no result. */
-function Result({ votes }) {
+function Result({ votes, chairman }) {
   if (!votes.sufficient) {
     return <div className="notice notice-warning">No ranking for this question. {votes.reason}</div>;
   }
+  const own = votes.ranking.filter((r) => baseModel(r.model) === chairman);
   return (
     <div className="aggregate-rankings">
       <h4>Result</h4>
@@ -42,6 +44,13 @@ function Result({ votes }) {
           </div>
         ))}
       </div>
+      {votes.caution && <div className="notice">{votes.caution}</div>}
+      {own.length > 0 && (
+        <p className="settings-hint">
+          The chairman’s own model wrote {own.map((r) => `${r.label} (#${r.rank})`).join(', ')}. The chairman is not told that. Compare its
+          synthesis with the other answers if it leans that way.
+        </p>
+      )}
       <p className="stage-description">{votes.method} This shows what other models preferred, not what is right.</p>
     </div>
   );
@@ -110,7 +119,7 @@ function Components({ votes, labelToModel }) {
   );
 }
 
-export default function Stage2({ rankings, votes, labelToModel, aggregateRankings, defaultOpen = true }) {
+export default function Stage2({ rankings, votes, labelToModel, aggregateRankings, chairman, defaultOpen = true }) {
   const [activeTab, setActiveTab] = useState(0);
   if (!rankings?.length && !votes) return null;
 
@@ -123,7 +132,7 @@ export default function Stage2({ rankings, votes, labelToModel, aggregateRanking
     <Collapsible className="stage2" title="Stage 2: Blind evaluation" subtitle={subtitle} defaultOpen={defaultOpen}>
       {votes ? (
         <>
-          <Result votes={votes} />
+          <Result votes={votes} chairman={chairman} />
           <Components votes={votes} labelToModel={labelToModel} />
           <Criteria votes={votes} labelToModel={labelToModel} />
           <Ballots votes={votes} labelToModel={labelToModel} />
@@ -162,6 +171,7 @@ export default function Stage2({ rankings, votes, labelToModel, aggregateRanking
           <div className="tab-content ranking-content markdown-content">
             <ReactMarkdown>{withNames(active, labelToModel)}</ReactMarkdown>
           </div>
+          <Marks reply={active} />
           {active.parsed_ranking?.length > 0 && !votes && (
             <div className="parsed-ranking">
               <strong>Extracted ranking:</strong>

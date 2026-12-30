@@ -60,7 +60,7 @@ def _exception_offer(funds: Funds, estimate: Dict[str, Any], problems: List[spen
         return None
     wanted = min(estimate["useful_usd"], funds.amounts[funds.profile(estimate["required_usd"])])
     usd = float(math.ceil(max(estimate["required_usd"], wanted)))
-    return {"usd": usd, "exceeds": [p.message for p in problems]} if usd <= EXCEPTION_CEILING_USD else None
+    return {"usd": usd, "exceeds": [p.rule for p in problems]} if usd <= EXCEPTION_CEILING_USD else None
 
 
 async def _estimate_response(plan: Dict[str, Any], force_confirmation: bool = False) -> Dict[str, Any]:
@@ -87,7 +87,7 @@ async def _estimate_response(plan: Dict[str, Any], force_confirmation: bool = Fa
         result["exception"] = _exception_offer(funds, estimate, problems)
     elif funds.exception_usd is not None:
         result["exception"] = {"usd": funds.exception_usd, "approved": True,
-                               "exceeds": [p.message for p in spending.problems(estimate, **funds.rules)]}
+                               "exceeds": [p.rule for p in spending.problems(estimate, **funds.rules)]}
     result["requires_confirmation"] = result["requires_confirmation"] or bool(
         funds.exception_usd is not None or funds.limits["always_confirm"]
         or estimate["total_usd"] + funds.spent > funds.limits["confirm_threshold_usd"] + 1e-9)

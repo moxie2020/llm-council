@@ -8,7 +8,7 @@ const LOOKUP_TEXT = {
   search_project: 'searched the project', list_documents: 'listed the documents', read_document: 'read', read_register: 'read the register',
   list_repository_files: 'listed files', search_repository: 'searched the code', read_repository_file: 'read',
   repository_history: 'looked at the history', compare_versions: 'compared versions', pull_requests: 'looked at pull requests',
-  open_web_page: 'opened',
+  list_branches: 'listed branches', search_web: 'searched the web for', open_web_page: 'opened',
 };
 
 /** One lookup in a few words. Models choose the arguments, so they are only ever shown as text. */
@@ -17,13 +17,19 @@ function describe({ tool, args = {} }) {
   return `${LOOKUP_TEXT[tool] || tool}${what ? ` ${String(what).slice(0, 80)}` : ''}`;
 }
 
+const ROLES = { researcher: 'Researcher', checker: 'Checker' };
+
+/** Members are known by their model, the two roles that work for everyone by name. */
+const investigator = (who, members) => (ROLES[who]
+  ? `${ROLES[who]}${members?.[who]?.model ? ` (${shortModel(members[who].model)})` : ''}` : shortModel(who));
+
 /** Shown while members are looking things up. */
 export function LiveLookups({ lookups }) {
   if (!lookups?.length) return null;
   return (
     <ul className="live-lookups" aria-live="polite">
       {lookups.slice(-3).map((l, i) => (
-        <li key={lookups.length - i} className="settings-hint">{shortModel(l.model)} {describe(l)}</li>
+        <li key={lookups.length - i} className="settings-hint">{ROLES[l.who] || shortModel(l.model)} {describe(l)}</li>
       ))}
     </ul>
   );
@@ -40,7 +46,10 @@ function PacketText({ packetId, item }) {
   return (
     <details className="history-details" onToggle={open}>
       <summary>[{item.label}] {item.reference}</summary>
-      <span className="settings-hint">Found by {item.found_by.map(shortModel).join(', ')} · {item.chars.toLocaleString()} characters</span>
+      <span className="settings-hint">
+        Found by {item.found_by.map((w) => investigator(w)).join(', ')} · {item.chars.toLocaleString()} characters
+        {item.excerpt && ' · only an excerpt'}{item.common && ' · given to every member'}
+      </span>
       {error ? <div className="notice notice-error">{error}</div> : <pre className="verbatim">{text ?? 'Loading…'}</pre>}
     </details>
   );
@@ -80,7 +89,7 @@ function Manifest({ packetId }) {
           </ul>
           {Object.entries(packet.members).map(([model, m]) => (
             <details key={model} className="history-details">
-              <summary>{shortModel(model)}: {m.lookups.length} lookup{m.lookups.length === 1 ? '' : 's'}</summary>
+              <summary>{investigator(model, packet.members)}: {m.lookups.length} lookup{m.lookups.length === 1 ? '' : 's'}</summary>
               <ol className="brief-list">
                 {m.lookups.map((l, i) => <li key={i}>{describe(l)} <span className="settings-hint">[{l.label}]</span></li>)}
                 {m.failed.map((l, i) => <li key={`f${i}`}>{describe(l)} <span className="settings-hint">Failed: {l.reason}</span></li>)}
@@ -103,8 +112,11 @@ export default function Evidence({ evidence, defaultOpen = false }) {
   const stopped = members.filter(([, m]) => m.stopped);
   const found = evidence.evidence.filter((e) => e.kind !== 'listing');
   const [first] = evidence.coverage;
+  const { documents, web } = evidence; // not recorded for older answers
   const subtitle = [
     first && !first.error && `${first.files_read} of ${first.files_total} files opened`,
+    documents?.opened > 0 && `${documents.opened} of ${documents.available} documents opened`,
+    web?.searches > 0 && `${web.searches} web search${web.searches === 1 ? '' : 'es'}`,
     found.length > 0 && `${found.length} finding${found.length === 1 ? '' : 's'}`,
     gaps.length > 0 && `${gaps.length} gap${gaps.length === 1 ? '' : 's'}`,
   ].filter(Boolean).join(' · ') || 'Nothing was looked up';
@@ -122,8 +134,20 @@ export default function Evidence({ evidence, defaultOpen = false }) {
             )}
           </li>
         ))}
-        {members.map(([model, m]) => (
-          <li key={model}>{shortModel(model)}: {m.lookups} lookup{m.lookups === 1 ? '' : 's'}{m.stopped && `, ${m.stopped}`}</li>
+        {documents?.available > 0 && (
+          <li>
+            Documents: {documents.opened} of {documents.available} opened, {documents.opened_fully} in full.
+            {documents.opened_fully < documents.available && ' This is not a review of everything in the project.'}
+          </li>
+        )}
+        {web && (web.searches > 0 || web.pages > 0) && (
+          <li>
+            Web: {web.searches} search{web.searches === 1 ? '' : 'es'}, {web.pages} page{web.pages === 1 ? '' : 's'} seen, {web.pages_opened} opened.
+            {web.pages_opened < web.pages && ' The others were only seen as search excerpts.'}
+          </li>
+        )}
+        {members.map(([who, m]) => (
+          <li key={who}>{investigator(who, evidence.members)}: {m.lookups} lookup{m.lookups === 1 ? '' : 's'}{m.stopped && `, ${m.stopped}`}</li>
         ))}
         {failed > 0 && <li>{failed} lookup{failed === 1 ? '' : 's'} failed or were refused. The evidence record lists them.</li>}
       </ul>

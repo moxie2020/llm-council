@@ -37,8 +37,10 @@ function App() {
   const [settings, setSettings] = useState(null);
   const [settingsError, setSettingsError] = useState(null);
   const [estimating, setEstimating] = useState(false);
-  // { data, mode: 'confirm' | 'details', content } while the cost sheet is open
+  // { data, mode: 'confirm' | 'details' | 'round' | 'resume', content, kind, request } while the cost sheet is open.
+  // `request` is what was estimated: the options, or a one-time approval for a round or a resumed run
   const [costSheet, setCostSheet] = useState(null);
+  const [recalculating, setRecalculating] = useState(false);
   // Live upper-bound estimate for the draft: { content, data }
   const [preview, setPreview] = useState(null);
   // For the next question: which steps run, how hard the models think, and one-off choices
@@ -260,8 +262,8 @@ function App() {
    * double tap or a retry after a network error can never start a second
    * paid run (the server answers 409 duplicate instead).
    */
-  const keyFor = (content) => {
-    const signature = `${currentConversationId}|${optionsKey}|${content}`;
+  const keyFor = (...parts) => {
+    const signature = JSON.stringify([currentConversationId, ...parts]);
     if (idempotency.current?.signature !== signature) {
       idempotency.current = { signature, key: newIdempotencyKey() };
     }
@@ -279,15 +281,34 @@ function App() {
     handleUiChange({ default_profile: value || 'default' });
   };
 
-  const showEstimateSheet = async (content, mode) => {
+  const showEstimateSheet = async (content, mode, request = JSON.parse(optionsKey)) => {
     setEstimating(true);
     try {
-      const data = await api.estimate(currentConversationId, content, JSON.parse(optionsKey));
-      setCostSheet({ data, mode, content });
+      const data = await api.estimate(currentConversationId, content, request);
+      setCostSheet({ data, mode, content, request });
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost.' });
     } finally {
       setEstimating(false);
+    }
+  };
+
+  /** In the cost sheet: the same run with another budget, or with a one-time approval above the limits. */
+  const handleRecalculate = async (changes) => {
+    const { mode, content, kind } = costSheet;
+    const request = { ...costSheet.request, ...changes };
+    if (request.exception_usd == null) delete request.exception_usd;
+    setRecalculating(true);
+    try {
+      const data = mode === 'round' ? await api.estimateRound(currentConversationId, kind, request)
+        : mode === 'resume' ? await api.estimateResume(currentConversationId, request)
+          : await api.estimate(currentConversationId, content, request);
+      setCostSheet((open) => open && { ...open, data, request });
+    } catch (error) {
+      setCostSheet(null);
+      setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
+    } finally {
+      setRecalculating(false);
     }
   };
 
@@ -296,32 +317,43 @@ function App() {
     if (!currentConversationId || isLoading || estimating) return;
     setSendError(null);
     setEstimating(true);
+    const request = JSON.parse(optionsKey);
     let data;
     try {
-      data = await api.estimate(currentConversationId, content, JSON.parse(optionsKey));
+      data = await api.estimate(currentConversationId, content, request);
     } catch (error) {
       setSendError({ message: error.message || 'Could not estimate the cost. Nothing was sent.' });
       setEstimating(false);
       return;
     }
     setEstimating(false);
-    if (data.blocked) {
+    if (data.blocked && !data.exception && data.blocked.code !== 'resource_profile') {
       setSendError({ message: data.blocked.message, code: data.blocked.code });
       return;
     }
-    if (data.requires_confirmation) {
-      setCostSheet({ data, mode: 'confirm', content });
+    if (data.blocked || data.requires_confirmation) { // the sheet offers what can be done about it
+      setCostSheet({ data, mode: 'confirm', content, request });
       return;
     }
-    runCouncil(content, null);
+    runCouncil(content, null, request);
   };
 
   const handleConfirmRun = () => {
-    const { content, data, mode, kind } = costSheet;
+    const { content, data, mode, kind, request } = costSheet;
     setCostSheet(null);
-    if (mode === 'round') runRound(kind, data.estimate.total_usd);
-    else if (mode === 'resume') finishInterrupted(data.estimate.total_usd);
-    else runCouncil(content, data.estimate.total_usd);
+    if (mode === 'round') runRound(kind, data.estimate.total_usd, request);
+    else if (mode === 'resume') finishInterrupted(data.estimate.total_usd, request);
+    else runCouncil(content, data.estimate.total_usd, request);
+  };
+
+  /** The council recommended more investigation: put the question in the composer. Nothing runs until it is sent. */
+  const handleInvestigateFurther = (further, runId) => {
+    setDraft(further.question);
+    setOptions({
+      ...BLANK_OPTIONS, continues: runId, resources: further.resources || '', web: further.web ? 'yes' : '',
+    });
+    if (runMode !== 'auto') setRunMode('auto');
+    setSendError(null);
   };
 
   /** An interrupted run: show what finishing costs, then finish it in the background on the server. */
@@ -329,18 +361,18 @@ function App() {
     setSendError(null);
     try {
       const data = await api.estimateResume(currentConversationId);
-      if (data.blocked) setSendError({ message: data.blocked.message, code: data.blocked.code });
-      else setCostSheet({ data, mode: 'resume' });
+      if (data.blocked && !data.exception) setSendError({ message: data.blocked.message, code: data.blocked.code });
+      else setCostSheet({ data, mode: 'resume', request: {} });
     } catch (error) {
       setSendError({ message: error.message });
     }
   };
 
-  const finishInterrupted = async (approvedMaxUsd) => {
-    const signature = `resume|${currentConversationId}|${currentConversation?.interrupted?.run_id}`;
-    if (idempotency.current?.signature !== signature) idempotency.current = { signature, key: newIdempotencyKey() };
+  const finishInterrupted = async (approvedMaxUsd, request) => {
     try {
-      await api.resume(currentConversationId, idempotency.current.key, approvedMaxUsd);
+      await api.resume(currentConversationId, {
+        ...request, idempotencyKey: keyFor('resume', currentConversation?.interrupted?.run_id, request), approvedMaxUsd,
+      });
     } catch (error) {
       setSendError({ message: error.message || 'The run could not be finished.' });
     }
@@ -361,8 +393,8 @@ function App() {
     setRoundBusy(true);
     try {
       const data = await api.estimateRound(currentConversationId, kind);
-      if (data.blocked) setRoundError(data.blocked.message);
-      else setCostSheet({ data, mode: 'round', kind });
+      if (data.blocked && !data.exception) setRoundError(data.blocked.message);
+      else setCostSheet({ data, mode: 'round', kind, request: {} });
     } catch (error) {
       setRoundError(error.message || 'Could not estimate the round.');
     } finally {
@@ -370,13 +402,10 @@ function App() {
     }
   };
 
-  const runRound = async (kind, approvedMaxUsd) => {
+  const runRound = async (kind, approvedMaxUsd, request) => {
     const conversationId = currentConversationId;
     const roundsSoFar = currentConversation?.messages?.at(-1)?.rounds?.length || 0;
-    const signature = `round|${conversationId}|${roundsSoFar}|${kind}`;
-    if (idempotency.current?.signature !== signature) {
-      idempotency.current = { signature, key: newIdempotencyKey() };
-    }
+    const idempotencyKey = keyFor('round', roundsSoFar, kind, request);
     setRoundBusy(true);
     setRoundError(null);
     const onEvent = (eventType, event) => {
@@ -402,7 +431,7 @@ function App() {
       }
     };
     try {
-      await api.runRoundStream(conversationId, kind, onEvent, { idempotencyKey: idempotency.current.key, approvedMaxUsd });
+      await api.runRoundStream(conversationId, kind, onEvent, { ...request, idempotencyKey, approvedMaxUsd });
     } catch (error) {
       if (error.streamLost) {
         setRoundError('Connection lost. The round keeps running on the server; refresh to see it.');
@@ -420,9 +449,9 @@ function App() {
   };
 
   /** Step 2: start the paid run. */
-  const runCouncil = async (content, approvedMaxUsd) => {
+  const runCouncil = async (content, approvedMaxUsd, request) => {
     const conversationId = currentConversationId;
-    const idempotencyKey = keyFor(content);
+    const idempotencyKey = keyFor('question', content, request);
     setIsLoading(true);
     setSendError(null);
 
@@ -444,7 +473,7 @@ function App() {
                 stage2: null,
                 stage3: null,
                 metadata: null,
-                mode: runMode === 'auto' ? null : runMode,
+                mode: request.mode === 'auto' ? null : request.mode,
                 loading: {},
               },
             ],
@@ -462,11 +491,11 @@ function App() {
           break;
 
         case 'research_start':
-          setStageLoading('research', true);
+          updateLast((last) => ({ loading: { ...last.loading, evidence: false, research: event.approach === 'hybrid' ? 'gather' : 'investigate' } }));
           break;
 
         case 'research_report':
-          updateLast((last) => ({ research: event.data, loading: { ...last.loading, research: false, check: true } }));
+          updateLast((last) => ({ research: event.data, loading: { ...last.loading, research: false, check: Boolean(last.council?.research?.checker) } }));
           break;
 
         case 'research_complete':
@@ -487,7 +516,7 @@ function App() {
           break;
 
         case 'lookup':
-          updateLast((last) => ({ lookups: [...(last.lookups || []), { model: event.model, tool: event.tool, args: event.args }] }));
+          updateLast((last) => ({ lookups: [...(last.lookups || []), { model: event.model, who: event.who, tool: event.tool, args: event.args }] }));
           break;
 
         case 'evidence_complete':
@@ -566,9 +595,7 @@ function App() {
     };
 
     try {
-      await api.sendMessageStream(conversationId, content, onEvent, {
-        idempotencyKey, approvedMaxUsd, options: JSON.parse(optionsKey),
-      });
+      await api.sendMessageStream(conversationId, content, onEvent, { idempotencyKey, approvedMaxUsd, options: request });
     } catch (error) {
       console.error('Failed to send message:', error);
       const code = error.detail?.code;
@@ -582,7 +609,7 @@ function App() {
       } else if (code === 'confirmation_required') {
         // Prices or limits changed since the estimate: review again.
         setIsLoading(false);
-        await showEstimateSheet(content, 'confirm');
+        await showEstimateSheet(content, 'confirm', request);
       } else if (code === 'duplicate') {
         idempotency.current = null;
         setDraft('');
@@ -638,7 +665,8 @@ function App() {
             settings={settings}
           />
         ) : view === 'spending' ? (
-          <SpendingDashboard onOpenConversation={handleSelectConversation} />
+          <SpendingDashboard onOpenConversation={handleSelectConversation} onLimitsChange={loadSettings}
+            defaultResources={settings?.ui?.default_resources} onDefaultResources={(default_resources) => handleUiChange({ default_resources })} />
         ) : view === 'settings' ? (
           <CouncilSettings
             settings={settings}
@@ -685,6 +713,7 @@ function App() {
             onSaveToProject={setSaveTarget}
             onResume={handleResume}
             onDiscardResume={handleDiscardResume}
+            onInvestigateFurther={handleInvestigateFurther}
           />
         )}
       </main>
@@ -724,8 +753,10 @@ function App() {
         <CostSheet
           data={costSheet.data}
           mode={costSheet.mode}
-          busy={isLoading}
+          busy={isLoading || recalculating}
+          limits={settings?.spending}
           onConfirm={handleConfirmRun}
+          onRecalculate={handleRecalculate}
           onCancel={() => setCostSheet(null)}
         />
       )}

@@ -54,13 +54,14 @@ from .run_context import current_pot, with_project_context
 
 
 class SpendingBlocked(Exception):
-    """A run was refused by a spending rule."""
+    """A run was refused by a spending rule. `rule` names a limit that stood in the way, and what is used of it."""
 
-    def __init__(self, code: str, message: str, status: int = 402, **extra: Any):
+    def __init__(self, code: str, message: str, status: int = 402, rule: str = "", **extra: Any):
         super().__init__(message)
         self.code = code
         self.message = message
         self.status = status
+        self.rule = rule
         self.extra = extra
 
     def detail(self) -> Dict[str, Any]:
@@ -305,7 +306,7 @@ def autonomous_on(limits: Dict[str, Any]) -> bool:
 
 
 ADVICE = {
-    "per_request_limit": "Choose a smaller resource profile, a lower intelligence level, a smaller mode or fewer models, or raise the limit in Spending.",
+    "per_request_limit": "Choose a lower intelligence level, a shorter look, a smaller mode or fewer models, or raise the limit in Spending.",
     "research_limit": "Turn research off for this question, or change the research limit in Spending.",
     "owner_approval_required": "Ask the owner to run it in the app, or request something smaller.",
 }
@@ -315,7 +316,8 @@ def _blocked(limit: Dict[str, Any], amount: float, estimate: Optional[Dict[str, 
     used = f"${limit['spent_usd']:.2f} of ${limit['limit_usd']:.2f} used" if limit["spent_usd"] else f"${limit['limit_usd']:.2f}"
     return SpendingBlocked(
         limit["code"], f"{limit['what']}: {used}. This needs up to ${amount:.2f}, which would exceed it. Nothing was changed or sent. "
-                       f"{ADVICE.get(limit['code'], '')}".strip(), status=limit.get("status", 402), estimate=estimate)
+                       f"{ADVICE.get(limit['code'], '')}".strip(), status=limit.get("status", 402),
+        rule=f"{limit['what']} ({used})", estimate=estimate)
 
 
 def _research_limit(conn: sqlite3.Connection, limits: Dict[str, Any]) -> Dict[str, Any]:

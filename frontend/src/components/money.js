@@ -9,13 +9,16 @@ export function formatUsd(value, { precise = false } = {}) {
 }
 
 export const STAGE_LABELS = {
+  gather: 'Gathering sources',
+  search: 'Web searches',
   stage1: 'Stage 1 · Answers',
   investigate: 'Looking through sources',
   stage2: 'Stage 2 · Blind evaluation',
   stage3: 'Stage 3 · Chairman',
   challenge: 'Independent challenge',
   transcribe: 'Reading pictures and scans',
-  research: 'Web research',
+  research: 'Research',
+  verify: 'Checking findings',
   research_check: 'Independent research check',
   rebuttal: 'Rebuttal round',
   cross_examination: 'Cross-examination round',

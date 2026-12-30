@@ -4,6 +4,7 @@ import AssistantMessage from './AssistantMessage';
 import CostSummary from './CostSummary';
 import QuestionOptions from './QuestionOptions';
 import { formatUsd, MODE_LABELS, shortModel } from './money';
+import { APPROACH_LABELS, RESOURCE_LABELS } from './questionOptions';
 import { api } from '../api';
 import './Projects.css';
 import './ChatInterface.css';
@@ -67,27 +68,34 @@ function ConversationTools({ conversation, projects, onMoveConversation, disable
   );
 }
 
-/** What would run, why, and its maximum cost. */
+/** What would run, why, what it usually costs and what it can cost at most. */
 function EstimateLine({ preview, estimating, onShowEstimate, onReuseResearch }) {
   if (estimating) return <div className="cost-preview">Estimating cost…</div>;
   if (!preview) return null;
-  const { council, limits: l, similar_research: similar } = preview;
+  const { council, estimate, limits: l, resources, similar_research: similar } = preview;
+  const research = council?.research;
   return (
-    <div className={`cost-preview ${preview.blocked ? 'cost-preview-blocked' : ''}`} role="status">
+    <div className="cost-preview" role="status">
       {council?.routing && (
         <span className="cost-preview-route">
           <strong>{MODE_LABELS[council.mode]}</strong>
           {council.mode === 'single' && ` · ${shortModel(council.council_models[0])}`}: {council.routing.reason}
         </span>
       )}
-      {preview.blocked ? <span>{preview.blocked.message}</span> : (
+      {research?.approach && !research.reused && council.council_models.length > 1 && (
+        <span className="cost-preview-route">{APPROACH_LABELS[research.approach]} research: {research.reason}</span>
+      )}
+      {preview.blocked ? <span className="cost-preview-blocked">{preview.blocked.message}</span> : (
         <>
-          <span>Up to <strong>{formatUsd(preview.estimate.total_usd)}</strong></span>
+          <span>Usually about <strong>{formatUsd(estimate.typical_usd)}</strong>, at most <strong>{formatUsd(estimate.total_usd)}</strong></span>
+          {resources && <span>· {RESOURCE_LABELS[resources.profile]} budget</span>}
           {l && <span>· Today {formatUsd(l.day_spent_usd)} of {formatUsd(l.daily_limit_usd)}</span>}
-          {preview.requires_confirmation && <span>· needs confirmation</span>}
+          {preview.requires_confirmation && <span>· asks you first</span>}
         </>
       )}
-      {preview.estimate && <button type="button" className="link-btn" onClick={onShowEstimate}>Details</button>}
+      {estimate && (
+        <button type="button" className="link-btn" onClick={onShowEstimate}>{preview.exception && preview.blocked ? 'Options' : 'Details'}</button>
+      )}
       {similar && (
         <span className="cost-preview-route">
           You already have research on this from {similar.age_days === 0 ? 'today' : `${similar.age_days} day(s) ago`}
@@ -129,6 +137,7 @@ export default function ChatInterface({
   onSaveToProject,
   onResume,
   onDiscardResume,
+  onInvestigateFurther,
 }) {
   const messagesEndRef = useRef(null);
   const expandAll = uiPrefs?.expand_stages === 'all';
@@ -222,6 +231,7 @@ export default function ChatInterface({
                   roundBusy={roundBusy}
                   roundError={roundError}
                   onSave={saveFor(index)}
+                  onInvestigateFurther={busy ? null : onInvestigateFurther}
                 />
               )}
             </div>
@@ -318,7 +328,7 @@ export default function ChatInterface({
           estimating={estimating}
           onShowEstimate={onShowEstimate}
           onReuseResearch={(r) => {
-            onOptionsChange({ researchId: r.id, researchTitle: r.question, research: 'none' });
+            onOptionsChange({ researchId: r.id, researchTitle: r.question });
             if (runMode === 'research' || runMode === 'auto') onModeChange('single');
           }}
         />

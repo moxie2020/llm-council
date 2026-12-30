@@ -790,7 +790,7 @@ async def get_project(project_id: str):
 async def update_project(project_id: str, body: ProjectPatch):
     _require_project(project_id)
     changes = body.model_dump(exclude_none=True)
-    for key in ("profile", "chairman"):
+    for key in ("profile", "chairman", "investigation", "approach", "resources"):
         if key in body.model_fields_set and getattr(body, key) in (None, ""):
             changes[key] = None
     if body.budget is not None:
