@@ -27,7 +27,7 @@ from typing import Any, BinaryIO, Dict, List, Optional, Union
 
 from . import config, extract
 from .config import PROJECTS_DIR
-from .durable import atomic_write_json, fsync_dir
+from .durable import JsonCache, atomic_write_json, fsync_dir
 
 CODE_EXTENSIONS = """.py .js .jsx .ts .tsx .mjs .cjs .java .kt .kts .swift .go .rs .rb .php .c .h .cc .cpp .hpp .cs .scala .dart
 .sql .sh .bash .ps1 .html .css .scss .less .vue .svelte .xml .yaml .yml .toml .ini .cfg .conf .tf .gradle .graphql .proto
@@ -68,6 +68,7 @@ DETAIL_FIELDS = ("rationale", "alternatives", "evidence", "evidence_against", "r
 RESOLVABLE = {"question", "conflict", "risk", "assumption", "parked", "priority", "hypothesis", "opportunity", "dependency"}
 
 MAX_INSTRUCTIONS = 20_000
+SOURCE_STATE = ("modified_time", "drive_version", "md5", "folder")  # what a source says about a file besides its bytes
 # max_context_chars None = decided per question (see scope.py)
 DEFAULT_RETRIEVAL = {"enabled": True, "max_context_chars": None}
 _OLD_DEFAULT_CHARS = 12_000  # written into every project by earlier versions, so it never was a choice
@@ -117,7 +118,7 @@ def _write_json(path: Path, data: Any) -> None:
 def _read_json(path: Path, default: Any = None) -> Any:
     if not path.exists():
         return default
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -221,12 +222,20 @@ def _doc_dir(project_id: str, document_id: str) -> Path:
     return _dir(project_id) / "documents" / document_id
 
 
+_metas = JsonCache()
+
+
 def list_documents(project_id: str) -> List[Dict[str, Any]]:
+    """Every document's record. They are shared: to change one, read it with get_document."""
     root = _dir(project_id) / "documents"
-    if not root.exists():
-        return []
-    docs = [_read_json(d / "meta.json") for d in root.iterdir() if is_valid_id(d.name)]
-    return sorted([d for d in docs if d], key=lambda d: d["filename"].lower())
+    docs = []
+    for d in root.iterdir() if root.exists() else ():
+        if is_valid_id(d.name):
+            try:
+                docs.append(dict(_metas.get(str(d / "meta.json"))))
+            except FileNotFoundError:
+                continue  # an import that never finished
+    return sorted(docs, key=lambda d: d["filename"].lower())
 
 
 def get_document(project_id: str, document_id: str) -> Optional[Dict[str, Any]]:
@@ -375,25 +384,42 @@ def import_document(
     if isinstance(data, (bytes, bytearray)):
         expected_bytes, data = len(data), io.BytesIO(bytes(data))
     received = _receive(filename, data, expected_bytes)
+    kind, derived, text = document_kind(filename), f"{received['path']}.txt", None
     try:
         with _lock:
-            existing = next((d for d in list_documents(project_id) if _same_source(d, filename, origin)), None)
-            now = _now()
-            if existing and existing["versions"][-1]["sha256"] == received["sha256"]:
-                return {"document": existing, "version": existing["versions"][-1]["version"], "status": "unchanged"}
+            current = _unchanged(project_id, filename, origin, received["sha256"])
+        if current:
+            return current
+        # Taking the text out of a large file is slow, so other work on the project goes on meanwhile
+        if kind in extract.READERS:
+            try:
+                text = extract.write_text(Path(received["path"]), kind, Path(derived))
+            except extract.Unreadable as e:
+                text = {"error": str(e)}
+        elif kind == "image":
+            text = {"error": "A picture. Ask a model to read it to make it searchable."}
+        with _lock:
+            current = _unchanged(project_id, filename, origin, received["sha256"])
+            if current:
+                return current
+            existing, now = _stored(project_id, filename, origin), _now()
             meta = existing or {
                 "id": str(uuid.uuid4()),
                 "filename": filename,
-                "kind": document_kind(filename),
+                "kind": kind,
                 "created_at": now,
                 "versions": [],
             }
             number = (meta["versions"][-1]["version"] + 1) if meta["versions"] else 1
             folder = _doc_dir(project_id, meta["id"])
             folder.mkdir(parents=True, exist_ok=True)
+            # A crash after storing a file but before recording it leaves a file nobody lists. Originals are
+            # never overwritten, and one left behind must not stop later versions, so its number is skipped.
+            while (folder / f"v{number}").exists():
+                number += 1
             target = folder / f"v{number}"
-            if target.exists():  # never overwrite an original
-                raise ProjectError("A version with that number already exists; nothing was changed.")
+            if os.path.exists(derived):
+                os.replace(derived, folder / f"v{number}.txt")
             os.replace(received["path"], target)
             os.chmod(target, 0o444)  # originals are read-only once stored
             fsync_dir(str(folder))
@@ -409,22 +435,51 @@ def import_document(
             }
             if received["json_validated"] is not None:
                 version["json_validated"] = received["json_validated"]
-            if meta["kind"] in extract.READERS:
-                try:
-                    version["text"] = extract.write_text(target, meta["kind"], folder / f"v{number}.txt")
-                    version["lines"] = version["text"].pop("lines")
-                except extract.Unreadable as e:
-                    version["text"] = {"error": str(e)}
-            elif meta["kind"] == "image":
-                version["text"] = {"error": "A picture. Ask a model to read it to make it searchable."}
+            if text is not None:
+                version["lines"] = text.pop("lines", version["lines"])
+                version["text"] = text
             meta["filename"] = filename  # a file renamed at its source keeps its history
             meta["versions"].append(version)
             meta["updated_at"] = now
             _write_json(folder / "meta.json", meta)
             return {"document": meta, "version": number, "status": "new_version" if existing else "created"}
     finally:
-        if os.path.exists(received["path"]):
-            os.unlink(received["path"])
+        for left in (received["path"], derived):
+            if os.path.exists(left):
+                os.unlink(left)
+
+
+def _stored(project_id: str, filename: str, origin: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The document these bytes would be a new version of."""
+    found = next((d for d in list_documents(project_id) if _same_source(d, filename, origin)), None)
+    return get_document(project_id, found["id"]) if found else None
+
+
+def _unchanged(project_id: str, filename: str, origin: Optional[Dict[str, Any]], sha256: str) -> Optional[Dict[str, Any]]:
+    """The import result if the newest stored version has exactly these bytes, else None."""
+    existing = _stored(project_id, filename, origin)
+    if existing is None or existing["versions"][-1]["sha256"] != sha256:
+        return None
+    return {"document": still_current(project_id, existing["id"], filename, origin),
+            "version": existing["versions"][-1]["version"], "status": "unchanged"}
+
+
+def still_current(project_id: str, document_id: str, filename: str, origin: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    The source still has the bytes we stored. Keep its present name, and what it
+    said about the file ('seen'), so the next sync needn't fetch it again.
+    """
+    with _lock:
+        meta = get_document(project_id, document_id)
+        latest = meta["versions"][-1]
+        was = latest.get("origin") or {"type": "upload"}
+        seen = {k: v for k, v in (origin or {}).items() if k in SOURCE_STATE}
+        if meta["filename"] != filename or (seen and seen != was.get("seen")):
+            meta["filename"] = filename
+            if seen:
+                latest["origin"] = {**was, "seen": seen}
+            _write_json(_doc_dir(project_id, document_id) / "meta.json", meta)
+        return meta
 
 
 def _same_source(document: Dict[str, Any], filename: str, origin: Optional[Dict[str, Any]]) -> bool:

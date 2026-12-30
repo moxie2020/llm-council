@@ -9,6 +9,7 @@ automatic choices may give way to a budget, and that is always shown. The
 independence of research gives way last, and never without the owner's approval.
 """
 
+import asyncio
 import re
 import secrets
 from typing import Any, Dict, List, Literal, Optional, get_args
@@ -151,6 +152,8 @@ def project_context(conversation: Dict[str, Any], question: str, exclude_convers
         built = knowledge.build_context(project, question, exclude_conversation, collection, grounded, max_chars)
     except knowledge.NothingToGround as e:
         raise PlanBlocked("no_sources", str(e))
+    except knowledge.IndexBuilding as e:  # better to wait than to pay for an answer that misses the project
+        raise PlanBlocked("index_building", str(e), 503)
     except Exception as e:  # retrieval is best-effort; instructions still apply
         print(f"Retrieval failed for project {project_id}: {e}")
         if grounded:
@@ -452,11 +455,12 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
     sizes = [fixed] if fixed or not project else sorted({want, min(want, 24_000), min(want, scope.MIN_CHARS)}, reverse=True)
     built: Dict[Any, Any] = {}
 
-    def material(size: Optional[int]):
+    async def material(size: Optional[int]):
         """(context, all background text) at one size, worked out once."""
         if size not in built:
-            found = project_context(conversation, request.content, conversation.get("id") if history and complete else None,
-                                     request.collection, request.grounded, agent, size)
+            found = await asyncio.to_thread(
+                project_context, conversation, request.content, conversation.get("id") if history and complete else None,
+                request.collection, request.grounded, agent, size)
             built[size] = found, "\n\n".join(t for t in [(found or {}).get("text"), extra_context, history, reused] if t) or None
         return built[size]
 
@@ -481,9 +485,10 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
 
     async def price(shape):
         size, challenge, level, way = shape
+        project_text = (await material(size))[1]
         return await spending.estimate_run(
             request.content, members, chair, intelligence.efforts_of(resolve(level, way, challenge)),
-            include_title=len(conversation["messages"]) == 0 and agent is None, mode=mode, perspectives=roles, project_text=material(size)[1],
+            include_title=len(conversation["messages"]) == 0 and agent is None, mode=mode, perspectives=roles, project_text=project_text,
             research={"researcher": way.researcher, "checker": way.checker, "tier": way.tier, "web": way.web, "findings": way.findings},
             lookups={"tier": way.member_tier, "web": way.web} if way.member_tier else None, no_tools=no_tools,
             challenger=challenger if challenge else None)
@@ -528,7 +533,7 @@ async def plan_question(conversation: Dict[str, Any], request: QuestionOptions, 
 
     resolved = resolve(level, way, challenge)
     efforts = intelligence.efforts_of(resolved)
-    context, text = material(size)
+    context, text = await material(size)
     money = funds.record(plan["estimate"]) if plan["estimate"] else None
     plan.update({
         "mode": mode, "members": members, "chairman": chair, "perspectives": roles, "efforts": efforts,

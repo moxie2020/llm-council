@@ -78,23 +78,52 @@ async def _access_token() -> str:
     return _token["value"]
 
 
-def _problem(status: int) -> SourceError:
-    if status in (403, 404):
+PAUSES = (2, 5, 15)  # seconds to wait before asking again when Google is busy; these requests cost nothing
+REASONS = {
+    "accessNotConfigured": "The Google Drive API isn't switched on in the Google Cloud project of the service account.",
+    "SERVICE_DISABLED": "The Google Drive API isn't switched on in the Google Cloud project of the service account.",
+    "exportSizeLimitExceeded": "Google can't export this file: it is over Google's 10 MB export limit.",
+    "cannotDownloadFile": "The owner of this file doesn't allow copies of it.",
+}
+
+
+def _reason(r: httpx.Response) -> str:
+    """Google's word for what went wrong. A 403 can mean 'not shared', 'too fast' or 'switched off'."""
+    try:
+        error = r.json()["error"]
+        return (error.get("errors") or [{}])[0].get("reason") or error.get("status") or ""
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return ""
+
+
+def _busy(r: httpx.Response) -> bool:
+    return r.status_code in (429, 500, 502, 503) or (r.status_code == 403 and _reason(r) in ("rateLimitExceeded", "userRateLimitExceeded"))
+
+
+def _problem(r: httpx.Response) -> SourceError:
+    if _busy(r):
+        return SourceError("Google Drive is busy or its rate limit was reached. Sync again later to fetch what is missing.")
+    if _reason(r) in REASONS:
+        return SourceError(REASONS[_reason(r)])
+    if r.status_code in (403, 404):
         return SourceError("Google Drive has no such item, or it isn't shared with the service account.")
-    return SourceError(f"Google Drive answered with HTTP {status}.")
+    return SourceError(f"Google Drive answered with HTTP {r.status_code}.")
 
 
 async def _get(path: str, **params: Any) -> Dict[str, Any]:
-    token = await _access_token()
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            r = await client.get(f"{API}{path}", params={"supportsAllDrives": "true", **params},
-                                 headers={"Authorization": f"Bearer {token}"})
-    except httpx.HTTPError as e:
-        raise SourceError(f"Google Drive could not be reached ({type(e).__name__}).")
-    if r.status_code != 200:
-        raise _problem(r.status_code)
-    return r.json()
+    for pause in (*PAUSES, None):
+        token = await _access_token()
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                r = await client.get(f"{API}{path}", params={"supportsAllDrives": "true", **params},
+                                     headers={"Authorization": f"Bearer {token}"})
+        except httpx.HTTPError as e:
+            raise SourceError(f"Google Drive could not be reached ({type(e).__name__}).")
+        if r.status_code == 200:
+            return r.json()
+        if pause is None or not _busy(r):
+            raise _problem(r)
+        await asyncio.sleep(pause)
 
 
 def id_from(link_or_id: str) -> str:
@@ -154,19 +183,23 @@ async def _walk(item: Dict[str, Any], progress: Dict[str, Any]) -> List[Dict[str
 async def _download(f: Dict[str, Any], out) -> None:
     export = EXPORTS.get(f["mimeType"])
     path, params = (f"/files/{f['id']}/export", {"mimeType": export[0]}) if export else (f"/files/{f['id']}", {"alt": "media"})
-    token = await _access_token()
-    async with httpx.AsyncClient(timeout=120) as client:
-        async with client.stream("GET", f"{API}{path}", params={"supportsAllDrives": "true", **params},
-                                 headers={"Authorization": f"Bearer {token}"}) as r:
-            if r.status_code != 200:
-                raise SourceError("Google can't export this file (it may be over Google's 10 MB export limit)."
-                                  if export and r.status_code == 403 else str(_problem(r.status_code)))
-            size = 0
-            async for chunk in r.aiter_bytes():
-                size += len(chunk)
-                if size > config.MAX_DOCUMENT_BYTES:
-                    raise SourceError("larger than the import limit")
-                out.write(chunk)
+    for pause in (*PAUSES, None):
+        token = await _access_token()
+        async with httpx.AsyncClient(timeout=120) as client:
+            async with client.stream("GET", f"{API}{path}", params={"supportsAllDrives": "true", **params},
+                                     headers={"Authorization": f"Bearer {token}"}) as r:
+                if r.status_code == 200:
+                    size = 0
+                    async for chunk in r.aiter_bytes():
+                        size += len(chunk)
+                        if size > config.MAX_DOCUMENT_BYTES:
+                            raise SourceError("larger than the import limit")
+                        out.write(chunk)
+                    return
+                await r.aread()
+                if pause is None or not _busy(r):
+                    raise _problem(r)
+        await asyncio.sleep(pause)
 
 
 def _target_name(f: Dict[str, Any]) -> str:
@@ -175,12 +208,18 @@ def _target_name(f: Dict[str, Any]) -> str:
     return name + export[1] if export and not name.lower().endswith(export[1]) else name
 
 
-async def _sync(project_id: str, items: List[Dict[str, Any]], progress: Dict[str, Any], on_document) -> None:
+def _known(project_id: str) -> Dict[str, tuple]:
+    """Drive file ID -> (document ID, what Drive said about the file when it was last looked at)."""
     known = {}
     for d in projects.list_documents(project_id):
         origin = d["versions"][-1].get("origin") or {}
         if origin.get("type") == "google_drive":
-            known[origin["file_id"]] = origin
+            known[origin["file_id"]] = (d["id"], {**origin, **(origin.get("seen") or {})})
+    return known
+
+
+async def _sync(project_id: str, items: List[Dict[str, Any]], progress: Dict[str, Any], on_document) -> None:
+    known = await asyncio.to_thread(_known, project_id)
     files = [f for item in items for f in await _walk(item, progress)]
     files = list({f["id"]: f for f in files}.values())
     progress.update(state="copying", total=len(files))
@@ -188,9 +227,16 @@ async def _sync(project_id: str, items: List[Dict[str, Any]], progress: Dict[str
         name, where = _target_name(f), f"{f['path']}/{f['name']}".lstrip("/")
         progress["done"] += 1
         progress["current"] = where
-        was = known.get(f["id"])
-        # Docs, Sheets and Slides have no revision ID here, so their change time and version number decide
-        if was and was.get("modified_time") == f.get("modifiedTime") and was.get("drive_version") == f.get("version"):
+        document_id, was = known.get(f["id"], (None, {}))
+        origin = {"type": "google_drive", "file_id": f["id"], "revision_id": f.get("headRevisionId"), "drive_version": f.get("version"),
+                  "modified_time": f.get("modifiedTime"), "md5": f.get("md5Checksum"), "web_link": f.get("webViewLink"), "folder": f["path"],
+                  "exported_as": (EXPORTS.get(f["mimeType"]) or (None,))[0]}
+        # Docs, Sheets and Slides have no checksum, so their change time and version number decide
+        if document_id and was.get("modified_time") == f.get("modifiedTime") and was.get("drive_version") == f.get("version"):
+            progress["unchanged"] += 1
+            continue
+        if document_id and was.get("md5") and was["md5"] == f.get("md5Checksum"):  # renamed, moved or shared, but the same file
+            await asyncio.to_thread(projects.still_current, project_id, document_id, name, origin)
             progress["unchanged"] += 1
             continue
         if safety.is_secret_path(f["name"]):
@@ -205,13 +251,14 @@ async def _sync(project_id: str, items: List[Dict[str, Any]], progress: Dict[str
                 size = tmp.tell()
                 tmp.seek(0)
                 result = await asyncio.to_thread(
-                    projects.import_document, project_id, name, tmp, f.get("modifiedTime"), None, size,
-                    {"type": "google_drive", "file_id": f["id"], "revision_id": f.get("headRevisionId"), "drive_version": f.get("version"),
-                     "modified_time": f.get("modifiedTime"), "web_link": f.get("webViewLink"), "folder": f["path"],
-                     "exported_as": (EXPORTS.get(f["mimeType"]) or (None,))[0]})
+                    projects.import_document, project_id, name, tmp, f.get("modifiedTime"), "", size, origin)
             progress["unchanged" if result["status"] == "unchanged" else "imported"] += 1
             if result["status"] != "unchanged":
-                await asyncio.to_thread(on_document, project_id, result["document"]["id"])
+                try:
+                    await asyncio.to_thread(on_document, project_id, result["document"]["id"])
+                except Exception as e:
+                    print(f"Could not index a synced document: {type(e).__name__}")
+                    progress["skipped"].append({"name": where, "reason": "copied, but it can't be searched until the app restarts"})
         except projects.StorageFull:
             raise SourceError("The disk is nearly full, so the sync stopped.")
         except (SourceError, projects.ProjectError, httpx.HTTPError) as e:

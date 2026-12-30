@@ -14,6 +14,7 @@ so retrieved context never blurs those lines.
 """
 
 import difflib
+import functools
 import itertools
 import json
 import os
@@ -61,19 +62,39 @@ through to too under until up very was we were what when where which while who w
 yours should shall may might must also let us please tell give make get
 """.split())
 
-_lock = threading.RLock()
+_lock = threading.RLock()  # writers only: with SQLite's write-ahead log, searches never wait for them
 _ready = False
+_builder: Optional[threading.Thread] = None
+
+
+class IndexBuilding(RuntimeError):
+    """The index is incomplete for now. Results would silently miss sources, so there are none."""
+
+    def __init__(self):
+        super().__init__("The search index of your projects is being rebuilt, which happens after some updates and restores. "
+                         "Nothing is lost. Try again in a few minutes.")
 
 
 def _connect() -> sqlite3.Connection:
-    global _ready
     Path(KNOWLEDGE_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(KNOWLEDGE_DB_PATH, timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    if not _ready:
+    if not _ready and not _open(conn):
+        rebuild()
+    return conn
+
+
+def _open(conn: sqlite3.Connection) -> bool:
+    """Create the tables. False if the index has to be built: it is new, of an older version, or was never finished."""
+    global _ready
+    with _lock:
+        if _ready:
+            return True
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-        if row is None or row["value"] != SCHEMA_VERSION:
+        complete = row is not None and row["value"] == SCHEMA_VERSION
+        if not complete:
             conn.execute("DROP TABLE IF EXISTS passages")
             conn.execute("DROP TABLE IF EXISTS vectors")
         conn.execute(
@@ -84,14 +105,14 @@ def _connect() -> sqlite3.Connection:
         # One embedding per passage, keyed by the passage's rowid
         conn.execute("CREATE TABLE IF NOT EXISTS vectors (id INTEGER PRIMARY KEY, project_id TEXT, vector BLOB)")
         conn.execute("CREATE INDEX IF NOT EXISTS vectors_project ON vectors(project_id)")
-        if row is None or row["value"] != SCHEMA_VERSION:
-            conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
-            _ready = True
-            conn.close()
-            rebuild()
-            return _connect()
         _ready = True
-    return conn
+    return complete
+
+
+def _reader() -> sqlite3.Connection:
+    if _builder is not None and _builder.is_alive() and _builder is not threading.current_thread():
+        raise IndexBuilding()
+    return _connect()
 
 
 # --- Splitting sources into traceable passages -------------------------------------
@@ -315,6 +336,25 @@ def _delete(conn, source_type: str, source_id: str) -> None:
     conn.execute("DELETE FROM passages WHERE source_type = ? AND source_id = ?", (source_type, source_id))
 
 
+def _or_rebuild_later(work: Callable[..., None]) -> Callable[..., None]:
+    """If something can't be indexed, the index no longer counts as complete, so the next start builds it again."""
+    @functools.wraps(work)
+    def run(*args):
+        try:
+            work(*args)
+        except Exception:
+            try:
+                with _lock:
+                    conn = _connect()
+                    conn.execute("DELETE FROM meta WHERE key = 'schema'")
+                    conn.close()
+            except sqlite3.Error:
+                pass  # an index that can't even be written to is replaced at the next start as well
+            raise
+    return run
+
+
+@_or_rebuild_later
 def index_document(project_id: str, document_id: str) -> None:
     """Index the latest version (earlier versions stay stored and downloadable)."""
     meta = projects.get_document(project_id, document_id)
@@ -348,6 +388,7 @@ def index_document(project_id: str, document_id: str) -> None:
             conn.close()
 
 
+@_or_rebuild_later
 def remove_document(document_id: str) -> None:
     with _lock:
         conn = _connect()
@@ -357,6 +398,7 @@ def remove_document(document_id: str) -> None:
             conn.close()
 
 
+@_or_rebuild_later
 def index_entries(project_id: str) -> None:
     entries = projects.list_entries(project_id)
     with _lock:
@@ -419,6 +461,7 @@ def _conversation_parts(conversation: Dict[str, Any]):
                        {"type": "round_synthesis", "round": rnd.get("number")}, syn["response"])
 
 
+@_or_rebuild_later
 def index_conversation(conversation_id: str) -> None:
     conversation = storage.get_conversation(conversation_id)
     with _lock:
@@ -447,23 +490,33 @@ def index_conversation(conversation_id: str) -> None:
 
 
 def rebuild() -> int:
-    """Regenerate the whole index from the stored files. Returns the passage count."""
+    """
+    Regenerate the whole index from the stored files, one source at a time, so
+    imports and runs can go on meanwhile. Returns the passage count. Until it
+    is finished the index doesn't count as built, so a restart starts over.
+    """
     with _lock:
         conn = _connect()
         try:
+            conn.execute("DELETE FROM meta WHERE key = 'schema'")
             conn.execute("DELETE FROM passages")
             conn.execute("DELETE FROM vectors")
         finally:
             conn.close()
-        for p in projects.list_projects():
-            for d in projects.list_documents(p["id"]):
-                index_document(p["id"], d["id"])
-            index_entries(p["id"])
-        for c in storage.list_conversations():
-            if c.get("project_id"):
-                index_conversation(c["id"])
+    work: List[Tuple[Callable, tuple]] = []
+    for p in projects.list_projects():
+        work += [(index_document, (p["id"], d["id"])) for d in projects.list_documents(p["id"])]
+        work.append((index_entries, (p["id"],)))
+    work += [(index_conversation, (c["id"],)) for c in storage.list_conversations() if c.get("project_id")]
+    for index, args in work:
+        try:
+            index(*args)
+        except Exception as e:  # one damaged file must not keep everything else out of the index
+            print(f"Could not index {'/'.join(args)}: {type(e).__name__}: {e}")
+    with _lock:
         conn = _connect()
         try:
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
             return conn.execute("SELECT count(*) FROM passages").fetchone()[0]
         finally:
             conn.close()
@@ -542,29 +595,29 @@ def search(
         extra += ids
     pool = max(limit * 3, 30)
     columns = "rowid, text, title, project_id, source_type, source_id, label, ref"
-    with _lock:
-        conn = _connect()
-        try:
-            rows = []
-            for all_terms in ([True, False] if require_all and len(terms) > 1 else [False]):
-                rows = conn.execute(
-                    f"SELECT {columns}, bm25(passages, 1.0, 0.5) AS score,"
-                    " snippet(passages, 0, '⟦', '⟧', '…', 24) AS snippet"
-                    f" FROM passages WHERE passages MATCH ? AND {where} ORDER BY score LIMIT ?",
-                    [_match(terms, all_terms), *extra, pool]).fetchall()
-                if rows:
-                    break
-            found = {r["rowid"]: r for r in rows}
-            points = {r["rowid"]: 1 / (60 + rank) for rank, r in enumerate(rows)}
-            matched = {r["rowid"]: ["keywords"] for r in rows}
-            close = _semantic_ids(conn, project_ids, query, pool)
-            for start in range(0, len(close), 500):
-                ids = [i for i, _ in close[start:start + 500]]
-                for r in conn.execute(f"SELECT {columns} FROM passages WHERE rowid IN ({','.join('?' * len(ids))})"
-                                      f" AND {where}", [*ids, *extra]):
-                    found.setdefault(r["rowid"], r)
-        finally:
-            conn.close()
+    conn = _reader()
+    try:
+        conn.execute("BEGIN")  # one view of the index for the whole search
+        rows = []
+        for all_terms in ([True, False] if require_all and len(terms) > 1 else [False]):
+            rows = conn.execute(
+                f"SELECT {columns}, bm25(passages, 1.0, 0.5) AS score,"
+                " snippet(passages, 0, '⟦', '⟧', '…', 24) AS snippet"
+                f" FROM passages WHERE passages MATCH ? AND {where} ORDER BY score LIMIT ?",
+                [_match(terms, all_terms), *extra, pool]).fetchall()
+            if rows:
+                break
+        found = {r["rowid"]: r for r in rows}
+        points = {r["rowid"]: 1 / (60 + rank) for rank, r in enumerate(rows)}
+        matched = {r["rowid"]: ["keywords"] for r in rows}
+        close = _semantic_ids(conn, project_ids, query, pool)
+        for start in range(0, len(close), 500):
+            ids = [i for i, _ in close[start:start + 500]]
+            for r in conn.execute(f"SELECT {columns} FROM passages WHERE rowid IN ({','.join('?' * len(ids))})"
+                                  f" AND {where}", [*ids, *extra]):
+                found.setdefault(r["rowid"], r)
+    finally:
+        conn.close()
     for rank, (rowid, _) in enumerate(c for c in close if c[0] in found):
         points[rowid] = points.get(rowid, 0) + 1 / (60 + rank)
         matched.setdefault(rowid, []).append("meaning")
@@ -706,17 +759,26 @@ def build_context(
 
 
 def reset_for_tests() -> None:
-    global _ready
-    _ready = False
+    global _ready, _builder
+    _ready, _builder = False, None
     for suffix in ("", "-wal", "-shm"):
         if os.path.exists(KNOWLEDGE_DB_PATH + suffix):
             os.remove(KNOWLEDGE_DB_PATH + suffix)
 
 
-def ensure_ready() -> None:
-    """Open (and if needed build) the index."""
-    with _lock:
+def _build() -> None:
+    try:
         _connect().close()
+    except Exception as e:  # search degrades; stored data is unaffected
+        print(f"Knowledge index unavailable: {e}")
+
+
+def ensure_ready(wait: float = 5) -> None:
+    """Open the index. Building it takes minutes for large archives, so after `wait` seconds that goes on in the background."""
+    global _builder
+    _builder = threading.Thread(target=_build, name="index", daemon=True)
+    _builder.start()
+    _builder.join(wait)
 
 
 # --- Timelines, comparison and possible conflicts ------------------------------------
@@ -755,13 +817,12 @@ def chronology(project_id: str, query: str = "", limit: int = 300) -> Dict[str, 
     events: List[Dict[str, Any]] = []
     hits = search(project_id, query, limit=200) if query.strip() else None
     if hits is None:
-        with _lock:
-            conn = _connect()
-            try:
-                rows = conn.execute("SELECT text, title, source_id, ref FROM passages"
-                                    " WHERE project_id = ? AND source_type = 'document'", (project_id,)).fetchall()
-            finally:
-                conn.close()
+        conn = _reader()
+        try:
+            rows = conn.execute("SELECT text, title, source_id, ref FROM passages"
+                                " WHERE project_id = ? AND source_type = 'document'", (project_id,)).fetchall()
+        finally:
+            conn.close()
         passages = [{"text": r["text"], "title": r["title"], "source_id": r["source_id"], "ref": json.loads(r["ref"])}
                     for r in rows]
     else:
@@ -825,15 +886,14 @@ def possible_conflicts(project_id: str, limit: int = 30) -> Dict[str, Any]:
     """
     if not semantic.available():
         return {"available": False, "pairs": []}
-    with _lock:
-        conn = _connect()
-        try:
-            rows = conn.execute(
-                "SELECT text, title, label, source_type, source_id, ref FROM passages WHERE project_id = ?"
-                " AND source_type IN ('entry', 'document') ORDER BY source_type DESC, rowid LIMIT 3000",
-                (project_id,)).fetchall()
-        finally:
-            conn.close()
+    conn = _reader()
+    try:
+        rows = conn.execute(
+            "SELECT text, title, label, source_type, source_id, ref FROM passages WHERE project_id = ?"
+            " AND source_type IN ('entry', 'document') ORDER BY source_type DESC, rowid LIMIT 3000",
+            (project_id,)).fetchall()
+    finally:
+        conn.close()
     items = []
     for r in rows:
         ref = json.loads(r["ref"])

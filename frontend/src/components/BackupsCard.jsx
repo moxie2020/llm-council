@@ -76,7 +76,7 @@ export default function BackupsCard() {
       {startup.restored && (
         <div className={`notice ${startup.restored.error ? 'notice-error' : 'notice-success'}`}>
           {startup.restored.error
-            ? `The queued restore failed and nothing was changed: ${startup.restored.error}`
+            ? `The restore failed and your data was left as it was: ${startup.restored.error}`
             : `Data was restored at the last start. The previous data is kept in ${startup.restored.previous_data}.`}
         </div>
       )}

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from .config import DATA_DIR
-from .durable import atomic_write_json
+from .durable import JsonCache, atomic_write_json
 import threading
 
 # Serialises read-modify-write of conversation files (runs, rounds, title
@@ -99,6 +99,20 @@ def save_conversation(conversation: Dict[str, Any]):
         atomic_write_json(path, conversation)
 
 
+def _summary(data: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": data["id"],
+        "created_at": data["created_at"],
+        "title": data.get("title", "New Conversation"),
+        "message_count": len(data["messages"]),
+        "project_id": data.get("project_id"),
+        **({"consultation": data["consultation"]} if data.get("consultation") else {}),
+    }
+
+
+_summaries = JsonCache(_summary)
+
+
 def list_conversations() -> List[Dict[str, Any]]:
     """
     List all conversations (metadata only).
@@ -111,23 +125,11 @@ def list_conversations() -> List[Dict[str, Any]]:
     conversations = []
     for filename in os.listdir(DATA_DIR):
         if filename.endswith('.json'):
-            path = os.path.join(DATA_DIR, filename)
             try:
-                with open(path, 'r') as f:
-                    data = json.load(f)
-            except (OSError, ValueError) as e:
+                conversations.append(dict(_summaries.get(os.path.join(DATA_DIR, filename))))
+            except (OSError, ValueError, KeyError, TypeError) as e:
                 # One unreadable file must not hide every other conversation
-                print(f"Skipping unreadable conversation file {filename}: {e}")
-                continue
-            # Return metadata only
-            conversations.append({
-                "id": data["id"],
-                "created_at": data["created_at"],
-                "title": data.get("title", "New Conversation"),
-                "message_count": len(data["messages"]),
-                "project_id": data.get("project_id"),
-                **({"consultation": data["consultation"]} if data.get("consultation") else {}),
-            })
+                print(f"Skipping unreadable conversation file {filename}: {type(e).__name__}")
 
     # Sort by creation time, newest first
     conversations.sort(key=lambda x: x["created_at"], reverse=True)

@@ -129,9 +129,9 @@ def _launch(run_id: str, coro) -> Dict[str, Any]:
     return {"run_id": run_id, "queue": queue, "task": task}
 
 
-def reindex(conversation_id: str) -> None:
+async def reindex(conversation_id: str) -> None:
     try:
-        knowledge.index_conversation(conversation_id)
+        await asyncio.to_thread(knowledge.index_conversation, conversation_id)
     except Exception as e:
         print(f"Could not index conversation {conversation_id}: {e}")
 
@@ -161,7 +161,7 @@ async def start_run(conversation_id: str, request: SendMessageRequest, agent: Op
 
     # Reserved: from here on the run proceeds even if the client disconnects
     storage.add_user_message(conversation_id, request.content)
-    reindex(conversation_id)
+    await reindex(conversation_id)
     return {**_launch(run_id, lambda emit: _run_question(run_id, conversation_id, plan, emit)), "warnings": plan["warnings"]}
 
 
@@ -398,7 +398,7 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
         checkpoints.delete(run_id)
         if done.get("resumed_from"):
             checkpoints.delete(done["resumed_from"])
-        reindex(conversation_id)
+        await reindex(conversation_id)
         return {
             "stage1": stage1, "stage2": stage2, "stage3": stage3, "research": report, "challenge": challenge,
             "evidence": extra.get("evidence"),
@@ -538,7 +538,11 @@ async def _plan_round(conversation_id: str, request: RoundRequest) -> Dict[str, 
     error, warning = await missing_models([*members, chairman], "The round")
     efforts = record.get("reasoning") or {}
     # This conversation's own deliberation is already in the round prompts
-    context = project_context(conversation, question, exclude_conversation=conversation_id, max_chars=(record.get("context_size") or {}).get("chars"))
+    try:
+        context = await asyncio.to_thread(
+            project_context, conversation, question, exclude_conversation=conversation_id, max_chars=(record.get("context_size") or {}).get("chars"))
+    except PlanBlocked as e:
+        raise blocked(e.status, {"code": e.code, "message": e.message})
     text = "\n\n".join(t for t in [
         (context or {}).get("text"), research.evidence_text(message["research"]) if message.get("research") else None,
         _shared_evidence(message), _challenge_text(message),
@@ -588,7 +592,7 @@ async def start_round(conversation_id: str, request: RunRoundRequest) -> Dict[st
             if plan["context"]:
                 result["context"] = _context_record(plan["context"])
             storage.append_round(conversation_id, plan["index"], result)
-            reindex(conversation_id)
+            await reindex(conversation_id)
             emit({"type": "round_complete", "data": result})
             return {"round": result}
 

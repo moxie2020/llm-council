@@ -231,8 +231,11 @@ class Kit:
     def _project(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "search_project":
             kind = args.get("source") if args.get("source") in ("document", "entry", "conversation") else None
-            found = knowledge.search(self.project["id"], str(args["query"])[:500], limit=12, source_types=[kind] if kind else None,
-                                     exclude_conversation=self.exclude, collection=self.collection, linked_projects=self.linked)
+            try:
+                found = knowledge.search(self.project["id"], str(args["query"])[:500], limit=12, source_types=[kind] if kind else None,
+                                         exclude_conversation=self.exclude, collection=self.collection, linked_projects=self.linked)
+            except knowledge.IndexBuilding:
+                raise SourceError("Search isn't available right now. List the documents and read the ones you need.")
             if not found:
                 raise SourceError("Nothing in the project matches.")
             text = "\n\n".join(f"{i}. {r['label']} — {('linked project “' + self.names[r['project_id']] + '”, ') if r['project_id'] in self.names else ''}"

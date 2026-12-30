@@ -42,10 +42,7 @@ async def lifespan(_app):
     if recovered:
         print(f"Marked {recovered} interrupted council run(s) after restart")
     # The search index is derived data: (re)built from the stored files if missing
-    try:
-        knowledge.ensure_ready()
-    except Exception as e:  # search degrades; stored data is unaffected
-        print(f"Knowledge index unavailable: {e}")
+    knowledge.ensure_ready()
     yield
 
 
@@ -62,6 +59,11 @@ PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg",
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+/documents/?$")
 UPLOAD_OVERHEAD_BYTES = 64 * 1024  # multipart framing and the form's other fields
+
+
+@app.exception_handler(knowledge.IndexBuilding)
+async def index_building(_request: Request, e: knowledge.IndexBuilding):
+    return JSONResponse({"detail": str(e)}, status_code=503)
 
 
 CONSENT_PATH = "/oauth/authorize"  # the only page a login returns to
@@ -755,9 +757,9 @@ def _project_summary(project: Dict[str, Any], conversations: List[Dict[str, Any]
     }
 
 
-def _reindex_entries(project_id: str) -> None:
+async def _reindex_entries(project_id: str) -> None:
     try:
-        knowledge.index_entries(project_id)
+        await run_in_threadpool(knowledge.index_entries, project_id)
     except Exception as e:
         print(f"Could not index entries of project {project_id}: {e}")
 
@@ -976,7 +978,7 @@ async def delete_document(project_id: str, document_id: str):
     _require_document(project_id, document_id)
     projects.delete_document(project_id, document_id)
     try:
-        knowledge.remove_document(document_id)
+        await run_in_threadpool(knowledge.remove_document, document_id)
     except Exception as e:
         print(f"Could not unindex document: {e}")
     return {"deleted": document_id}
@@ -1005,7 +1007,7 @@ async def add_owner_entry(project_id: str, body: OwnerEntryIn):
         created = projects.add_entry(project_id, entry)
     except projects.ProjectError as e:
         raise _project_error(e)
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return created
 
 
@@ -1041,7 +1043,7 @@ async def add_ai_entry(project_id: str, body: AiEntryIn):
         created = projects.add_entry(project["id"], entry)
     except projects.ProjectError as e:
         raise _project_error(e)
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return created
 
 
@@ -1064,7 +1066,7 @@ async def update_entry(project_id: str, entry_id: str, body: EntryPatch):
         raise _project_error(e)
     if updated is None:
         raise HTTPException(status_code=404, detail="Entry not found")
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return updated
 
 
@@ -1077,7 +1079,7 @@ async def delete_entry(project_id: str, entry_id: str):
         raise HTTPException(status_code=409, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail="Entry not found")
-    _reindex_entries(project_id)
+    await _reindex_entries(project_id)
     return {"deleted": entry_id}
 
 
@@ -1265,7 +1267,7 @@ async def update_conversation(conversation_id: str, body: ConversationPatch):
     if body.project_id:
         _require_project(body.project_id)
     storage.set_conversation_project(conversation_id, body.project_id)
-    runs.reindex(conversation_id)
+    await runs.reindex(conversation_id)
     conversation = storage.get_conversation(conversation_id)
     return {k: conversation.get(k) for k in ("id", "title", "project_id")}
 

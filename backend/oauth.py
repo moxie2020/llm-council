@@ -26,17 +26,20 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import agents, projects, research
+from . import agents, auth, projects, research
 from .config import OAUTH_PATH, PUBLIC_URL
 from .durable import atomic_write_json
 
 router = APIRouter()
 PUBLIC_PATHS = {"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
                 "/.well-known/oauth-authorization-server", "/oauth/register", "/oauth/token", "/oauth/revoke"}
+STAY_CONNECTED = "offline_access"  # the standard scope for refresh tokens, which every connection here gets
 ACCESS_PREFIX, REFRESH_PREFIX = "coa_", "cor_"
 ACCESS_SECONDS, REFRESH_SECONDS, CODE_SECONDS = 3600, 60 * 86400, 300
 MAX_CLIENTS = 100
+MAX_REGISTRATIONS_PER_HOUR = 20  # from one address
 _lock = threading.RLock()
+_registrations: Dict[str, List[float]] = {}
 
 
 def _hash(value: str) -> str:
@@ -55,8 +58,24 @@ def _save(data: Dict[str, Any]) -> None:
     data["codes"] = [c for c in data["codes"] if c["expires"] > now]
     data["grants"] = [g for g in data["grants"] if g["refresh_expires"] > now]
     used = {g["client_id"] for g in data["grants"]} | {c["client_id"] for c in data["codes"]}
-    data["clients"] = [c for c in data["clients"] if c["client_id"] in used or c["created"] > now - 86400]
+    # Anyone can register, so registrations that led to nothing go after a day, or sooner when there are many:
+    # the oldest first, never one the owner approved
+    unused = [c["client_id"] for c in data["clients"] if c["client_id"] not in used and c["created"] > now - 86400]
+    keep = used | set(unused[-max(1, MAX_CLIENTS - len(used)):])
+    data["clients"] = [c for c in data["clients"] if c["client_id"] in keep]
     atomic_write_json(OAUTH_PATH, data)
+
+
+def _too_many_registrations(address: str) -> bool:
+    cutoff = time.time() - 3600
+    with _lock:
+        for known in [a for a, times in _registrations.items() if times[-1] < cutoff]:
+            del _registrations[known]
+        times = [t for t in _registrations.get(address, []) if t > cutoff]
+        if len(times) >= MAX_REGISTRATIONS_PER_HOUR:
+            return True
+        _registrations[address] = [*times, time.time()]
+    return False
 
 
 def issuer(request: Request) -> str:
@@ -89,7 +108,8 @@ async def server_metadata(request: Request):
         "registration_endpoint": f"{base}/oauth/register", "revocation_endpoint": f"{base}/oauth/revoke",
         "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"],
-        "scopes_supported": list(agents.SCOPES), "client_id_metadata_document_supported": True,
+        # Clients that don't see offline_access here may never ask to stay connected
+        "scopes_supported": [*agents.SCOPES, STAY_CONNECTED], "client_id_metadata_document_supported": True,
         "authorization_response_iss_parameter_supported": True,
     }
 
@@ -130,15 +150,12 @@ async def register(request: Request):
         return _oauth_error("invalid_redirect_uri", "Give one to ten https redirect addresses.")
     if data.get("token_endpoint_auth_method", "none") != "none":
         return _oauth_error("invalid_client_metadata", "Only public clients with PKCE are supported (token_endpoint_auth_method none).")
+    if _too_many_registrations(auth.client_ip(request.headers, request.client.host if request.client else None)):
+        return _oauth_error("temporarily_unavailable", "Too many registrations from this address. Try again in an hour.", 429)
     client = {"client_id": "client_" + secrets.token_urlsafe(18), "name": str(data.get("client_name") or "Unnamed assistant")[:60],
               "redirect_uris": uris, "created": int(time.time())}
     with _lock:
         stored = _load()
-        if len(stored["clients"]) >= MAX_CLIENTS:
-            _save(stored)  # drops abandoned registrations
-            stored = _load()
-            if len(stored["clients"]) >= MAX_CLIENTS:
-                return _oauth_error("temporarily_unavailable", "Too many registrations. Try again tomorrow.", 503)
         stored["clients"].append(client)
         _save(stored)
     return JSONResponse({"client_id": client["client_id"], "client_id_issued_at": client["created"], "client_name": client["name"],
@@ -155,7 +172,7 @@ async def _client(client_id: str) -> Optional[Dict[str, Any]]:
         except Exception:
             return None
         uris = data.get("redirect_uris") if isinstance(data, dict) else None
-        if data.get("client_id") != client_id or not isinstance(uris, list) or not all(map(_good_redirect, uris)):
+        if not isinstance(uris, list) or data.get("client_id") != client_id or not all(map(_good_redirect, uris)):
             return None
         return {"client_id": client_id, "name": str(data.get("client_name") or "")[:60] or urlsplit(client_id).hostname,
                 "redirect_uris": uris, "host": urlsplit(client_id).hostname}
@@ -190,7 +207,8 @@ async def _checked(params: Any, request: Request) -> tuple:
     """(client, problem page, OAuth error to send back) for an authorization request."""
     client = await _client(str(params.get("client_id") or ""))
     if client is None:
-        return None, _refuse("The assistant isn't registered here, or its description could not be read."), None
+        return None, _refuse("The assistant isn't registered here, or its description could not be read. "
+                             "If it was connected before, remove the connection in the assistant and add it again."), None
     if not any(_same_redirect(u, str(params.get("redirect_uri") or "")) for u in client["redirect_uris"]):
         return client, _refuse("The return address doesn't match the one the assistant registered."), None
     if params.get("response_type") != "code":
@@ -234,7 +252,7 @@ started this connection yourself.</p>
 <h2>What it may do</h2>{scopes}
 <h2>Projects it may use</h2>{listed}
 <p class="muted">It can't change settings, limits or your decisions, and it can't spend anything until you give it an allowance in Settings, External assistants.
-You can remove it there at any time.</p>
+It stays connected until you remove it there, or until it hasn't been used for 60 days.</p>
 <button name="decision" value="allow">Connect</button><button class="plain" name="decision" value="deny">Cancel</button></form>""")
 
 
@@ -271,7 +289,8 @@ def _issue(data: Dict[str, Any], grant: Dict[str, Any]) -> JSONResponse:
     _save(data)
     agent = agents.get(grant["agent_id"]) or {}
     return JSONResponse({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_SECONDS, "refresh_token": refresh,
-                         "scope": " ".join(agent.get("scopes", []))}, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+                         "scope": " ".join([*agent.get("scopes", []), STAY_CONNECTED])},
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
 
 @router.post("/oauth/token", include_in_schema=False)

@@ -185,3 +185,40 @@ def test_projects_are_granted_one_by_one(client, anon):
     listed = ping(anon, tokens["access_token"], "tools/call", name="council_status", arguments={}).json()["result"]["content"][0]["text"]
     assert mine in listed and other not in listed
     assert new_conversation(client)
+
+
+def test_registrations_cannot_be_used_up(client, anon, monkeypatch):
+    client_id, _ = connect(client, anon)
+    monkeypatch.setattr(oauth, "MAX_CLIENTS", 5)
+    oauth._registrations.clear()
+    for n in range(12):  # anyone can register, from many addresses
+        assert anon.post("/oauth/register", json={"redirect_uris": [BACK]}, headers={"X-Forwarded-For": f"203.0.113.{n}"}).status_code == 201
+    stored = json.load(open(config.OAUTH_PATH))["clients"]
+    assert len(stored) == 5 and client_id in {c["client_id"] for c in stored}  # never one the owner approved
+    newest = register(anon).json()["client_id"]
+    assert client.get("/oauth/authorize", params=request_of(newest)).status_code == 200
+
+
+def test_registrations_from_one_address_are_limited(anon, monkeypatch):
+    monkeypatch.setattr(oauth, "MAX_REGISTRATIONS_PER_HOUR", 2)
+    oauth._registrations.clear()
+    assert [register(anon).status_code for _ in range(3)] == [201, 201, 429]
+    oauth._registrations.clear()
+
+
+@pytest.mark.parametrize("body", [b"[]", b'"text"', b"null", b'{"client_id": "https://assistant.example/about.json"}', b"not json"])
+def test_a_malformed_description_is_refused(client, monkeypatch, body):
+    async def fetch(url):
+        return 200, body
+    monkeypatch.setattr(research, "_fetch_page", fetch)
+    r = client.get("/oauth/authorize", params=request_of("https://assistant.example/about.json"), follow_redirects=False)
+    assert r.status_code == 400 and "location" not in r.headers
+
+
+def test_assistants_are_told_that_they_can_stay_connected(client, anon):
+    assert "offline_access" in anon.get("/.well-known/oauth-authorization-server").json()["scopes_supported"]
+    assert "offline_access" not in anon.get("/.well-known/oauth-protected-resource/mcp").json()["scopes_supported"]
+    client_id = register(anon).json()["client_id"]
+    tokens = exchange(anon, client_id, approve(client, request_of(client_id, scope="knowledge offline_access"))["code"]).json()
+    assert tokens["refresh_token"] and tokens["scope"].split() == ["knowledge", "offline_access"]
+    assert client.get("/api/agents").json()["agents"][0]["scopes"] == ["knowledge"]  # it permits nothing by itself
