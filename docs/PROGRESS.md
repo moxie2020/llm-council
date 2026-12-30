@@ -3,7 +3,8 @@
 Durable record of the work on this branch, so it can be picked up from any session. How things work is in `CLAUDE.md`;
 setup and costs are in `DEPLOY.md`, `CONNECTIONS.md` and `EXTERNAL-ASSISTANTS.md`.
 
-**State:** built, reviewed and tested against simulated services. Not merged, not deployed, no paid call ever made.
+**State:** built, reviewed and tested against simulated services. Not merged, not deployed, no paid call made with it. Render
+has been running the version on `master` (`46d3547`) since 23 December 2026, so merging puts this branch live on that data.
 
 ## What exists, and how far it is proven
 
@@ -19,6 +20,7 @@ setup and costs are in `DEPLOY.md`, `CONNECTIONS.md` and `EXTERNAL-ASSISTANTS.md
 | GitHub and Google Drive, read-only | yes | no: simulated services only |
 | OAuth and tools for external assistants | yes, with the official client library | no: no real assistant connected |
 | Backups and restores | yes, killed at every step | yes, locally |
+| Upgrade from the live version, and back again | settings only | yes, locally: councils, limits, conversations, costs, documents and register unchanged both ways |
 | Phone interface | browser runs at 412 x 883 | not on a physical phone |
 
 ## Independent review
@@ -60,7 +62,7 @@ change. Twelve went unnoticed at first and got a new or sharper test; then every
 
 ## Waiting for the owner
 
-1. Merging PR #3, which deploys it if the Blueprint is connected.
+1. Merging PR #3, which deploys it.
 2. The first paid test: model names, prices, web search and settlement have never met the real OpenRouter.
 3. Raising the limits (**Spending → Proposed budget → Fill in this budget**, then save) and, later, the allowance for
    assistants.
