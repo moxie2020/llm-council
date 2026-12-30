@@ -68,6 +68,19 @@ def test_only_valid_tokens_reach_the_endpoint_and_nothing_else(client):
     assert anon.get("/mcp").status_code == 405
 
 
+def test_asking_within_a_project_needs_the_knowledge_permission(client, mcp, provider):
+    """Its passages reach the models, so an answer could repeat what the token may not read."""
+    pid = client.post("/api/projects", json={"name": "Mine", "instructions": "Our floor price is 41 pounds."}).json()["id"]
+    a = make(client, scopes=["consult"], project_ids=[pid])
+    for tool, more in (("ask_model", {}), ("estimate_consultation", {"kind": "ask_model"})):
+        said = call(a["token"], tool, http=mcp, project="Mine", question="What is our floor price?", **more)
+        assert "needs the knowledge permission" in said
+    assert provider.requests == []
+    r = call(a["token"], "ask_model", http=mcp, question="What is a floor price?")
+    finish(mcp, a["token"], r["consultation_id"])
+    assert "41 pounds" not in json.dumps(provider.requests)
+
+
 def test_token_is_shown_once_hashed_and_revocable(client):
     a = make(client)
     assert a["token"] not in open(config.AGENTS_PATH).read()

@@ -61,14 +61,13 @@ class NoArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class InProject(NoArgs):
-    project: Optional[str] = Field(default=None, max_length=100, description="Project ID or exact name, from council_status")
-
-
-class Consult(InProject):
+class Consult(NoArgs):
+    project: Optional[str] = Field(default=None, max_length=100, description="Project ID or exact name, from council_status, to draw on its "
+                                                                             "sources (needs the knowledge permission)")
     question: str = Field(..., min_length=3, max_length=20_000, description="A self-contained question")
     context: Optional[str] = Field(default=None, max_length=30_000,
-                                   description="Background the models need. Do not include secrets or personal data")
+                                   description="Background the models need. Do not include secrets or personal data. Links in it are not opened: "
+                                               "include the passages that matter, or let the models search")
     assignment: Optional[str] = Field(default=None, min_length=2, max_length=100,
                                       description="Name of the task this belongs to. Consultations with the same name share one allowance")
     intelligence: Optional[runs.Profile] = Field(default=None, description="How hard the models think; default: the owner's setting")
@@ -156,6 +155,15 @@ def _project(agent: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, A
     raise ToolError("No such project is available to this token. See council_status.")
 
 
+def _to_draw_on(agent: Dict[str, Any], name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The project a question is asked in. Its instructions and passages reach the models, so the answer can repeat them."""
+    project = _project(agent, name)
+    if project and "knowledge" not in agent["scopes"]:
+        raise ToolError("A question asked within a project can draw on its documents and decisions, which needs the knowledge permission. "
+                        "Leave out `project`, or ask the owner to allow it.")
+    return project
+
+
 def _models() -> List[str]:
     settings = settings_store.load()
     return list(dict.fromkeys([*settings_store.all_models(settings_store.get_active_config()),
@@ -197,7 +205,7 @@ _start_lock = asyncio.Lock()
 
 
 async def _consult(agent: Dict[str, Any], tool: str, args: Consult) -> Dict[str, Any]:
-    project = _project(agent, args.project)
+    project = _to_draw_on(agent, args.project)
     options = _options(agent, tool, args)
     # The assignment name isn't part of what makes two requests the same
     fingerprint = hashlib.sha256(json.dumps(
@@ -236,7 +244,7 @@ async def _consult(agent: Dict[str, Any], tool: str, args: Consult) -> Dict[str,
 async def _estimate(agent: Dict[str, Any], args: Estimate) -> Dict[str, Any]:
     if TOOLS[args.kind][0] not in agent["scopes"]:
         raise ToolError("This token does not have permission for that kind of consultation.")
-    project = _project(agent, args.project)
+    project = _to_draw_on(agent, args.project)
     belongs_to = agents.assignment(agent, (project or {}).get("id"), args.assignment, args.question)
     try:
         plan = await runs.plan_question(

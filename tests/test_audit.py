@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from backend import auth, backup, config, export, knowledge, main, projects, settings_store, spending, storage, semantic
+from backend import auth, backup, body_limit, config, export, knowledge, main, projects, settings_store, spending, storage, semantic
 from conftest import new_conversation
 from test_projects import make_project, upload
 
@@ -246,7 +246,7 @@ def test_single_enormous_line_is_windowed_not_returned_whole(client, monkeypatch
 def test_oversized_upload_refused_before_reading(client, monkeypatch):
     pid = make_project(client)
     monkeypatch.setattr(config, "MAX_DOCUMENT_BYTES", 1000)
-    r = upload(client, pid, "big.txt", b"a" * (1000 + main.UPLOAD_OVERHEAD_BYTES + 10))
+    r = upload(client, pid, "big.txt", b"a" * (1000 + body_limit.FORM_BYTES + 10))
     assert r.status_code == 413
     # Streamed check: just over the limit (header passes, body doesn't)
     r = upload(client, pid, "big.txt", b"a" * 1500)

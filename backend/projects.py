@@ -574,17 +574,21 @@ def iter_lines(path: Path, max_piece: int = 256 * 1024):
 
 
 def read_lines(project_id: str, document_id: str, version: Optional[int], start_line: int, max_lines: int,
-               max_chars: int = 2_000_000) -> Optional[Dict[str, Any]]:
-    """A window of a stored version's exact text, by line number."""
+               max_chars: int = 2_000_000, start_char: int = 1) -> Optional[Dict[str, Any]]:
+    """A window of a stored version's exact text, by line number. `start_char` starts inside the first line, to read on in a very long one."""
     if version_path(project_id, document_id, version) is None:
         return None
     path = text_path(project_id, document_id, version)
     if path is None:
         return {"text": "", "start_line": start_line, "end_line": start_line - 1, "more": False, "truncated_lines": []}
-    parts, end_line, chars, more, truncated = [], start_line - 1, 0, False, []
+    parts, end_line, chars, more, truncated, skip = [], start_line - 1, 0, False, [], start_char - 1
     for line_no, text in iter_lines(path):
         if line_no < start_line:
             continue
+        if skip and line_no == start_line:
+            text, skip = text[skip:], max(0, skip - len(text))
+            if not text:
+                continue
         if line_no != end_line:  # a new line starts here: the only place a window may end
             if line_no >= start_line + max_lines or (chars >= max_chars and parts):
                 more = True
@@ -622,6 +626,10 @@ def delete_document(project_id: str, document_id: str) -> bool:
 
 
 # --- Knowledge entries -----------------------------------------------------------
+
+def entries_path(project_id: str) -> Path:
+    return _dir(project_id) / "entries.json"
+
 
 def list_entries(project_id: str) -> List[Dict[str, Any]]:
     """Entries with derived status: a recommendation is 'decided' or 'rejected' only by an owner entry based on it."""

@@ -27,9 +27,10 @@ import re
 import secrets
 import socket
 import uuid
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Pattern, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Pattern, Tuple
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -38,6 +39,7 @@ from . import extract, safety
 from .config import RESEARCH_DIR
 from .durable import atomic_write_json
 from .packets import CHECKER, RESEARCHER, Packet
+from .safety import URL, clean_url
 
 CLAIM_KINDS = {
     "VERIFIED FACT": "Verified fact", "SOURCE STATEMENT": "Source statement", "INFERENCE": "Inference",
@@ -138,16 +140,8 @@ def check_messages(question: str, evidence: str) -> List[Dict[str, str]]:
 # --- Reading a report -------------------------------------------------------------
 
 _CLAIM_RE = re.compile(r"^\s*[-*]\s*\**\[(?P<kind>[A-Z ]+)\]\**\s*(?P<rest>.+)$", re.M)
-_URL_RE = re.compile(r"https?://[^\s<>\"'\]|]+")
 _LABEL_RE = re.compile(r"\bE\d{1,4}\b")
 _CHOICE_RE = re.compile(r"^\s*[-*]\s*\**\[?(E\d{1,4})\]?\**(.*)$", re.M)
-
-
-def _clean_url(url: str) -> str:
-    url = url.rstrip(".,;:*")
-    while url.endswith(")") and url.count("(") < url.count(")"):
-        url = url[:-1]
-    return url
 
 
 def _same_page(url: str) -> str:
@@ -165,15 +159,15 @@ def parse_claims(text: str) -> List[Dict[str, Any]]:
         if kind not in CLAIM_KINDS:
             continue
         parts = [p.strip() for p in m["rest"].split("|")]
-        urls = [_clean_url(u) for u in _URL_RE.findall(m["rest"])]
+        urls = [clean_url(u) for u in URL.findall(m["rest"])]
         labels = _LABEL_RE.findall(" ".join(parts[2:])) or _LABEL_RE.findall(parts[0])
-        quote = parts[1].strip('"“”\' ') if len(parts) > 1 and not _URL_RE.search(parts[1]) else ""
+        quote = parts[1].strip('"“”\' ') if len(parts) > 1 and not URL.search(parts[1]) else ""
         date = parts[-1] if len(parts) >= 4 else ""
         claims.append({
             "kind": kind, "label": CLAIM_KINDS[kind], "text": parts[0],
             "quote": "" if quote in ("", "-", "–") or _LABEL_RE.fullmatch(quote.strip("[]")) else quote[:1000],
             "evidence": list(dict.fromkeys(labels)), "url": urls[0] if urls else None,
-            "published": "" if date in ("", "-", "undated") or _URL_RE.search(date) or _LABEL_RE.search(date) else date[:40],
+            "published": "" if date in ("", "-", "undated") or URL.search(date) or _LABEL_RE.search(date) else date[:40],
         })
     return claims[:100]
 
@@ -201,7 +195,7 @@ def collect_sources(text: str, packet: Packet, who: str, claims: List[Dict[str, 
             "status": "excerpt" if e.get("excerpt") else "opened", "retrieved_at": e.get("retrieved_at"),
             "published": e.get("published") or dated.get(e["label"]) or dated.get(_same_page(e["url"]) if e.get("url") else "", ""),
         })
-    for url in dict.fromkeys(_clean_url(u) for u in _URL_RE.findall(text or "")):
+    for url in dict.fromkeys(clean_url(u) for u in URL.findall(text or "")):
         if _same_page(url) not in pages:
             pages.add(_same_page(url))
             sources.append({"label": None, "url": url, "title": "", "from_search": False, "published": dated.get(_same_page(url), "")})
@@ -215,7 +209,8 @@ MAX_PDF_BYTES = 12 * 1024 * 1024
 MAX_PAGES = 15
 MAX_REDIRECTS = 4
 PAGE_TIMEOUT = 8.0     # without any data
-OPEN_SECONDS = 40.0    # for one page altogether, reading a long PDF included
+OPEN_SECONDS = 75.0    # for one page altogether, reading a long PDF included
+PAGES_AT_ONCE = 4      # each can hold megabytes in memory
 
 
 class PageRefused(Exception):
@@ -277,7 +272,7 @@ async def _fetch_page(url: str) -> Tuple[int, str]:
                 if len(body) > limit:
                     raise PageRefused("the PDF is too large to open")
                 try:
-                    return r.status_code, await asyncio.to_thread(extract.pdf_text, bytes(body))
+                    return r.status_code, await asyncio.to_thread(extract.pdf_text, body)
                 except extract.Unreadable as e:
                     raise PageRefused(str(e))
     raise PageRefused("too many redirects")
@@ -323,10 +318,14 @@ def readable(raw: str) -> Dict[str, str]:
     return {"text": "\n".join(kept).strip(), "title": " ".join(html.unescape(title[1]).split()) if title else "", "published": published}
 
 
+_slots: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()  # event loop -> its semaphore
+
+
 async def open_page(url: str) -> Dict[str, Any]:
     """{"status", "text", "title", "published"} of a public page. Raises PageRefused or a network error."""
-    status, raw = await asyncio.wait_for(_fetch_page(url), OPEN_SECONDS)
-    return {"status": status, **await asyncio.to_thread(readable, raw)}
+    async with _slots.setdefault(asyncio.get_running_loop(), asyncio.Semaphore(PAGES_AT_ONCE)):
+        status, raw = await asyncio.wait_for(_fetch_page(url), OPEN_SECONDS)
+        return {"status": status, **await asyncio.to_thread(readable, raw)}
 
 
 _SAME = str.maketrans({"“": '"', "”": '"', "’": "'", "‘": "'", "–": "-", "—": "-", "\u00a0": " ", "|": " "})
@@ -342,13 +341,19 @@ def _holds(text: str, quote: str) -> bool:
     return bool(pieces) and all(p in text for p in pieces)
 
 
-async def check_claims(packet: Packet, claims: List[Dict[str, Any]], sources: List[Dict[str, Any]], open_pages: bool = True) -> None:
+async def check_claims(packet: Packet, claims: List[Dict[str, Any]], sources: List[Dict[str, Any]], open_pages: bool = True,
+                       allowed: Iterable[str] = ()) -> None:
     """
     Look for every quoted passage in the evidence the researcher was shown and,
     where that was only an excerpt or a bare link, on the page itself. Updates
     both lists in place. Source status: opened | excerpt | unavailable | not_text
     | not_checked. Per claim, quote_found: True | False | None (nothing to compare).
+
+    Only pages that a search returned, or `allowed` ones, are opened. An address
+    that stands only in the report was written by a model, and a misled model
+    could have put private text into it.
     """
+    known = {_same_page(u) for u in allowed} | {_same_page(s["url"]) for s in sources if s["url"] and s["from_search"]}
     by_label = {s["label"]: s for s in sources if s["label"]}
     for c in claims:
         c["quote_found"] = None
@@ -363,7 +368,7 @@ async def check_claims(packet: Packet, claims: List[Dict[str, Any]], sources: Li
             by_label[e]["status"] == "opened" for e in cited) else None
 
     wanted = {c["_open"] for c in claims if c["_open"]}
-    unopened = [s for s in sources if s["url"] and s.get("status") != "opened"]
+    unopened = [s for s in sources if s["url"] and s.get("status") != "opened" and _same_page(s["url"]) in known]
     unopened.sort(key=lambda s: (_same_page(s["url"]) not in wanted, s.get("status") == "excerpt"))
     due = [s for s in unopened if _same_page(s["url"]) in wanted or "status" not in s][:MAX_PAGES] if open_pages else []
     pages: Dict[str, str] = {}
@@ -392,15 +397,20 @@ async def check_claims(packet: Packet, claims: List[Dict[str, Any]], sources: Li
             c["quote_found"] = _holds(page, c["quote"])
 
 
+def found_pages(record: Optional[Dict[str, Any]]) -> List[str]:
+    """Pages of a research record that a search returned or that were opened: safe to open again, unlike links its author wrote."""
+    return [s["url"] for s in (record or {}).get("sources") or [] if s.get("url") and s.get("from_search")]
+
+
 def quality_notes(record: Dict[str, Any]) -> List[str]:
     """Problems found by the mechanical checks, in plain words."""
     notes = []
     claims, sources = record["claims"], record["sources"]
-    invented = [s for s in sources if not s["from_search"] and s.get("status") == "unavailable"]
+    invented = [s for s in sources if not s["from_search"] and s.get("status") != "opened"]
     if not any(s["from_search"] for s in sources):
         notes.append("No source was looked up, so this may rest on the model's own memory.")
     if invented:
-        notes.append(f"{len(invented)} link(s) were never found by a search and could not be opened: "
+        notes.append(f"{len(invented)} link(s) were never returned by a search and were not checked: "
                      "treat them as possibly fabricated.")
     unknown = {e for c in claims for e in c.get("unknown_evidence") or []}
     if unknown:
@@ -466,7 +476,7 @@ async def run_research(question: str, kit: Any, researcher: str, reasoning: Dict
         "sources": collect_sources(text, packet, RESEARCHER, claims), "check": None, "pages_checked": check_pages,
         "selected": selected, "lookups": _lookup_lines(packet, RESEARCHER), "served_model": reply.get("served_model"),
     }
-    await check_claims(packet, claims, record["sources"], check_pages)
+    await check_claims(packet, claims, record["sources"], check_pages, kit.links)
     record["notes"] = quality_notes(record)
     on_event("research_report", record)
     if checker and findings:

@@ -205,6 +205,14 @@ def test_a_question_that_cannot_be_stored_gives_its_money_and_key_back(client, p
 
 # --- Rounds -------------------------------------------------------------------------------------------------
 
+def test_an_error_before_the_first_call_does_not_leave_the_conversation_busy(client, provider, monkeypatch):
+    conv, real = new_conversation(client), spending.RunTracker
+    monkeypatch.setattr(spending, "RunTracker", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    assert ask(client, conv, mode="single")[-1]["type"] == "error" and provider.requests == []
+    monkeypatch.setattr(spending, "RunTracker", real)
+    assert ask(client, conv, mode="single")[-1]["type"] == "complete"
+
+
 def test_a_round_after_a_failed_one_builds_on_the_last_synthesis_there_is(separate_chair, provider):
     client, conv = separate_chair, new_conversation(separate_chair)
     ask(client, conv, mode="extended")

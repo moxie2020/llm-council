@@ -5,6 +5,7 @@ The search engine and all web pages are simulated.
 
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -138,10 +139,12 @@ def test_quotes_are_compared_with_what_was_read_and_with_the_page_itself(monkeyp
     claims = research.parse_claims(REPORT)
     sources = research.collect_sources(REPORT, packet, "researcher", claims)
     asyncio.run(research.check_claims(packet, claims, sources))
-    # In the excerpt; only on the page; on a page that can't be opened; nothing to compare (twice)
+    # In the excerpt; only on the page; on a page nobody but the model named; nothing to compare (twice)
     assert [c["quote_found"] for c in claims] == [True, True, None, None, None]
-    assert {s["url"]: s["status"] for s in sources} == {"https://regulator.example/rules": "opened", "https://made-up.example/page": "unavailable"}
+    assert {s["url"]: s["status"] for s in sources} == {"https://regulator.example/rules": "opened", "https://made-up.example/page": "not_checked"}
     assert "possibly fabricated" in " ".join(research.quality_notes({"claims": claims, "sources": sources}))
+    asyncio.run(research.check_claims(packet, claims, sources, allowed=["https://made-up.example/page"]))  # one the owner's material links to
+    assert sources[1]["status"] == "unavailable"
     claims[1]["quote"] = "fines are high"  # only in a script, so nobody could read it on the page
     sources[0]["status"] = "excerpt"
     asyncio.run(research.check_claims(packet, claims, sources))
@@ -155,7 +158,9 @@ def test_web_pages_become_readable_text_with_their_date():
     assert page["title"] == "Fees & rules" and page["published"].startswith("2026-03-04")
     assert [line for line in page["text"].split("\n") if line.strip()][-3:] == ["One", "Two", "Three"] and "hidden" not in page["text"]
     # Unclosed and nested-looking markup is no way to make the server work for minutes
-    assert "end" in research.readable("<html>" + "<script" * 20_000 + " end")["text"] or True
+    start = time.perf_counter()
+    research.readable("<html>" + "<script" * 200_000 + " end")
+    assert time.perf_counter() - start < 5
 
 
 @pytest.mark.parametrize("url", [

@@ -18,7 +18,7 @@ from backend import backup, config, drive_source, extract, knowledge, projects, 
 from conftest import new_conversation, new_key
 from test_audit import _seed_data, backup_dir  # noqa: F401 (a fixture)
 from test_projects import make_project, project_conversation, upload
-from test_sources import drive  # noqa: F401 (a fixture)
+from test_sources import DOCX, drive  # noqa: F401 (a fixture)
 
 
 class Killed(BaseException):
@@ -157,6 +157,63 @@ def test_a_restore_that_cannot_be_undone_stops_the_app(client, backup_dir, monke
     assert _state() == before
 
 
+def test_a_restore_cut_off_while_its_last_note_is_written_is_undone(client, backup_dir, monkeypatch):  # noqa: F811
+    _seed_data(client)
+    backup.stage_restore("snapshot", name=backup.create_snapshot("manual")["name"])
+    before, real = _state(), os.replace
+
+    def replace(src, dst):
+        if str(dst).endswith("snapshot.json") and "before-restore" in str(dst):
+            (Path(dst).parent / ".tmp-left.part").write_bytes(b"{")  # what a killed process leaves
+            raise Killed()
+        return real(src, dst)
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(Killed):
+        backup.apply_pending_restore()
+    monkeypatch.setattr(os, "replace", real)
+    assert "interrupted" in backup.startup_checks()["restored"]["error"]
+    assert _state() == before and not backup.SWAP.exists()
+
+
+def test_a_backup_without_conversations_can_be_restored_or_undone(client, backup_dir, monkeypatch):  # noqa: F811
+    client.get("/api/spending")
+    settings = client.get("/api/settings")
+    assert settings.status_code == 200
+    archive = backup.build_archive()
+    _, _, cid = _seed_data(client)
+    before, real = _state(), backup.fsync_dir
+    backup.stage_restore("archive", upload=archive)
+
+    def cut_off(path):
+        if backup.SWAP.exists():
+            raise Killed()  # after every move
+        real(path)
+    monkeypatch.setattr(backup, "fsync_dir", cut_off)
+    with pytest.raises(Killed):
+        backup.apply_pending_restore()
+    monkeypatch.setattr(backup, "fsync_dir", real)
+    assert "interrupted" in backup.startup_checks()["restored"]["error"]
+    assert _state() == before and storage.get_conversation(cid)
+
+
+def test_a_backup_made_while_the_app_is_in_use_is_accepted(client, backup_dir, monkeypatch):  # noqa: F811
+    _, _, cid = _seed_data(client)
+    gone = new_conversation(client)
+    real = backup.zipfile.ZipInfo.from_file
+
+    def meanwhile(path, name, **kw):
+        if cid in name:
+            storage.update_conversation_title(cid, "changed while the backup was made")
+            if os.path.exists(storage.get_conversation_path(gone)):
+                os.unlink(storage.get_conversation_path(gone))
+        return real(path, name, **kw)
+    monkeypatch.setattr(backup.zipfile.ZipInfo, "from_file", staticmethod(meanwhile))
+    archive = backup.build_archive()
+    info = backup.verify_archive(archive)  # hashes match the very bytes inside
+    assert info["files"] >= 4
+    archive.unlink()
+
+
 # --- The search index ----------------------------------------------------------------------------------
 
 @pytest.fixture
@@ -242,6 +299,31 @@ def test_a_source_that_cannot_be_indexed_keeps_nothing_else_out_and_is_tried_aga
     knowledge._ready = False  # and the warning keeps its promise
     knowledge.ensure_ready()
     assert client.get(f"/api/projects/{pid}/search", params={"q": "heron"}).json()
+
+
+def test_what_a_crash_left_out_of_the_index_is_added_at_the_next_start_and_nothing_else(client, monkeypatch):
+    pid = make_project(client)
+    upload(client, pid, "old.txt", b"The harbour ramp opens at nine.")
+    gone = upload(client, pid, "gone.txt", b"The badger yard.").json()["document"]["id"]
+    projects.import_document(pid, "lease.txt", b"The walrus depot lease ends in March.")  # killed before it was indexed
+    projects.delete_document(pid, gone)  # killed before it was taken out
+    assert knowledge.search(pid, "badger") and not knowledge.search(pid, "walrus")
+    real, indexed = knowledge.index_document, []
+    monkeypatch.setattr(knowledge, "index_document", lambda *a: (indexed.append(a), real(*a)))
+
+    knowledge._ready = False
+    knowledge.ensure_ready()
+    assert knowledge.search(pid, "walrus") and knowledge.search(pid, "harbour") and not knowledge.search(pid, "badger")
+    assert len(indexed) == 1  # a start doesn't cost a whole rebuild
+    knowledge._ready = False
+    knowledge.ensure_ready()
+    assert len(indexed) == 1
+
+
+def test_a_chat_export_with_half_an_emoji_is_searchable(client):
+    pid = make_project(client)
+    r = upload(client, pid, "chat.json", b'{"messages": [{"role": "user", "content": "The heron depot \\ud83d"}]}').json()
+    assert "warning" not in r and knowledge.search(pid, "heron")
 
 
 def test_searching_does_not_wait_for_an_import(client, slow_index):
@@ -337,3 +419,16 @@ def test_a_synced_file_that_cannot_be_indexed_does_not_stop_the_sync(folder, mon
     monkeypatch.setattr(knowledge, "_insert_all", lambda *_: (_ for _ in ()).throw(OSError("synthetic")))
     result = folder["sync"]()
     assert result["imported"] == 1 and "can't be searched until" in result["skipped"][0]["reason"]
+
+
+def test_a_damaged_file_in_drive_does_not_stop_the_sync(folder, monkeypatch):
+    broken = bytearray(DOCX)
+    folder["file"].update(name="contract.docx")
+    folder["replies"][:] = [httpx.Response(200, content=bytes(broken[:60] + b"\xff" * 40 + broken[100:]))]
+    result = folder["sync"]()
+    assert result["imported"] == 1 and result["skipped"] == []
+    [doc] = projects.list_documents(folder["project"])
+    assert "could not be read" in doc["versions"][-1]["text"]["error"]  # kept, and listed as unread
+    folder["file"].update(version="2", md5Checksum="bb")
+    monkeypatch.setattr(projects, "import_document", lambda *a, **k: (_ for _ in ()).throw(TypeError("synthetic")))
+    assert "could not be copied" in folder["sync"]()["skipped"][0]["reason"]

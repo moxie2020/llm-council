@@ -27,6 +27,18 @@ from .durable import atomic_write_json
 
 RESEARCHER, CHECKER = "researcher", "checker"  # investigators who are not answering as members
 DOCUMENTS = "project documents"
+END = 10 ** 12  # the end of a line, however long it is
+BETWEEN = " (counting together what each investigator read)"
+
+
+def _merged(ranges: List[List[int]]) -> List[List[int]]:
+    out: List[List[int]] = []
+    for a, b in sorted(ranges):
+        if out and a <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
 
 
 def sha(text: str) -> str:
@@ -110,17 +122,19 @@ class Packet:
     def failed(self, model: str, tool: str, args: Dict[str, Any], reason: str) -> None:
         self.member(model)["failed"].append({"tool": tool, "args": args, "reason": reason[:300]})
 
-    def examined(self, model: str, source: str, name: str, start: int, end: int, total: int) -> None:
-        """Lines of a file or document a member has actually been shown."""
+    def examined(self, model: str, source: str, name: str, start: int, end: int, total: int, part: Optional[tuple] = None) -> None:
+        """
+        Lines of a file or document a member has actually been shown. `part` =
+        (line, first character, last character or None for its end) of a very
+        long line that was not shown in one piece.
+        """
         seen = self.member(model)["examined"].setdefault(source, {}).setdefault(name, {"total": total, "ranges": []})
-        ranges = sorted([*seen["ranges"], [start, end]])
-        merged = [ranges[0]]
-        for a, b in ranges[1:]:
-            if a <= merged[-1][1] + 1:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        seen["ranges"] = merged
+        if end >= start:
+            seen["ranges"] = _merged([*seen["ranges"], [start, end]])
+        if part:
+            line, a, b = part
+            parts = seen.setdefault("parts", {})
+            parts[str(line)] = _merged([*parts.get(str(line), []), [a, b or END]])
 
     # --- Sharing ----------------------------------------------------------------------------------
 
@@ -190,14 +204,18 @@ class Packet:
 
     def _read(self, source: str) -> tuple:
         """(items opened, items opened completely) of one source, by all investigators together."""
-        read: Dict[str, set] = {}
-        totals = {}
+        read: Dict[str, Dict[str, Any]] = {}
         for m in self.data["members"].values():
             for name, seen in m["examined"].get(source, {}).items():
-                totals[name] = seen["total"]
-                for a, b in seen["ranges"]:
-                    read.setdefault(name, set()).update(range(a, b + 1))
-        return len(read), sum(1 for n, lines in read.items() if len(lines) >= totals[n])
+                item = read.setdefault(name, {"total": seen["total"], "ranges": [], "parts": {}})
+                item["ranges"] += seen["ranges"]
+                for line, parts in seen.get("parts", {}).items():
+                    item["parts"].setdefault(line, []).extend(parts)
+        full = 0
+        for item in read.values():
+            whole = [[int(line)] * 2 for line, parts in item["parts"].items() if _merged(parts) == [[1, END]]]
+            full += _merged([*item["ranges"], *whole]) == [[1, item["total"]]]
+        return len(read), full
 
     def coverage(self) -> List[Dict[str, Any]]:
         """How much of each repository was actually read. Being listed or found by search is not reading."""
@@ -226,11 +244,11 @@ class Packet:
         for c in self.coverage():
             lines.append(f"{c['repository']}: could not be opened ({c['error']})" if c.get("error") else
                          f"{c['repository']} at commit {c['commit'][:12]}: {c['files_read']} of {c['files_total']} files were opened, "
-                         f"{c['files_read_fully']} of them in full. This is not a review of the whole repository."
-                         if c["files_read_fully"] < c["files_total"] else f"{c['repository']}: every file was opened in full.")
+                         f"{c['files_read_fully']} of them completely{BETWEEN}. This is not a review of the whole repository."
+                         if c["files_read_fully"] < c["files_total"] else f"{c['repository']}: every file was read completely{BETWEEN}.")
         documents, web = self.documents_coverage(), self.web_coverage()
         if documents["opened"]:
-            lines.append(f"Project documents: {documents['opened']} of {documents['available']} were opened, {documents['opened_fully']} of them in full."
+            lines.append(f"Project documents: {documents['opened']} of {documents['available']} were opened, {documents['opened_fully']} of them completely{BETWEEN}."
                          + ("" if documents["opened_fully"] >= documents["available"] else " The others were at most searched."))
         if web["searches"]:
             lines.append(f"Web: {web['searches']} search(es); {web['pages_opened']} of {web['pages']} pages found were opened, the others were only "

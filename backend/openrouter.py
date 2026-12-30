@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
+from . import safety
 from .config import OPENROUTER_API_KEY, OPENROUTER_API_URL, OPENROUTER_DATA_COLLECTION, OPENROUTER_PRICE_CEILING, WEB_SEARCH_ENGINE, base_model
 from .intelligence import timeout_for
 from .run_context import current_run, with_project_context
@@ -321,7 +322,7 @@ async def query_model(
             tracker.finish_call(call, "unknown", http_status=response.status_code, error="unreadable response")
             return None
 
-    data = data if isinstance(data, dict) else {}
+    data = safety.whole(data) if isinstance(data, dict) else {}
     usage, served = data.get("usage"), data.get("model")
     record = {"usage": usage, "http_status": response.status_code, "generation_id": data.get("id"),
               "served_model": served, "provider": data.get("provider")}

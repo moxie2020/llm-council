@@ -135,7 +135,16 @@ _jobs: set = set()  # strong references so running jobs aren't garbage-collected
 
 def _launch(run_id: str, coro) -> Dict[str, Any]:
     queue: asyncio.Queue = asyncio.Queue()
-    task = asyncio.create_task(coro(queue.put_nowait))
+
+    async def job():
+        try:
+            return await coro(queue.put_nowait)
+        finally:  # whatever went wrong and wherever, the conversation must not stay busy or its reader wait forever
+            if (spending.get_run(run_id) or {}).get("status") == "active":
+                spending.finish_run(run_id, "failed", "stopped by an error in the app")
+                queue.put_nowait({"type": "error", "message": "The run failed. Spending so far has been recorded."})
+                queue.put_nowait(None)
+    task = asyncio.create_task(job())
     _jobs.add(task)
     task.add_done_callback(_jobs.discard)
     return {"run_id": run_id, "queue": queue, "task": task}
@@ -291,8 +300,8 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
                 emit({"type": "evidence_start"})
             repositories = await pin_repositories(project) if plan["own"] else []
             packet = Packet.freeze(run_id, content, text, context, project, repositories, report, plan["history"])
-        kit = Kit(project if plan["own"] else None, packet, plan["linked"], text or "", plan["exclude"], plan["collection"],
-                  web=plan["web"]) if plan["tier"] else None
+        kit = Kit(project if plan["own"] else None, packet, plan["linked"], [*(plan.get("links") or []), *research.found_pages(report)],
+                  plan["exclude"], plan["collection"], web=plan["web"]) if plan["tier"] else None
         models = {RESEARCHER: plan["researcher"], CHECKER: plan["checker"]}
 
         def looked_up(who, tool, args):
@@ -313,7 +322,7 @@ async def _run_question(run_id: str, conversation_id: str, plan: Dict[str, Any],
             evidence = research.evidence_text(report) if report else NO_RESEARCH
             text = "\n\n".join(t for t in [text, evidence] if t)
             packet.set_common_text(text, report)
-            kit.allow_links(evidence)
+            kit.links.update(research.found_pages(report))
             keep(report=report, packet=packet.data, failed=failed)
             emit({"type": "research_complete", "data": report, "failed": report is None,
                   "failure_reasons": {} if report else _failure_reasons(run_id, tracker, [plan["researcher"]])})

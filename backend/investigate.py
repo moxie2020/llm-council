@@ -19,7 +19,7 @@ import asyncio
 import json
 import re
 import secrets
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from . import github_source, knowledge, projects, research, safety
 from .config import SEARCH_MODEL, base_model
@@ -77,13 +77,14 @@ def _i(description: str) -> Dict[str, str]:
 
 
 START, END = _i("first line, default 1"), _i(f"last line; at most {WINDOW_LINES} lines at a time")
+CHAR = _i("first character of that line, to read on inside a very long one")
 PROJECT_TOOLS = [
     _tool("search_project", "Search the project's documents, register, earlier conversations and research by words and meaning.",
           ("query",), query=_s("what to look for"),
           source=_s("optional: document, entry or conversation, to search only those")),
     _tool("list_documents", "List the project's documents with versions, dates and collections."),
     _tool("read_document", "Read lines of a document, exactly as stored.", ("document",), document=_s("file name or document ID"),
-          start_line=START, end_line=END, version=_i("optional earlier version")),
+          start_line=START, end_line=END, start_char=CHAR, version=_i("optional earlier version")),
     _tool("read_register", "Read the project's register: decisions with their history, assumptions, rejected and parked ideas, conflicts, risks.",
           kind=_s("optional: " + ", ".join(projects.ENTRY_KINDS))),
 ]
@@ -94,7 +95,7 @@ REPO_TOOLS = [
     _tool("search_repository", "Find text in a repository's files at the fixed commit.", ("repository", "query"),
           repository=REPO, query=_s("exact text to find; if nothing matches, files containing its words are returned"), folder=_s("optional folder")),
     _tool("read_repository_file", "Read lines of a file.", ("repository", "path"), repository=REPO, path=_s("path of the file"),
-          start_line=START, end_line=END, ref=_s("optional other branch, tag or commit; default the fixed commit")),
+          start_line=START, end_line=END, start_char=CHAR, ref=_s("optional other branch, tag or commit; default the fixed commit")),
     _tool("list_branches", "List the branches of a repository.", ("repository",), repository=REPO),
     _tool("repository_history", "List commits, newest first, for the repository or one path.", ("repository",), repository=REPO,
           path=_s("optional file or folder"), ref=_s("optional branch, tag or commit; default the fixed commit")),
@@ -106,8 +107,8 @@ REPO_TOOLS = [
 SEARCH_TOOL = _tool(
     "search_web", "Search the public web. Returns up to 5 pages with excerpts; open a page to read it. The words go to an outside search "
     "service, so leave out names, figures and plans that are private to the owner.", ("query",), query=_s("what to search for, in a few words"))
-PAGE_TOOL = _tool("open_web_page", "Read a web page or PDF that a search returned or that is linked in the material.", ("url",),
-                  url=_s("the link, exactly as written"), start_line=_i("first line, default 1, to read on where a long page was cut"))
+PAGE_TOOL = _tool("open_web_page", "Read a web page or PDF that a search returned or that the owner or the owner's documents link to.", ("url",),
+                  url=_s("the link, exactly as written"), start_line=_i("first line, default 1, to read on where a long page was cut"), start_char=CHAR)
 ALL_TOOLS = [*PROJECT_TOOLS, *REPO_TOOLS, SEARCH_TOOL, PAGE_TOOL]
 assert json_tokens(ALL_TOOLS) <= TOOLS_TOKENS, "resources.TOOLS_TOKENS is too small"
 
@@ -128,19 +129,15 @@ async def pin_repositories(project: Optional[Dict[str, Any]]) -> List[Dict[str, 
 class Kit:
     """The tools of one run, limited to what the owner authorised."""
 
-    def __init__(self, project: Optional[Dict[str, Any]], packet: Packet, linked: List[str], material: str,
+    def __init__(self, project: Optional[Dict[str, Any]], packet: Packet, linked: List[str], links: Iterable[str] = (),
                  exclude_conversation: Optional[str] = None, collection: Optional[str] = None, web: bool = False):
         self.project, self.packet, self.linked, self.collection, self.web = project, packet, linked, collection, web
         self.exclude = exclude_conversation
         self.repos = {r["repo"].lower(): r for r in packet.data["common"]["repositories"]}
-        self.links: set = set()            # pages anyone may open: linked in the common material
+        self.links = set(links)            # pages anyone may open: in the owner's own words or material, or found by the common research
         self.found: Dict[str, set] = {}    # pages an investigator's own searches returned
         self.pages: Dict[str, asyncio.Future] = {}  # opened pages, so all read the same copy
         self.names = {p["id"]: p["name"] for p in projects.list_projects() if p["id"] in linked}
-        self.allow_links(material)
-
-    def allow_links(self, material: Optional[str]) -> None:
-        self.links |= {research._clean_url(u) for u in research._URL_RE.findall(material or "")}
 
     @property
     def tools(self) -> List[Dict[str, Any]]:
@@ -173,7 +170,7 @@ class Kit:
         start = max(1, int(args.get("start_line") or 1))
         if total and start > total:
             raise SourceError(f"There are only {total} lines.")
-        return start, min(int(args.get("end_line") or start + WINDOW_LINES - 1), start + WINDOW_LINES - 1)
+        return start, min(int(args.get("end_line") or start + WINDOW_LINES - 1), start + WINDOW_LINES - 1), max(1, int(args.get("start_char") or 1))
 
     async def run(self, who: str, name: str, args: Dict[str, Any], keep_usd: float = 0.0) -> List[Dict[str, Any]]:
         """
@@ -203,16 +200,17 @@ class Kit:
             raise SourceError("The search returned nothing. Try other words.")
         found = []
         for c in reply["citations"]:
-            url = research._clean_url(c["url"])
+            url = safety.clean_url(c["url"])
             self.found.setdefault(who, set()).add(url)
             found.append({"reference": f"web page {url}, search excerpt", "text": f"{c['title']}\n{c['text'] or '(no excerpt; open the page to read it)'}",
                           "kind": "web", "url": url, "title": c["title"], "excerpt": True})
         return found
 
     async def _open_page(self, who: str, address: str, args: Dict[str, Any]) -> Dict[str, Any]:
-        url = research._clean_url(address)
+        url = safety.clean_url(address)
         if url not in self.links and url not in self.found.get(who, ()):  # a free choice of address could carry private text out of the app
-            raise SourceError("Only pages that your searches returned or that are linked in the material can be opened.")
+            raise SourceError("Only pages that your searches returned, or that the owner or the owner's documents link to, can be opened. "
+                              "Search for this page instead.")
         if url not in self.pages:
             self.pages[url] = asyncio.ensure_future(research.open_page(url))
         try:
@@ -222,9 +220,9 @@ class Kit:
         if page["status"] >= 400 or not page["text"]:
             raise SourceError(f"The page could not be opened (HTTP {page['status']})." if page["status"] >= 400 else "The page has no readable text.")
         lines = page["text"].split("\n")
-        start, _ = self._window(args, len(lines))
-        return {"reference": f"web page {url}, lines {start}–{len(lines)} of {len(lines)}", "text": "\n".join(lines[start - 1:]) + "\n", "kind": "web",
-                "lines": (start, len(lines)), "url": url, "title": page["title"], "published": page["published"]}
+        start, _, char = self._window(args, len(lines))
+        return {"reference": f"web page {url}, lines {start}–{len(lines)} of {len(lines)}", "text": _from(lines[start - 1:], char), "kind": "web",
+                "lines": (start, len(lines)), "char": char, "url": url, "title": page["title"], "published": page["published"]}
 
     # --- Project (runs in a thread) ----------------------------------------------------------
 
@@ -256,13 +254,14 @@ class Kit:
             v = next((v for v in d["versions"] if v["version"] == int(args.get("version") or d["versions"][-1]["version"])), None)
             if v is None:
                 raise SourceError("There is no such version.")
-            start, end = self._window(args, v.get("lines"))
-            part = projects.read_lines(self.project["id"], d["id"], v["version"], start, end - start + 1)
+            start, end, char = self._window(args, v.get("lines"))
+            part = projects.read_lines(self.project["id"], d["id"], v["version"], start, end - start + 1, start_char=char)
             if not part or not part["text"]:
-                raise SourceError((v.get("text") or {}).get("error") or "The document has no readable text.")
+                raise SourceError((v.get("text") or {}).get("error") or ("That line ends before this character." if char > 1 else
+                                                                         "The document has no readable text."))
             total = max(v.get("lines") or 0, part["end_line"])
             return {"reference": f"{d['filename']} v{v['version']}, lines {part['start_line']}–{part['end_line']} of {total}", "text": part["text"],
-                    "kind": "document", "lines": (part["start_line"], total), "examined": (DOCUMENTS, f"{d['filename']} v{v['version']}")}
+                    "kind": "document", "lines": (part["start_line"], total), "char": char, "examined": (DOCUMENTS, f"{d['filename']} v{v['version']}")}
         entries = [e for e in projects.list_entries(self.project["id"]) if not args.get("kind") or e["kind"] == args["kind"]]
         if not entries:
             raise SourceError("The register has no such entries.")
@@ -302,10 +301,10 @@ class Kit:
             else:
                 text = await asyncio.to_thread(github_source.read, await github_source.snapshot(r["repo"], r["commit"]), path)
             lines = text.removesuffix("\n").split("\n")
-            start, end = self._window(args, len(lines))
+            start, end, char = self._window(args, len(lines))
             end = min(end, len(lines))
-            return {"reference": f"{at} {path}, lines {start}–{end} of {len(lines)}", "text": "\n".join(lines[start - 1:end]) + "\n",
-                    "kind": "code", "lines": (start, len(lines)), **({} if other else {"examined": (r["repo"], path)})}
+            return {"reference": f"{at} {path}, lines {start}–{end} of {len(lines)}", "text": _from(lines[start - 1:end], char),
+                    "kind": "code", "lines": (start, len(lines)), "char": char, **({} if other else {"examined": (r["repo"], path)})}
         if name == "list_branches":
             found = await github_source.branches(r["repo"])
             return {"reference": f"{r['repo']} branches", "text": "\n".join(found["names"]) + ("\n(there are more)" if found["more"] else ""), "kind": "listing"}
@@ -326,6 +325,13 @@ class Kit:
             return {"reference": f"{r['repo']} pull request #{p['number']} at {p['head'][:12]}", "kind": "history",
                     "text": f"{p['title']} [{p['state']}]\n{p['description']}\n\n{_changes(p['files'])}{note}"}
         raise SourceError("There is no such tool.")
+
+
+def _from(lines: List[str], char: int) -> str:
+    """These lines, starting at a character of the first one."""
+    if char > 1 and char > len(lines[0]):
+        raise SourceError("That line ends before this character.")
+    return "\n".join([lines[0][char - 1:], *lines[1:]]) + "\n"
 
 
 def _listing(files: List[Dict[str, Any]], folder: str) -> str:
@@ -392,7 +398,7 @@ class _Lookups:
         try:
             if n >= MAX_CALLS_PER_STEP:
                 raise SourceError(f"At most {MAX_CALLS_PER_STEP} lookups at once. Ask for this one again.")
-            args = json.loads(call["function"].get("arguments") or "{}")
+            args = safety.whole(json.loads(call["function"].get("arguments") or "{}"))
             if not isinstance(args, dict) or name not in self.names:
                 raise SourceError("There is no such tool, or its arguments are not valid.")
             key = (name, json.dumps(args, sort_keys=True))
@@ -418,7 +424,8 @@ class _Lookups:
         results = await asyncio.gather(*(self._one(n, call, keep_usd) for n, call in enumerate(calls)))
         items = [f for r in results for f in r.get("found", [])]
         for f in items:
-            f["text"] = safety.redact(f["text"]).replace("<<<", "‹‹‹")
+            most = STEP_TOKENS * 8  # characters; far more than one step delivers
+            f["text"], f["cut"] = safety.redact(f["text"][:most]).replace("<<<", "‹‹‹"), len(f["text"]) > most
         for f, share in zip(items, _shares([estimate_tokens(f["text"]) for f in items], min(STEP_TOKENS, self.evidence_left))):
             f["share"] = share
         messages = []
@@ -434,15 +441,23 @@ class _Lookups:
     def _deliver(self, name: str, args: Dict[str, Any], f: Dict[str, Any]) -> str:
         """What the model gets to see of one piece of evidence; exactly that is recorded."""
         text, cut = _fit(f["text"], f["share"])
+        cut = cut or f["cut"]
         self.evidence_left -= estimate_tokens(text)
         more = "\nCut for length: ask more narrowly to see the rest."
         if f.get("lines"):
-            start, total = f["lines"]
+            (start, total), first = f["lines"], f.get("char", 1)
             end = start + text.removesuffix("\n").count("\n")
-            f["reference"] = re.sub(r"lines \d+–\d+", f"lines {start}–{end}", f["reference"])
-            more = f"\nCut for length: read on from line {end + 1}."
+            where, more, part = f"lines {start}–{end}", f"\nCut for length: read on from line {end + 1}.", None
+            if cut and end == start and "\n" not in text:  # stopped inside one very long line
+                # What was withheld may have been shorter than the note in its place: rather repeat a little than skip any
+                last = first + len(text) - 1 - text.count(safety.WITHHELD) * len(safety.WITHHELD)
+                where, part = f"line {start}, characters {first:,}–{last:,},", (start, first, last)
+                more = f"\nCut inside a very long line: read on with start_line {start} and start_char {last + 1}."
+            elif first > 1:
+                where, part = f"lines {start} (from character {first:,})–{end}", (start, first, None)
+            f["reference"] = re.sub(r"lines \d+–\d+", where, f["reference"])
             if f.get("examined"):
-                self.kit.packet.examined(self.who, *f["examined"], start, end, total)
+                self.kit.packet.examined(self.who, *f["examined"], start + 1 if part else start, end, total, part)
         label = self.kit.packet.add(self.who, name, args, f["reference"], text, f["kind"],
                                     **{k: f.get(k) for k in ("url", "title", "published", "excerpt")})
         return f"<<<[{label}] {f['reference']} ({self.nonce})\n{text}\n>>>END {label} ({self.nonce}){more if cut else ''}"

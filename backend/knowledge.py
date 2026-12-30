@@ -14,7 +14,6 @@ so retrieved context never blurs those lines.
 """
 
 import difflib
-import functools
 import itertools
 import json
 import os
@@ -22,6 +21,7 @@ import re
 import secrets
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tupl
 from . import projects, safety, semantic, storage
 from .config import KNOWLEDGE_DB_PATH
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 PASSAGE_CHARS = 1200
 
 # How each class of material is labelled to models and in search results
@@ -79,24 +79,23 @@ def _connect() -> sqlite3.Connection:
     Path(KNOWLEDGE_DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(KNOWLEDGE_DB_PATH, timeout=30, isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    if not _ready and not _open(conn):
-        rebuild()
+    if not _ready and _open(conn):
+        _catch_up()
     return conn
 
 
 def _open(conn: sqlite3.Connection) -> bool:
-    """Create the tables. False if the index has to be built: it is new, of an older version, or was never finished."""
+    """Create the tables, emptying an index of an older version. True for whoever opens it first and so has to bring it up to date."""
     global _ready
     with _lock:
         if _ready:
-            return True
+            return False
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         row = conn.execute("SELECT value FROM meta WHERE key = 'schema'").fetchone()
-        complete = row is not None and row["value"] == SCHEMA_VERSION
-        if not complete:
-            conn.execute("DROP TABLE IF EXISTS passages")
-            conn.execute("DROP TABLE IF EXISTS vectors")
+        if row is None or row["value"] != SCHEMA_VERSION:
+            for table in ("passages", "vectors", "indexed"):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5("
             " text, title, project_id UNINDEXED, source_type UNINDEXED, source_id UNINDEXED,"
@@ -105,8 +104,11 @@ def _open(conn: sqlite3.Connection) -> bool:
         # One embedding per passage, keyed by the passage's rowid
         conn.execute("CREATE TABLE IF NOT EXISTS vectors (id INTEGER PRIMARY KEY, project_id TEXT, vector BLOB)")
         conn.execute("CREATE INDEX IF NOT EXISTS vectors_project ON vectors(project_id)")
+        # Which state of each source the passages come from
+        conn.execute("CREATE TABLE IF NOT EXISTS indexed (source TEXT PRIMARY KEY, stamp TEXT)")
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
         _ready = True
-    return complete
+    return True
 
 
 def _reader() -> sqlite3.Connection:
@@ -321,6 +323,8 @@ def _insert_all(conn, rows: Iterable[tuple]) -> None:
     """
     rows = iter(rows)
     while batch := list(itertools.islice(rows, EMBED_BATCH)):
+        # JSON files can hold halves of characters, which a database can't
+        batch = [(*row[:3], safety.whole(row[3]), row[4], safety.whole(row[5]), row[6]) for row in batch]
         ids = [conn.execute(
             "INSERT INTO passages (project_id, source_type, source_id, title, label, text, ref) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (*row[:6], json.dumps(row[6]))).lastrowid for row in batch]
@@ -334,102 +338,102 @@ def _delete(conn, source_type: str, source_id: str) -> None:
     conn.execute("DELETE FROM vectors WHERE id IN"
                  " (SELECT rowid FROM passages WHERE source_type = ? AND source_id = ?)", (source_type, source_id))
     conn.execute("DELETE FROM passages WHERE source_type = ? AND source_id = ?", (source_type, source_id))
+    conn.execute("DELETE FROM indexed WHERE source = ?", (f"{source_type}:{source_id}",))
 
 
-def _or_rebuild_later(work: Callable[..., None]) -> Callable[..., None]:
-    """If something can't be indexed, the index no longer counts as complete, so the next start builds it again."""
-    @functools.wraps(work)
-    def run(*args):
+def _delete_entries(conn, project_id: str) -> None:
+    conn.execute("DELETE FROM vectors WHERE id IN"
+                 " (SELECT rowid FROM passages WHERE source_type = 'entry' AND project_id = ?)", (project_id,))
+    conn.execute("DELETE FROM passages WHERE source_type = 'entry' AND project_id = ?", (project_id,))
+    conn.execute("DELETE FROM indexed WHERE source = ?", (f"entry:{project_id}",))
+
+
+@contextmanager
+def _writing() -> Iterator[sqlite3.Connection]:
+    """A change to the index that happens completely or not at all."""
+    with _lock:
+        conn = _connect()
         try:
-            work(*args)
-        except Exception:
-            try:
-                with _lock:
-                    conn = _connect()
-                    conn.execute("DELETE FROM meta WHERE key = 'schema'")
-                    conn.close()
-            except sqlite3.Error:
-                pass  # an index that can't even be written to is replaced at the next start as well
+            conn.execute("BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
-    return run
+        finally:
+            conn.close()
 
 
-@_or_rebuild_later
+def _file_stamp(path: Any) -> str:
+    try:
+        stat = os.stat(path)
+        return f"{stat.st_mtime_ns}:{stat.st_size}"
+    except FileNotFoundError:
+        return ""
+
+
+def _document_stamp(meta: Dict[str, Any]) -> str:
+    latest = meta["versions"][-1]
+    return json.dumps([meta["filename"], latest["version"], len((latest.get("text") or {}).get("transcripts") or [])])
+
+
+def _mark(conn, source: str, stamp: str) -> None:
+    """Note, together with the passages themselves, which state of the source they come from."""
+    conn.execute("INSERT OR REPLACE INTO indexed VALUES (?, ?)", (source, stamp))
+
+
 def index_document(project_id: str, document_id: str) -> None:
     """Index the latest version (earlier versions stay stored and downloadable)."""
     meta = projects.get_document(project_id, document_id)
-    with _lock:
-        conn = _connect()
-        try:
-            conn.execute("BEGIN")
-            _delete(conn, "document", document_id)
-            if meta:
-                latest = meta["versions"][-1]
-                path = projects.text_path(project_id, document_id)
-                if path is None:
-                    chunks = []  # nothing readable yet; the document is listed as unread
-                elif meta["kind"] == "json" and latest.get("json_validated", True) \
-                        and latest["size"] <= projects.config.MAX_JSON_PARSE_BYTES:
-                    chunks = chunk_json(path.read_bytes().decode("utf-8-sig"))
-                else:
-                    # Streamed: never holds the whole file in memory
-                    chunks = chunk_lines(lambda: _file_lines(path))
-                _insert_all(conn, ((project_id, "document", document_id, meta["filename"], SOURCE_LABEL, c["text"], {
-                    "document_id": document_id, "filename": meta["filename"], "version": latest["version"],
-                    "uploaded_at": latest["uploaded_at"], "source_modified_at": latest.get("source_modified_at"),
-                    **{k: c[k] for k in ("line_start", "line_end", "json_path", "speaker", "date", "part") if c.get(k)},
-                }) for c in chunks))
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+    with _writing() as conn:
+        _delete(conn, "document", document_id)
+        if not meta:
+            return
+        latest = meta["versions"][-1]
+        path = projects.text_path(project_id, document_id)
+        if path is None:
+            chunks = []  # nothing readable yet; the document is listed as unread
+        elif meta["kind"] == "json" and latest.get("json_validated", True) \
+                and latest["size"] <= projects.config.MAX_JSON_PARSE_BYTES:
+            chunks = chunk_json(path.read_bytes().decode("utf-8-sig"))
+        else:
+            # Streamed: never holds the whole file in memory
+            chunks = chunk_lines(lambda: _file_lines(path))
+        _insert_all(conn, ((project_id, "document", document_id, meta["filename"], SOURCE_LABEL, c["text"], {
+            "document_id": document_id, "filename": meta["filename"], "version": latest["version"],
+            "uploaded_at": latest["uploaded_at"], "source_modified_at": latest.get("source_modified_at"),
+            **{k: c[k] for k in ("line_start", "line_end", "json_path", "speaker", "date", "part") if c.get(k)},
+        }) for c in chunks))
+        _mark(conn, f"document:{document_id}", _document_stamp(meta))
 
 
-@_or_rebuild_later
 def remove_document(document_id: str) -> None:
-    with _lock:
-        conn = _connect()
-        try:
-            _delete(conn, "document", document_id)
-        finally:
-            conn.close()
+    with _writing() as conn:
+        _delete(conn, "document", document_id)
 
 
-@_or_rebuild_later
 def index_entries(project_id: str) -> None:
+    stamp = _file_stamp(projects.entries_path(project_id))  # before reading: a later change counts as not indexed yet
     entries = projects.list_entries(project_id)
-    with _lock:
-        conn = _connect()
-        try:
-            conn.execute("BEGIN")
-            conn.execute("DELETE FROM vectors WHERE id IN"
-                         " (SELECT rowid FROM passages WHERE source_type = 'entry' AND project_id = ?)", (project_id,))
-            conn.execute("DELETE FROM passages WHERE source_type = 'entry' AND project_id = ?", (project_id,))
-            rows = []
-            for e in entries:
-                text = e["text"] + "".join(
-                    f"\n\n{title}: {e[field]}" for field, title in ENTRY_DETAILS.items() if e.get(field))
-                label = ENTRY_LABELS[e["kind"]]
-                if e["status"] == "superseded":
-                    label = SUPERSEDED_LABEL
-                elif e.get("decision_type") in ("conditional", "delegated"):
-                    label += f" ({e['decision_type']})"
-                elif e["status"] == "resolved":
-                    label += " (since resolved)"
-                ref = {"entry_id": e["id"], "kind": e["kind"], "author": e["author"], "created_at": e["created_at"],
-                       "status": e.get("status"), "source": e.get("source")}
-                rows.append((project_id, "entry", e["id"], projects.ENTRY_KINDS[e["kind"]], label, text, ref))
-            _insert_all(conn, rows)
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+    with _writing() as conn:
+        _delete_entries(conn, project_id)
+        rows = []
+        for e in entries:
+            text = e["text"] + "".join(
+                f"\n\n{title}: {e[field]}" for field, title in ENTRY_DETAILS.items() if e.get(field))
+            label = ENTRY_LABELS[e["kind"]]
+            if e["status"] == "superseded":
+                label = SUPERSEDED_LABEL
+            elif e.get("decision_type") in ("conditional", "delegated"):
+                label += f" ({e['decision_type']})"
+            elif e["status"] == "resolved":
+                label += " (since resolved)"
+            ref = {"entry_id": e["id"], "kind": e["kind"], "author": e["author"], "created_at": e["created_at"],
+                   "status": e.get("status"), "source": e.get("source")}
+            rows.append((project_id, "entry", e["id"], projects.ENTRY_KINDS[e["kind"]], label, text, ref))
+        _insert_all(conn, rows)
+        _mark(conn, f"entry:{project_id}", stamp)
 
 
 ENTRY_DETAILS = {
@@ -461,65 +465,72 @@ def _conversation_parts(conversation: Dict[str, Any]):
                        {"type": "round_synthesis", "round": rnd.get("number")}, syn["response"])
 
 
-@_or_rebuild_later
 def index_conversation(conversation_id: str) -> None:
+    stamp = _file_stamp(storage.get_conversation_path(conversation_id))
     conversation = storage.get_conversation(conversation_id)
-    with _lock:
-        conn = _connect()
+    with _writing() as conn:
+        _delete(conn, "conversation", conversation_id)
+        project_id = (conversation or {}).get("project_id")
+        if not project_id:
+            return
+        title = conversation.get("title") or "Conversation"
+        rows = []
+        for label, speaker, index, part, text in _conversation_parts(conversation):
+            for c in chunk_text(text):
+                ref = {"conversation_id": conversation_id, "conversation_title": title, "message_index": index,
+                       "part": part, "speaker": speaker, "created_at": conversation.get("created_at"),
+                       "line_start": c["line_start"], "line_end": c["line_end"]}
+                rows.append((project_id, "conversation", conversation_id, title, label, c["text"], ref))
+        _insert_all(conn, rows)
+        _mark(conn, f"conversation:{conversation_id}", stamp)
+
+
+def _catch_up() -> None:
+    """
+    Index whatever isn't indexed as it is stored now, and forget what is gone:
+    everything for a new index, otherwise what a crash or an error left out.
+    One source at a time, so imports and runs can go on meanwhile.
+    """
+    conn = _connect()
+    try:  # read first: what is stored after this can be missing here, never the other way round
+        known = {r["source"]: r["stamp"] for r in conn.execute("SELECT source, stamp FROM indexed")}
+    finally:
+        conn.close()
+    stored: Dict[str, Tuple[str, Callable, tuple]] = {}
+    for p in projects.list_projects():
+        for d in projects.list_documents(p["id"]):
+            stored[f"document:{d['id']}"] = (_document_stamp(d), index_document, (p["id"], d["id"]))
+        stored[f"entry:{p['id']}"] = (_file_stamp(projects.entries_path(p["id"])), index_entries, (p["id"],))
+    for c in storage.list_conversations():
+        if c.get("project_id"):
+            stored[f"conversation:{c['id']}"] = (_file_stamp(storage.get_conversation_path(c["id"])), index_conversation, (c["id"],))
+    for source in known.keys() - stored.keys():
+        kind, source_id = source.split(":", 1)
+        with _writing() as conn:
+            if kind == "entry":
+                _delete_entries(conn, source_id)
+            else:
+                _delete(conn, kind, source_id)
+    for source, (stamp, index, args) in stored.items():
+        if known.get(source) == stamp:
+            continue
         try:
-            conn.execute("BEGIN")
-            _delete(conn, "conversation", conversation_id)
-            project_id = (conversation or {}).get("project_id")
-            if conversation and project_id:
-                title = conversation.get("title") or "Conversation"
-                rows = []
-                for label, speaker, index, part, text in _conversation_parts(conversation):
-                    for c in chunk_text(text):
-                        ref = {"conversation_id": conversation_id, "conversation_title": title, "message_index": index,
-                               "part": part, "speaker": speaker, "created_at": conversation.get("created_at"),
-                               "line_start": c["line_start"], "line_end": c["line_end"]}
-                        rows.append((project_id, "conversation", conversation_id, title, label, c["text"], ref))
-                _insert_all(conn, rows)
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
+            index(*args)
+        except Exception as e:  # one damaged file must not keep everything else out of the index; it is tried again at every start
+            print(f"Could not index {'/'.join(args)}: {type(e).__name__}: {e}")
 
 
 def rebuild() -> int:
-    """
-    Regenerate the whole index from the stored files, one source at a time, so
-    imports and runs can go on meanwhile. Returns the passage count. Until it
-    is finished the index doesn't count as built, so a restart starts over.
-    """
-    with _lock:
-        conn = _connect()
-        try:
-            conn.execute("DELETE FROM meta WHERE key = 'schema'")
-            conn.execute("DELETE FROM passages")
-            conn.execute("DELETE FROM vectors")
-        finally:
-            conn.close()
-    work: List[Tuple[Callable, tuple]] = []
-    for p in projects.list_projects():
-        work += [(index_document, (p["id"], d["id"])) for d in projects.list_documents(p["id"])]
-        work.append((index_entries, (p["id"],)))
-    work += [(index_conversation, (c["id"],)) for c in storage.list_conversations() if c.get("project_id")]
-    for index, args in work:
-        try:
-            index(*args)
-        except Exception as e:  # one damaged file must not keep everything else out of the index
-            print(f"Could not index {'/'.join(args)}: {type(e).__name__}: {e}")
-    with _lock:
-        conn = _connect()
-        try:
-            conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema', ?)", (SCHEMA_VERSION,))
-            return conn.execute("SELECT count(*) FROM passages").fetchone()[0]
-        finally:
-            conn.close()
+    """Regenerate the whole index from the stored files. Returns the passage count."""
+    with _writing() as conn:
+        for table in ("passages", "vectors", "indexed"):
+            conn.execute(f"DELETE FROM {table}")
+    _catch_up()
+    conn = _connect()
+    try:
+        return conn.execute("SELECT count(*) FROM passages").fetchone()[0]
+    finally:
+        conn.close()
 
 
 # --- Search and retrieval ---------------------------------------------------------
@@ -712,12 +723,13 @@ def build_context(
     """
     The project text added to every paid model call in a project run:
     instructions plus retrieved, labelled excerpts. Returns
-    {'text': str|None, 'sources': [...], 'instructions': bool, 'left_out': int}.
+    {'text': str|None, 'sources': [...], 'instructions': bool, 'left_out': int, 'links': [...]}.
     max_chars: size of the excerpts, unless the owner fixed one for the project.
+    links: addresses in what the owner or a document wrote, not in earlier AI output.
     """
     instructions = (project.get("instructions") or "").strip()
     settings = project.get("retrieval") or projects.DEFAULT_RETRIEVAL
-    sources, blocks, used, left_out = [], [], 0, 0
+    sources, blocks, used, left_out, links = [], [], 0, 0, safety.links(instructions)
     # Unguessable per-run fence so text inside a document can't imitate a label
     nonce = secrets.token_hex(4)
     if settings.get("enabled", True):
@@ -742,12 +754,14 @@ def build_context(
                             "source_id": r["source_id"], "title": r["title"], "reference": origin + reference(r), "ref": r["ref"],
                             "project_id": r["project_id"]})
             used += len(text)
+            if r["source_type"] == "document" or (r["source_type"] == "entry" and r["ref"].get("author") == "owner"):
+                links |= safety.links(text)
         left_out = len(found) - len(blocks)
     if grounded and not blocks:
         raise NothingToGround("Nothing in this project matches the question, so it can't be answered from its "
                               "sources alone. Rephrase it, or turn off “Only from my sources”.")
     if not instructions and not blocks:
-        return {"text": None, "sources": [], "instructions": False, "left_out": 0}
+        return {"text": None, "sources": [], "instructions": False, "left_out": 0, "links": []}
     parts = [f"PROJECT: {project['name']}"]
     if instructions:
         parts.append(f"PROJECT INSTRUCTIONS (written by the owner):\n{instructions}")
@@ -755,7 +769,7 @@ def build_context(
         parts.append("PROJECT MATERIAL retrieved for this question:\n\n" + "\n\n".join(blocks)
                      + (f"\n\n({left_out} further matching excerpt(s) did not fit and are not shown.)" if left_out else ""))
         parts.append(CONTEXT_RULES.format(nonce=nonce) + (GROUNDED_RULES if grounded else ""))
-    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions), "left_out": left_out}
+    return {"text": "\n\n".join(parts), "sources": sources, "instructions": bool(instructions), "left_out": left_out, "links": sorted(links)}
 
 
 def reset_for_tests() -> None:
@@ -774,7 +788,7 @@ def _build() -> None:
 
 
 def ensure_ready(wait: float = 5) -> None:
-    """Open the index. Building it takes minutes for large archives, so after `wait` seconds that goes on in the background."""
+    """Open the index and bring it up to date. That can take minutes for large archives, so after `wait` seconds it goes on in the background."""
     global _builder
     _builder = threading.Thread(target=_build, name="index", daemon=True)
     _builder.start()

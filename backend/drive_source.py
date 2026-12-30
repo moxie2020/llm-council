@@ -263,6 +263,9 @@ async def _sync(project_id: str, items: List[Dict[str, Any]], progress: Dict[str
             raise SourceError("The disk is nearly full, so the sync stopped.")
         except (SourceError, projects.ProjectError, httpx.HTTPError) as e:
             progress["skipped"].append({"name": where, "reason": str(e) or type(e).__name__})
+        except Exception as e:  # whatever is wrong with one file, the others are still copied
+            print(f"Could not copy a file from Google Drive: {type(e).__name__}: {e}")
+            progress["skipped"].append({"name": where, "reason": f"it could not be copied ({type(e).__name__})"})
 
 
 def status(project_id: str) -> Optional[Dict[str, Any]]:

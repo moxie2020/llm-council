@@ -262,6 +262,19 @@ def startup_checks() -> Dict[str, Any]:
 
 # --- Archives (download / restore) -------------------------------------------------
 
+def _add(z: zipfile.ZipFile, source: Path, name: str) -> str:
+    """Put a file into the archive. The hash is of the very bytes that went in: the file may be replaced while the backup is made."""
+    digest = hashlib.sha256()
+    with open(source, "rb") as src:
+        entry = zipfile.ZipInfo.from_file(source, name, strict_timestamps=False)
+        entry.compress_type = zipfile.ZIP_DEFLATED
+        with z.open(entry, "w", force_zip64=True) as dst:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+                dst.write(chunk)
+    return digest.hexdigest()
+
+
 def build_archive(dest_dir: Optional[Path] = None) -> Path:
     """
     Write a complete zip of all stored data (except the derived search index)
@@ -286,8 +299,7 @@ def build_archive(dest_dir: Optional[Path] = None) -> Path:
                     tmp_db = Path(zip_path + ".spending.db")
                     try:
                         _copy_sqlite(src, tmp_db)
-                        z.write(tmp_db, key)
-                        manifest["files"][key] = _sha256(tmp_db)
+                        manifest["files"][key] = _add(z, tmp_db, key)
                     finally:
                         tmp_db.unlink(missing_ok=True)
                 elif src.is_dir():
@@ -296,11 +308,12 @@ def build_archive(dest_dir: Optional[Path] = None) -> Path:
                         if not p.is_file() or any(part.startswith(".") for part in rel.parts):
                             continue
                         arc = f"{key}/{rel.as_posix()}"
-                        z.write(p, arc)
-                        manifest["files"][arc] = _sha256(p)
+                        try:
+                            manifest["files"][arc] = _add(z, p, arc)
+                        except FileNotFoundError:  # deleted since the folder was listed
+                            continue
                 else:
-                    z.write(src, key)
-                    manifest["files"][key] = _sha256(src)
+                    manifest["files"][key] = _add(z, src, key)
             z.writestr("manifest.json", json.dumps(manifest, indent=2))
         return Path(zip_path)
     except BaseException:
@@ -369,8 +382,12 @@ def _undo_moves() -> bool:
             if os.path.exists(dst) and not os.path.exists(src):
                 os.replace(dst, src)
         for folder in {Path(dst).parent for _, dst in moves if Path(dst).parent.parent == BACKUP_DIR}:
-            (folder / "snapshot.json").unlink(missing_ok=True)
-            folder.rmdir()  # empty again
+            for note in [folder / "snapshot.json", *folder.glob(".tmp-*")]:
+                note.unlink(missing_ok=True)
+            try:
+                folder.rmdir()
+            except OSError:  # something else is in it; without its description it isn't offered as a snapshot
+                pass
         SWAP.unlink()
     except (OSError, ValueError) as e:
         raise MixedData(f"A restore was interrupted and could not be undone ({e}). Old and new data are both on the disk, "
@@ -403,7 +420,6 @@ def _swap_in(source_root: Path, label: str) -> Dict[str, Any]:
         for src, dst in moves:
             dst.parent.mkdir(parents=True, exist_ok=True)
             os.replace(src, dst)
-        t["conversations"].mkdir(parents=True, exist_ok=True)
         atomic_write_json(str(aside / "snapshot.json"), {
             "name": aside.name, "reason": f"before-restore ({label})", "created_at": _now(),
             "app_version": APP_VERSION, "data_format": DATA_FORMAT,
@@ -413,6 +429,7 @@ def _swap_in(source_root: Path, label: str) -> Dict[str, Any]:
     except OSError:
         _undo_moves()
         raise
+    t["conversations"].mkdir(parents=True, exist_ok=True)  # not earlier: it would stand in the way of the old one
     fsync_dir(str(DATA_ROOT))
     return {"previous_data": aside.name}
 

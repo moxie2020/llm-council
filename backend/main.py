@@ -1,6 +1,8 @@
 """FastAPI backend for LLM Council."""
 
 from fastapi import FastAPI, HTTPException, Request, Form, UploadFile, File, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, RedirectResponse, JSONResponse, FileResponse, Response
 from urllib.parse import quote
@@ -23,7 +25,8 @@ from starlette.concurrency import run_in_threadpool
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import storage, auth, settings_store, models_catalog, spending, projects, knowledge, export, config, backup, runs, \
-    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, resources, sources_api
+    agents, checkpoints, chief_of_staff, intelligence, mcp_server, oauth, research, resources, safety, sources_api
+from .body_limit import BodyLimit
 from .config import CORS_ORIGINS, FRONTEND_DIST, MAX_COUNCIL_SIZE
 from .planning import MODEL_ID_RE, Approach, Depth, Effort, EstimateRequest, Profile, Resources, RoundRequest, RunRoundRequest, SendMessageRequest
 
@@ -57,8 +60,10 @@ PUBLIC_PATHS = {"/login", "/api/health", "/favicon.ico", "/vite.svg",
 
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-UPLOAD_PATH_RE = re.compile(r"^/api/projects/[^/]+/documents/?$")
-UPLOAD_OVERHEAD_BYTES = 64 * 1024  # multipart framing and the form's other fields
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, e: RequestValidationError):
+    # The usual answer repeats the input, which can hold half of a character that can't be sent back
+    return JSONResponse({"detail": safety.whole(jsonable_encoder(e.errors()))}, status_code=422)
 
 
 @app.exception_handler(knowledge.IndexBuilding)
@@ -94,6 +99,9 @@ CONTENT_POLICY = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'u
                   "frame-ancestors 'none'")
 
 
+app.add_middleware(BodyLimit)  # inside the login check, which reads no bodies
+
+
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     """Gate every route behind the owner's password, except login and health."""
@@ -108,12 +116,6 @@ async def require_login(request: Request, call_next):
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
             back = f"?next={quote(path + '?' + request.url.query, safe='')}" if path == CONSENT_PATH else ""
             return RedirectResponse(f"/login{back}", status_code=303)
-    if request.method == "POST" and UPLOAD_PATH_RE.match(path):
-        # Refuse an oversized upload before its body is read or spooled
-        length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > config.MAX_DOCUMENT_BYTES + UPLOAD_OVERHEAD_BYTES:
-            return JSONResponse({"detail": f"The file is larger than the "
-                                 f"{config.MAX_DOCUMENT_BYTES // (1024 * 1024):,} MB import limit."}, status_code=413)
     response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
