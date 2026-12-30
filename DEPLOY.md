@@ -17,12 +17,14 @@ Everything below can be done in a mobile browser. No terminal or code editing is
 
 ### First checks with real models
 
-Nothing in development called a real model. Before relying on the app, spend a few cents confirming these:
+Nothing in development called a real model or a real connection. Before relying on the app, spend a dollar or two confirming these, in this order. Leave the limits as they are.
 
-1. **GPT-6.3 Astra access.** Reports conflict on whether it needs organisation approval. Ask one Single question with Astra. If it is refused, pick another chairman in Settings; the app never swaps it for you.
-2. **Reasoning levels.** Open **Settings → Council members** and check that the levels match the live catalog.
-3. **Web search.** Run one **Web research** question at Economy. If it returns no sources, OpenRouter's search tool may not work with the API this app uses; the report will say that no sources were found.
-4. **Prices.** Compare the cost shown for those answers with OpenRouter's activity page.
+1. **One small answer.** Ask one **Single** question with Gemini Neon at **Economy**. It should cost a few cents.
+2. **Costs.** Open **Spending → Compare with OpenRouter**. The app's total and OpenRouter's should be close.
+3. **GPT-6.3 Astra access.** Reports conflict on whether it needs organisation approval. Ask one Single question with Astra. If it is refused, pick another chairman in Settings; the app never swaps it for you.
+4. **Reasoning levels.** Open **Settings → Council members** and check that the levels match the live catalog.
+5. **Web search.** Run one **Web research** question at Economy. If it reports no sources, OpenRouter's search tool may not work the way this app expects.
+6. **One full council** at Balanced. Look at **Evidence examined** and at how many ballots were counted.
 
 After the first sign-in, open **Settings → Backups** and tap **Download full backup**. Keep that file somewhere other than Render (for example Google Drive or the phone's storage).
 
@@ -67,48 +69,68 @@ Just ask. In **Automatic** mode the app reads the question, picks the smallest p
 
 A title call is added for the first question in a conversation.
 
-**Looking through your sources.** In a project with documents or connected repositories, members can investigate before answering, each on its own. **Options → Look through this project's sources** sets the depth, or Automatic decides from the question. Under the answer, **Evidence examined** shows what each member opened, what failed and what was not established, and **Download everything** saves the exact material with its hashes. It says so when only part of a repository was read.
+**Four separate choices.** The *mode* decides which steps run. The *intelligence level* decides how hard the models think. The *research approach* decides who looks things up. The *budget* decides how much money may be used. Changing one doesn't change the others, and each can be left on Automatic.
 
 **How votes are counted.** Each evaluator sees the answers in its own random order under its own labels, never its own answer. Two seats of one model share one vote. Ballots that don't follow the rules are not counted, and too few independent voters is reported instead of a winner. Votes show what models preferred, not what is true.
 
 **Independent challenge.** For high-stakes questions, another model looks for what is wrong with the chairman's conclusion. Its answer is shown unedited.
 
+**Worth investigating further.** When more work would probably change the answer, the chairman may say what to look into and why. Nothing runs by itself: the button puts it in the question box, with its own estimate. It counts towards the same assignment.
+
 **Interrupted runs.** If the server restarts mid-run, the conversation offers **Finish it…** with the price of the missing steps only. Nothing resumes, or spends, by itself.
 
 ### Intelligence levels
 
-Separate from the mode: a single question can run at Maximum, or a full council at Balanced.
+How hard the models think: **Economy** (low effort), **Balanced** (medium), **High** (high) and **Maximum** (the highest level each model offers: XHigh for Gemini 4 Neon, Max for Claude Opus 5.6 and GPT-6.3 Astra).
 
-| Level | Reasoning sent | Highest possible cost, one Gemini Neon answer | Highest possible cost, full council |
-|---|---|---|---|
-| Economy | low | $0.10 | $1.76 |
-| Balanced | medium | $0.20 | $3.04 |
-| High intelligence | high | $0.27 | $3.90 |
-| Maximum intelligence | each model's highest | $0.61 | $11.06 (**blocked** by the default $5 per-request limit) |
-
-These are the app's upper bounds for a short question at the prices reported in December 2026 ($3/$15, $4/$20 and $8/$40 per million tokens in/out for Neon, Opus and Astra). Those prices came from search results, not a live check; the app itself always uses the live catalog. Web research at High is bounded at about $3.34. Actual cost is normally well below the bound.
-
-Looking through sources adds to a council's highest possible cost:
-
-| Level | Council + quick look | + standard | + deep, with challenge |
-|---|---|---|---|
-| Economy | $3.20 | $7.22 | $21.72 |
-| Balanced | $4.99 | $9.01 | $23.64 |
-| High intelligence | $6.19 | $10.20 | $24.93 |
-| Maximum intelligence | $16.76 | $20.16 | $35.67 |
-
-Anything above $5.00 is **blocked** by the default per-request limit. With these limits a full council can take only a quick look, at Balanced or below. One model alone goes much further (Balanced to High): a standard look costs at most $1.28–1.41 with Gemini Neon, $1.70–1.88 with Opus and $3.40–3.76 with Astra, and a deep look with Gemini Neon $3.99–4.13. So let one model examine the material first, then put its findings to the council.
-
-**Automatic** scores the question for complexity, uncertainty, financial consequences and strategic significance. If the level it picks would not fit your limits, it uses the next one that does and tells you. A level **you** choose is never lowered: the run is refused instead, with the reason. If a model lacks the level you ask for, the cost sheet names the level used instead.
+**Automatic** scores the question for complexity, uncertainty, financial consequences and strategic significance. If the level it picks would not fit the money available, it uses the next one that does and tells you. A level **you** choose is never lowered: the run is refused instead, with the reason. If a model lacks the level you ask for, the cost sheet names the level used instead.
 
 The most specific choice wins: this question, then the project, then the council.
 
+### Research approaches
+
+Under **Options → Research**, or automatic:
+
+| Approach | What happens | Fits |
+|---|---|---|
+| **Economical** | One model (Gemini 4 Neon unless you choose another) investigates. The others work from its findings, which a second model can check first | Routine questions |
+| **Hybrid** | One model gathers sources and exact passages, without conclusions. Every member gets those, can look further by itself, and answers before seeing any other answer | Most substantial questions |
+| **Fully independent** | Every member investigates alone. Nothing is shared until all have answered; then the evidence is put together for the evaluation | Consequential decisions |
+
+- **How far they look** is a separate choice: *Quick look* (up to 8 rounds of lookups and 5 web searches per investigator), *Standard* (20 and 15) or *Deep* (40 and 40). These are limits, not targets.
+- **Where they look:** the project's documents, register and connected repositories, and the public web if the question needs it or you switch it on.
+- **Automatic** picks the approach from what is at stake, by fixed rules, and says why. If a less independent approach is all the money allows, it asks you first. An approach you chose is never reduced.
+- Under the answer, **Evidence examined** shows what each member opened, what failed, what only one of them found and what was not established. **Download everything** saves the exact material with its hashes. It says so when only part of a repository was read.
+
+### What questions cost
+
+Usual cost, with the amount that must be available to start in brackets. Worked out by the app for a short question, at the prices reported in December 2026 ($3/$15, $4/$20 and $8/$40 per million tokens in/out for Neon, Opus and Astra). Those prices came from search results, and the usual costs are first guesses until the app has seen five real runs of a kind.
+
+| Question | Balanced | High | Maximum |
+|---|---|---|---|
+| One answer: Gemini Neon | $0.05 ($0.20) | $0.10 ($0.27) | $0.17 ($0.61) |
+| One answer: Claude Opus | $0.07 ($0.27) | $0.13 ($0.36) | $0.43 ($1.17) |
+| One answer: GPT-6.3 Astra | $0.14 ($0.55) | $0.26 ($0.73) | $0.86 ($2.35) |
+| Web research mode, standard | $2.39 ($1.37) | $2.70 ($1.66) | $3.75 ($3.92) |
+| Council, nothing looked up | $0.84 ($2.03) | $1.41 ($2.58) | $3.96 ($7.23) |
+| Council, economical, quick look | $1.54 ($3.08) | $2.18 ($3.72) | $4.85 ($8.81) |
+| Council, hybrid, quick look | $2.49 ($4.14) | $3.28 ($5.04) | $6.54 ($12.33) |
+| Council, hybrid, standard | $3.76 ($4.80) | $4.62 ($5.71) | $7.96 ($13.00) |
+| Council, hybrid, deep | $13.55 ($6.71) | $14.84 ($7.62) | $19.55 ($14.91) |
+| Council, independent, quick look | $1.74 ($3.33) | $2.46 ($4.15) | $5.60 ($10.99) |
+| Council, independent, standard | $4.47 ($3.53) | $5.49 ($4.35) | $9.79 ($11.19) |
+| Council, independent, deep | $16.57 ($4.13) | $18.27 ($4.95) | $25.20 ($11.79) |
+
+Where the usual cost is higher than the amount in brackets, the run can start with less money: it then looks up less and says so.
+
+With the limits the app starts with ($5 for one assignment), a researched council runs at Balanced or, with a quick look, close to High. Maximum intelligence with research needs a higher limit or a one-time approval.
+
 ### Web research
 
-- Search runs through OpenRouter's web search tool. Calling Gemini through OpenRouter does **not** include NotebookLM, Google Search or Drive.
-- The report lists each claim as a verified fact, source statement, inference, estimate, assumption, hypothesis, speculation or unresolved question, with its source and dates.
+- Searches go through OpenRouter's web search tool. A small, inexpensive model only passes the search words on (`SEARCH_MODEL`); the investigating model chooses them and reads the results. The words leave the app, so models are told not to put private names or figures in them.
+- Calling Gemini through OpenRouter does **not** include Gemini notebooks, Google Search or Drive.
+- The **Web research** mode has one researcher and a second model that checks the report and looks for contrary evidence. The report lists each claim as a verified fact, source statement, inference, estimate, assumption, hypothesis, speculation or unresolved question, with its source and dates.
 - The server opens the cited public pages itself and looks for the quoted words. A page that can't be opened is marked; a "verified fact" whose quote was not found is not shown as verified. "Quote found" means the words are on the page, not that they are true.
-- A second model checks the report and searches for contrary evidence.
 - Reports are kept in the project's **Research** tab and offered for reuse when you ask something similar, with a warning when they may be out of date.
 
 **How the council stays honest**
@@ -158,13 +180,13 @@ Only an empty project can be deleted. Move its conversations out and delete its 
 
 - **Matching by meaning is basic.** It uses a small word-vector table bundled with the app (WordLlama, MIT licence; its vectors derive from Llama token embeddings). It finds related wording that keyword search misses, but is weaker than a paid embedding service and works best in English. Use Search to check what a question will find.
 - **Contradictions are candidates.** The app flags similar statements with different figures or opposite wording. It misses others.
-- **NotebookLM is not connected.** Its official interface was reported for the paid enterprise edition only, so equivalent functions run inside the app. GitHub and Google Drive are optional: see [docs/CONNECTIONS.md](docs/CONNECTIONS.md).
+- **Gemini notebooks are not connected.** What Google offers, and why a shared Drive folder is the better common library for now, is in [docs/CONNECTIONS.md](docs/CONNECTIONS.md#gemini-notebooks-notebooklm).
 - **Large documents.** Imports up to `MAX_DOCUMENT_BYTES` (100 MB) are streamed to disk and indexed without loading the file into memory. JSON files over `MAX_JSON_PARSE_BYTES` (16 MB) are stored verbatim and searched as plain text, without per-message speaker and date references. The viewer shows 1,000 lines at a time; a single line too long to display is cut in the viewer only (download the original to see it).
 - **Excerpts lose context.** Models see passages, not whole documents, so they can misread them. The originals stay authoritative; check any `[S#]` citation against them.
 - **Labels are instructions, not guarantees.** Models are told what each label means, but a model can still present an AI recommendation or a rejected proposal as settled. The register itself never changes types without you.
 - **Prior AI output is retrieved anonymously.** Earlier answers in a project can be sent to later runs, including to stage 2 evaluators. Models see them as written by "a council member" or "the chairman"; your Sources list shows which model wrote them.
 - **Verbatim checks ignore whitespace.** A quote saved from AI output must match the stored text word for word, but differences in spaces and line breaks are tolerated.
-- **The search index is derived data.** It lives in `knowledge.db` next to the conversations and is rebuilt from the stored files if it is missing. Deleting it loses nothing.
+- **The search index is derived data.** It lives in `knowledge.db` next to the conversations and is rebuilt from the stored files if it is missing, incomplete or from an older version. That happens in the background; until it is finished, questions in projects are refused rather than answered without your material. Deleting it loses nothing.
 
 ### Backups and recovery (Settings → Backups)
 
@@ -173,6 +195,7 @@ What protects your data:
 - **Persistent disk check.** `REQUIRE_PERSISTENT_DISK=true` (set by the Blueprint) stops the app from starting if `/var/data` is not the mounted disk. A misconfigured deploy fails visibly instead of quietly running on temporary storage that the next deploy would erase.
 - **Snapshot before every update.** When a new version first starts, it copies all data into `/var/data/backups/` before touching anything. Original documents are hard-linked, not copied, so snapshots cost little space. The newest 5 automatic snapshots are kept (`BACKUP_KEEP`).
 - **Atomic writes.** Every file is written to a temporary file, flushed to disk and then renamed into place, so a crash or restart mid-write leaves the old version intact.
+- **A restore happens completely or not at all.** If it fails or is cut off halfway, everything is put back at once or at the next start.
 - **Health check covers storage.** `/api/health` fails if the data disk cannot be written, so Render does not switch traffic to a deploy with broken storage.
 
 Snapshots live on the same disk as the data. They protect against a bad update or a mistake, not against losing the disk or the Render account. **Download a full backup regularly** and keep it off Render.
@@ -189,65 +212,56 @@ The search index is rebuilt from the restored files automatically. From a Render
 
 The app never buys OpenRouter credits and has no way to: it only reads your balance.
 
-**Before a run.** As you type, the composer shows the run's **maximum** cost and today's spending. Tap **Details** for the estimate by model and stage, your limits after the run and your OpenRouter credit. The estimate covers all three stages, every council member, reasoning, the chairman and (for a new conversation) the title. It is an upper bound, not a forecast:
+**The limits decide.** All are enforced on the server.
 
-- the input is the real prompt, counted generously;
-- the output is the full output cap for that stage, plus a reasoning allowance (2,048 / 8,192 / 12,288 / 32,768 / 49,152 tokens for low / medium / high / xhigh / max);
-- the price is the model's catalog price (the higher of its output and reasoning rates, plus any per-request fee);
-- a margin is added on top: 25% on input, 10% on output;
-- web research adds every permitted search at its highest published price, plus the page text fed back to the model;
-- GPT-6.3 Astra's reported higher rate for very long prompts (over 272,000 tokens) is applied.
+| Setting | Now | Your proposed budget | Effect |
+|---|---|---|---|
+| Ask for approval above | $1 | $5 | Runs that may use more need your approval |
+| Per assignment | $5 | $25 | A question and everything later paid for because of it: rounds, finishing it, further investigation. Splitting it up doesn't get around this |
+| Per day | $5 | $25 | |
+| Per month | $25 | $50 | |
+| Web research per day | $5 | $25 | Counts towards the daily limit too |
+| One-time approvals above the limits | off | on | See below |
+| External assistants: per assignment / per month | $0 / $0 | $2 / $15 | Paid use stays off while either is $0. Included in your monthly limit |
 
-Runs above the confirmation threshold, or every run if you tick **Review the cost before every run**, open a confirmation sheet. Nothing is sent until you tap **Run council**. **Cancel** sends nothing.
+In the Spending tab, **Fill in this budget** puts the second column into the form. It applies only when you save it. The amounts for external assistants have their own button.
 
-**Limits (all enforced on the server).**
+**Resource profiles** say how much money one assignment may take: **Economy** $1, **Balanced** $5, **Deep** $15, **Exceptional** $25 (all adjustable). They are authority, not targets: a run reserves what it can use, and what it doesn't use is released. Automatic picks one and says why; **Options → Budget** overrides it. If a profile is too small for the answer you asked for, the app suggests the next one and says what it would add, before anything runs.
 
-| Setting | Default | Effect |
-|---|---|---|
-| Ask for confirmation above | $1.00 | Runs whose maximum cost exceeds this need your approval |
-| Per-request limit | $5.00 | A run whose maximum cost exceeds this is blocked |
-| Daily limit | $5.00 | Blocks a run that could take today's spending past this |
-| Monthly limit | $25.00 | Blocks a run that could take this month's spending past this |
-| Web research per day | $5.00 | Blocks research that could take today's research past this. It also counts towards the daily limit |
-| External assistants per day / month | $0 / $0 | Paid use by assistants stays off while either is $0 |
-| Project budget per day / month | none | Set in a project's Settings. Can only tighten the limits above |
-| Searches per research call | 3 | Most web searches one research call may make |
-| Time zone | UTC | Defines when a day, week (from Monday) and month start |
-| Output limits | 4,096 / 2,048 / 4,096 / 2,048 / 40 tokens | `max_tokens` for stage 1, stage 2, chairman (and round updates), extended-round members, and title calls |
+**One-time approvals.** With these switched on, a run that needs more than a limit can be approved once, for an amount you type in (at most $100). Your limits stay as they are.
 
-The per-request default equals the daily limit; lower it if you want a tighter cap on any single question.
+**Before a run** you see what it usually costs and the most it may use. The reservation is at least what every step needs in the worst case, given likely costs for the steps before it; more is reserved if the run could use it, up to the profile. Above your approval limit nothing is sent until you tap **Run**.
 
 **How a run is protected.**
 
-1. The server works out the maximum cost and **reserves** it against your daily and monthly limits in one atomic database transaction. If two runs are submitted at once, the second sees the first's reservation, so concurrent requests can't slip past a limit together.
-2. Each question carries a one-time key, so a double tap or a retry after a dropped connection can't start a second paid run. Only one run per conversation can be active at a time.
-3. Every model call is checked against what's left of the reservation before it is sent. A call whose price can't be established, or that could exceed the remainder, is skipped and reported, never sent. Failed calls are **not retried**.
-4. The run continues on the server even if your phone loses its connection. Refresh to see it.
-5. After each call, the provider-reported cost is recorded and the unused part of the reservation is released.
+1. The reservation is made in one database transaction, so two runs submitted together can't slip past a limit.
+2. Every question carries a one-time key: a double tap or a lost connection can't start it twice. One run per conversation at a time.
+3. Before **every single call**, its worst case (real prompt, full permitted output, dearest price that applies, plus a margin) is checked against what is left of the approved amount. A call that doesn't fit isn't sent, and the answer says what was left out.
+4. OpenRouter is told the highest price it may route to, so a dearer provider is refused.
+5. Failed calls are **not** sent again. The one exception: a call turned away because the provider was busy (HTTP 429) is sent once more, inside the same reservation.
+6. Council models have no way to start another run, and an assistant's identical question returns the earlier answer.
 
-New runs are refused when a safe bound can't be established. This happens when the model catalog can't be reached, a model has no fixed price, or a model is missing.
+**After a run**, each answer has a **Cost** card by model, stage and call. Amounts are labelled:
 
-**After a run.** Each answer has a **Cost** card showing totals by model, stage and call. The Spending tab shows today, this week, this month and all time, plus breakdowns by model, stage and conversation, your OpenRouter credit and recent runs. Records are stored in `spending.db` on the persistent disk, next to the conversations, so they survive restarts and redeploys. Amounts are labelled:
+- **Confirmed**: the cost OpenRouter reported for that call.
+- **Computed**: OpenRouter returned token counts but no cost, so it was calculated from the catalog price.
+- **Unconfirmed**: the outcome is unknown (a lost connection, a restart). Counted at the call's maximum, because it may have been charged.
+- **Reserved**: a run in progress.
 
-- **Confirmed**: the cost reported by OpenRouter for that call.
-- **Computed**: OpenRouter returned token counts but no cost, so the cost was calculated from the catalog price.
-- **Unconfirmed**: the outcome is unknown (for example a timeout, a lost connection or a server restart mid-call). It is counted at the call's maximum, because the provider may have charged for it.
-- **Reserved**: a run in progress, held at its maximum until it finishes.
+All four count towards the limits. **Compare with OpenRouter** looks up what unconfirmed calls really cost and sets the app's totals beside OpenRouter's. It is free and changes nothing at OpenRouter.
 
-The totals used for limits include all four categories.
+**Output limits** set how long an answer is planned to be. With **Let answers run longer…** (on by default) a model may write more if the approved amount allows it, so answers are rarely cut off. Reasoning gets its own allowance on top.
 
 ### Limitations of cost enforcement
 
-These controls make overspending unlikely, but they are not a guarantee from OpenRouter. Know where they stop:
+These controls make overspending unlikely, but they are not a guarantee from OpenRouter:
 
-- **Token counts are estimated.** There is no tokenizer for every model, so input is counted generously (about 1 token per 3 characters, plus 1 per non-ASCII character, plus 25%). Unusual text could still tokenize larger.
-- **Bounds trust the provider.** They assume each provider honours `max_tokens` and charges the catalog price. The price list is cached for up to 15 minutes, so a price raised inside that window isn't seen until the next refresh.
-- **Unknown outcomes stay at their maximum.** A call that timed out or was cut off by a restart is counted at its maximum cost. It is not reconciled automatically against OpenRouter's billing, so your recorded spending may be higher than what you were actually charged.
-- **Only this app's spending is counted.** Other use of the same OpenRouter key (another app, the OpenRouter website) doesn't count towards these limits. For a hard cap, also set a credit limit on the key itself in OpenRouter. The app shows that limit when the key has one.
-- **One server instance.** Reservations are atomic within one service using one disk, which is how `render.yaml` deploys it. Running several instances against separate disks would let each enforce its limits separately.
-- **The balance may be unavailable.** It is read-only and depends on OpenRouter's credits and key endpoints. When it can't be read, the app says so and keeps enforcing its own limits.
-- **Output caps can cut answers short.** Lower output limits mean cheaper bounds but may truncate long answers. Reasoning effort adds to the cap.
-- **Limits apply to the maximum, not the likely cost.** A run can be refused even though its real cost would have fitted, because the reservation is deliberately conservative.
+- **Token counts are estimated.** Input is counted generously (with 25% on top), but unusual text could still count for more.
+- **Bounds trust the provider.** They assume that `max_tokens`, the price ceiling and the limits on searches are honoured. Prices are cached for up to 15 minutes.
+- **Only this app's spending is counted.** Other use of the same key doesn't count towards these limits; **Compare with OpenRouter** shows the difference. For a hard cap, also set a credit limit on the key in OpenRouter.
+- **One server instance.** Reservations are atomic within one service using one disk, which is how `render.yaml` deploys it.
+- **The balance may be unavailable.** The app then says so and keeps enforcing its own limits.
+- **A run can end with less than planned.** If steps turn out dearer than likely, later ones have less to work with. The app reserves for the final answer first, stops lookups in time and names anything it had to leave out.
 
 ### In the Render dashboard (Environment)
 
@@ -265,6 +279,9 @@ Saving an environment change triggers a redeploy.
 | Keep more free space in reserve | `MIN_FREE_DISK_BYTES` (default 134217728, i.e. 128 MB). Imports and snapshots that would leave less are refused. |
 | Keep more or fewer automatic snapshots | `BACKUP_KEEP` (default 5) |
 | Web research | `WEB_SEARCH_ENGINE` (default `exa`), `WEB_SEARCH_MAX_PRICE_USD` (default 0.015, the most one search may cost; raise it if you pick a dearer engine), `RESEARCH_CHECK_PAGES` (`off` stops the server opening cited pages) |
+| Model that passes web searches on | `SEARCH_MODEL` (default: the model that writes titles) |
+| Providers that may keep your prompts | `OPENROUTER_DATA_COLLECTION`: `deny` uses only providers that don't store or train on them. Some models may then be unavailable |
+| Allow dearer providers | `OPENROUTER_PRICE_CEILING` (`off` removes the price ceiling sent with each call) |
 | Connect GitHub or Google Drive | See [docs/CONNECTIONS.md](docs/CONNECTIONS.md) |
 | Run without a persistent disk (testing only) | Remove `REQUIRE_PERSISTENT_DISK` |
 
@@ -306,6 +323,6 @@ The `starter` plan is the smallest Render plan that supports a persistent disk. 
 
 - Starter web service: about US$7 per month.
 - Persistent disk: about US$0.25 per GB per month (the Blueprint's 10 GB ≈ $2.50).
-- OpenRouter: pay per use, capped by the app's spending limits (defaults: $5 a day, $25 a month).
+- OpenRouter: pay per use, capped by the app's spending limits (defaults: $5 a day, $25 a month). See *What questions cost*.
 
 To try the app on the free plan, change `plan: starter` to `plan: free`, delete the `disk:` block and the `REQUIRE_PERSISTENT_DISK` variable in `render.yaml`. All data is then **lost on every redeploy or restart**, and the service sleeps when idle.

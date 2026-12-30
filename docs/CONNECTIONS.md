@@ -43,7 +43,10 @@ Then, on the phone: project → **Settings → Connected sources → Add a repos
 How it behaves:
 
 - Copies are made only when you tap. There is no schedule.
-- A changed file becomes a new version. A file removed from Drive keeps its imported versions.
+- A changed file becomes a new version. A file removed from Drive keeps its imported versions. A renamed or moved file
+  isn't copied again.
+- When Google is busy, the copy waits briefly and tries again, then says so. Other refusals are named: the Drive API is
+  not switched on, the folder isn't shared with the address, or the owner doesn't allow copies.
 - Google Docs, Sheets and Slides have no original file, so an export is stored (Markdown, Excel, PDF). Google limits
   these exports to about 10 MB; larger ones are listed as skipped.
 - At most 5,000 files per sync and 100 MB per file. Every skipped file is listed with its reason.
@@ -61,9 +64,30 @@ How it behaves:
   to being misled.
 - Limits: 150 MB per repository download, 1 MB per file. Larger and binary files are listed as not readable.
 
-## Not available
+## Gemini notebooks (NotebookLM)
 
-- **NotebookLM.** Google offers an official interface only in NotebookLM Enterprise, a paid Google Cloud product
-  reported as a preview. Projects do the comparable work here: collections, search, timelines, comparison and cited
-  answers.
-- **Calling Gemini through OpenRouter** does not include your Google account, Drive or NotebookLM.
+Google renamed NotebookLM to *Gemini Notebook* in July 2026, and the same notebooks appear in the Gemini app. This app
+doesn't connect to them. What Google offers, as of December 2026:
+
+| Way | What it can do | Cost | For the council |
+|---|---|---|---|
+| Gemini app and Gemini Notebook, by hand | Everything, including chats, notes and audio | Free or your Google plan | No programmatic access |
+| [Gemini Notebook API](https://developers.google.com/notebook/docs) and its MCP server | List and create notebooks, list and add sources. The MCP server can also return a source's text and ask a notebook. No access to chats or notes | Free while in preview, with rate limits | Possible later, see below |
+| Gemini API, or Gemini through OpenRouter | The model only | Per use | Already used. Includes no notebook, no Drive, no Google account |
+| Google Drive | The files themselves, read-only, with versions | Free | **Recommended** |
+| [Notebook Enterprise](https://cloud.google.com/gemini-enterprise/gemini-notebook) | Company notebooks with an API | From $9 per person a month, at least 15 people | Not worth it for one owner |
+
+**Recommended: one Drive folder as the common library.** Share a folder with the council's service account, and add the
+same files to a Gemini notebook as Drive sources. You keep each document in one place, and every model works from the
+originals with exact versions. Google says that Drive sources in a notebook update by themselves; the council copies
+changes when you tap **Copy new and changed files**.
+
+What notebooks do is covered in a project: collections, search by meaning, timelines, comparison, and answers that cite
+the passage they rest on.
+
+**Why there is no direct connection yet.** The Notebook API is a *public preview* for personal Google accounts, and may
+change. It needs your own Google Cloud project and a Google sign-in for the app (a service account doesn't work), and a
+sign-in in testing mode is expected to lapse after seven days. It would add text that is already in Drive. Worth
+revisiting once Google declares it finished, or if you keep sources that exist only in notebooks. This was read in
+Google's documentation; nothing was tried with a real account.
+

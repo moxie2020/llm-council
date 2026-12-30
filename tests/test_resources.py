@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from backend import agents, estimates, intelligence, settings_store, spending
-from conftest import PREFERRED, events_of, new_conversation, new_key, set_limits, submit
+from conftest import PREFERRED, TITLE_MODEL, catalog_entry, events_of, new_conversation, new_key, set_catalog, set_limits, submit
 
 ASTRA, OPUS, NEON = PREFERRED
 Q = "Is this pricing model sound?"
@@ -283,3 +283,29 @@ def test_short_but_weighty_questions_are_recognised():
     assert weigh("Is it legal to classify our drivers as contractors, and what would it cost us if we are wrong?") >= 4
     assert weigh("What is a good name for a blue button?") == 0
     assert settings_store.get_spending_limits()["autonomous_monthly_usd"] >= 0
+
+
+def test_the_usual_cost_includes_the_lookups_a_run_will_make(client):
+    """It may exceed what must be reserved at least, never what is approved; and less independent research is cheaper."""
+    set_catalog([catalog_entry(m, prompt="0.000004", completion="0.00002", efforts=["low", "medium", "high"]) for m in PREFERRED]
+                + [catalog_entry(TITLE_MODEL, prompt="0.0000001", completion="0.0000004")])
+    set_limits(client, confirm_threshold_usd=5, per_request_limit_usd=100, daily_limit_usd=100, monthly_limit_usd=100,
+               research_daily_limit_usd=100, resource_exceptional_usd=100)
+    conv = new_conversation(client)
+
+    def cost(approach, depth, **more):
+        r = client.post(f"/api/conversations/{conv}/estimate", json={
+            "content": "Which depot should close?", "mode": "council", "profile": "high", "web": True, "approach": approach,
+            "investigation": depth, "resources": "exceptional", **more}).json()
+        return r["estimate"]
+
+    for depth in ("quick", "standard", "deep"):
+        found = {a: cost(a, depth) for a in ("economical", "hybrid", "independent")}
+        for e in found.values():
+            assert e["typical_usd"] <= e["total_usd"] and e["typical_usd"] <= e["useful_usd"]
+            assert sum(m["typical_usd"] for m in e["by_model"]) == pytest.approx(e["typical_usd"], abs=1e-4)
+        if depth != "quick":
+            assert found["economical"]["typical_usd"] < found["hybrid"]["typical_usd"] < found["independent"]["typical_usd"] or (
+                found["independent"]["typical_usd"] == pytest.approx(found["independent"]["total_usd"], rel=0.01))
+    deep = cost("independent", "deep")
+    assert deep["typical_usd"] > deep["required_usd"]  # it would go on looking while there is money

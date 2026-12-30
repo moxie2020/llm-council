@@ -11,6 +11,8 @@ to write, the dearest price that can apply, and a margin. From those come:
 - room: how much the run could sensibly use, with deeper lookups and longer
   answers. What is reserved and approved lies between the two (``authorise``).
 - typical: what such a run usually costs. For orientation only; never a limit.
+  It can be more than what is required: lookups go on while they are useful and
+  the approved money lasts.
 
 The protection itself doesn't rest on these figures: spending.RunTracker checks
 the worst case of every single call against what is left of the approved
@@ -273,7 +275,7 @@ class Plan:
             "model": base_model(model), "member": model, "stage": stage, "effort": self.effort(model, stage),
             "input_tokens": tokens, "max_output_tokens": cap,
             **{k: round(v, 6) for k, v in (("max_cost_usd", worst), ("likely_usd", likely), ("useful_usd", max(worst, useful)),
-                                           ("room_usd", max(worst, room)), ("typical_usd", min(typical, worst)))}, **extra})
+                                           ("room_usd", max(worst, room)), ("typical_usd", min(typical, max(worst, room))))}, **extra})
 
     def add(self, model: str, stage: str, prompt: Tokens) -> None:
         """One call."""
@@ -321,13 +323,13 @@ class Plan:
                 turns * (price["request"] + min(1.0, t["searches"] / t["steps"]) * search))
 
         worst = reserve_at(prompt.most, cap)
-        full, some = min(t["steps"], t["evidence"] // STEP_GROWTH), max(1, t["steps"] // 4)
+        full, usual = min(t["steps"], t["evidence"] // STEP_GROWTH), t["usual"]
         self._add(
             model, stage, prompt.most, cap, worst, LIKELY_SHARE * worst,
-            turns_cost(prompt.usual, some) + reserve_at(prompt.usual + some * STEP_GROWTH, cap),
+            turns_cost(prompt.usual, usual) + reserve_at(prompt.usual + usual * STEP_GROWTH, cap),
             turns_cost(prompt.usual, full) + reserve_at(prompt.usual + full * STEP_GROWTH, output_room(cap, stage, effort, model)),
-            turns_cost(prompt.usual, t["usual"]) + (
-                (prompt.usual + t["usual"] * STEP_GROWTH) * price["input"]
+            turns_cost(prompt.usual, usual) + (
+                (prompt.usual + usual * STEP_GROWTH) * price["input"]
                 + (TYPICAL_TEXT.get(stage, 1500) + TYPICAL_REASONING.get(effort or "medium", 2000)) * price["output"]) / 1e6,
             lookups=tier, web=web)
 
@@ -342,7 +344,7 @@ class Plan:
 
     def result(self, catalog: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
         total = round(required(groups_of(self.items)), 6)
-        sums = {k: round(sum(i[f"{k}_usd"] for i in self.items), 6) for k in ("room", "typical", "useful")}
+        sums = {k: round(sum(i[f"{k}_usd"] for i in self.items), 6) for k in ("room", "typical")}
         by: Dict[str, Dict[str, float]] = {"model": {}, "stage": {}}
         for i in self.items:
             for key, amounts in by.items():
@@ -352,8 +354,8 @@ class Plan:
         return {
             # What is reserved and approved. Set by authorise(); until then the least that is needed
             "total_usd": total, "required_usd": total,
-            "useful_usd": max(total, round(required([(i["useful_usd"], LIKELY_SHARE * i["useful_usd"]) for i in self.items]), 6)),
-            "room_usd": max(total, sums["room"]), "typical_usd": min(sums["typical"], total), "typical_runs": 0,
+            "useful_usd": max(total, sums["typical"], round(required([(i["useful_usd"], LIKELY_SHARE * i["useful_usd"]) for i in self.items]), 6)),
+            "room_usd": max(total, sums["room"]), "typical_usd": sums["typical"], "typical_runs": 0,
             "items": self.items,
             # Usual cost, for display
             "by_model": [{"model": m, "typical_usd": c} for m, c in by["model"].items()],

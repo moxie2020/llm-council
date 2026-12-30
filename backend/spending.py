@@ -968,19 +968,24 @@ LEARN_FROM = 40       # latest finished runs of a kind that are compared
 LEARN_AFTER = 5       # fewer say too little
 
 
-def experience(kind: str) -> Optional[Dict[str, Any]]:
+def _looks_up(estimate: Dict[str, Any]) -> bool:
+    return any(i.get("lookups") for i in estimate.get("items") or [])
+
+
+def experience(kind: str, lookups: bool = False) -> Optional[Dict[str, Any]]:
     """
     How the first guess of a usual cost compared with what this app's own
     finished runs of a kind really cost: {"factor", "runs"}, or None while there
-    are too few. Only the "usually about" figure follows it, never a limit.
+    are too few. Runs in which models looked things up are judged apart from the
+    others. Only the "usually about" figure follows it, never a limit.
     """
     with connection() as conn:
         rows = conn.execute(
             f"SELECT estimate_json, {_RUN_AMOUNT} AS spent FROM runs WHERE kind = ? AND status = 'completed'"
             " AND NOT EXISTS (SELECT 1 FROM calls WHERE run_id = runs.id AND status IN ('unknown', 'blocked'))"
-            " ORDER BY created_at DESC LIMIT ?", (kind, LEARN_FROM)).fetchall()
-    guesses = [(json.loads(r["estimate_json"]).get("typical_base_usd"), r["spent"]) for r in rows]
-    ratios = [spent / guess for guess, spent in guesses if guess and spent]
+            " ORDER BY created_at DESC LIMIT ?", (kind, LEARN_FROM * 5)).fetchall()
+    runs = [(e.get("typical_base_usd"), r["spent"]) for r in rows for e in [json.loads(r["estimate_json"])] if _looks_up(e) == lookups]
+    ratios = [spent / guess for guess, spent in runs[:LEARN_FROM] if guess and spent]
     if len(ratios) < LEARN_AFTER:
         return None
     return {"factor": round(min(5.0, max(0.2, statistics.median(ratios))), 3), "runs": len(ratios)}
@@ -988,11 +993,14 @@ def experience(kind: str) -> Optional[Dict[str, Any]]:
 
 def with_experience(estimate: Dict[str, Any], kind: str) -> Dict[str, Any]:
     """The estimate with its usual cost corrected by experience(). What is reserved stays as it was."""
-    known = experience(kind)
+    guess, most = estimate["typical_usd"], estimate["total_usd"]
+    known = experience(kind, _looks_up(estimate))
     factor = known["factor"] if known else 1.0
+    if guess * factor > most:  # it would use more if it could, and will stop at the approved maximum
+        factor = most / guess
     scaled = lambda rows: [{**r, "typical_usd": round(r["typical_usd"] * factor, 6)} for r in rows]  # noqa: E731
-    return {**estimate, "typical_base_usd": estimate["typical_usd"], "typical_runs": known["runs"] if known else 0,
-            "typical_usd": min(estimate["total_usd"], round(estimate["typical_usd"] * factor, 6)),
+    return {**estimate, "typical_base_usd": min(guess, most), "typical_runs": known["runs"] if known else 0,
+            "typical_usd": min(most, round(guess * factor, 6)),
             "by_model": scaled(estimate["by_model"]), "by_stage": scaled(estimate["by_stage"]),
             "reasoning_usd": round(estimate["reasoning_usd"] * factor, 6)}
 

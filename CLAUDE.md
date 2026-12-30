@@ -25,15 +25,17 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - In-memory per-IP lockout after 5 failed attempts / 15 min
 
 **`openrouter.py`**
-- `query_model()`: Single async model query. Refuses (returns None, sends nothing) unless a spending tracker is active; sends `max_tokens` and `usage: {include: true}`; never retries
-- `query_models_parallel()`: Parallel queries using `asyncio.gather()`
-- Returns dict with 'content' and optional 'reasoning_details'
-- Graceful degradation: returns None on failure, continues with successful responses
+- `query_model()`: one streamed model call. Refuses (returns None, sends nothing) unless a spending tracker is active. Sends `max_tokens`, `usage: {include: true}`, a `session_id` and `provider.max_price` (the price the estimate assumed, +10%). Silence for `IDLE_SECONDS` ends it
+- Never resends a request, except once after HTTP 429 (nothing was generated), inside the same reservation
+- The generation ID is stored as soon as it is known, so a lost call can be settled later. `served_other()` flags an answer from another model than the one asked
+- Reasoning is handed back unaltered between steps (`replayable()`)
 
 **`council.py`** - The Core Logic
 - Modes (`MODES`, chosen per question): `single`, `comparison` (stage 1 only), `council` (stages 1-3), `extended` (council + optional rounds), `brainstorm` (ideas, then the chairman organises without culling), `research` (web research only). `auto` is resolved to one of these by `router.py` before anything runs
 - Members are identified by **member key**: the model ID, or `model#2`..`model#16` for further seats. Use `config.base_model(key)` for catalog lookups and API calls
-- `stage1_collect_responses()`: Parallel queries to all council models; each gets only `MEMBER_RULES` (no fabricated evidence, state assumptions, owner decides) + its assigned perspective + the question, never another answer
+- `stage1_collect_responses()`: Parallel queries to all council models; each gets only `MEMBER_RULES` (no fabricated evidence, state assumptions, owner decides) + its assigned perspective + the question (+ the common sources, if any), never another answer
+- Prompts state the goal, the constraints with their reasons, the quality wanted and the real limits. Don't add step-by-step procedures, length caps, countdowns or "double-check" rituals: they make strong models worse
+- `parse_further()`: the chairman may end with one recommendation to look further. It is only shown; running it is a new, approved question in the same assignment
 - `stage2_collect_rankings()` (ballots built and checked by `voting.py`, see below):
   - Anonymizes responses as "Response A, B, C, etc."
   - Creates `label_to_model` mapping for de-anonymization
@@ -65,14 +67,17 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Prices normalized to USD per 1M tokens; `supports_reasoning` from `supported_parameters`
 - `check_models()` reports missing IDs. **Never substitute models**: callers refuse or report, never swap
 
-**`spending.py`** / **`run_context.py`** - Financial controls
-- `estimate_run()`: worst-case bound per call (generous token count of the real prompt, full `max_tokens` + reasoning allowance, max(completion, internal_reasoning) price + per-request fee, x1.25). Raises `CostBoundError` if any price is unknown/variable or the catalog is unreachable -> run refused
-- `reserve()`: duplicate key / busy conversation / per-request, daily, monthly limits / confirmation threshold, checked and inserted atomically (process RLock + SQLite `BEGIN IMMEDIATE`)
-- `RunTracker` (set in the `current_run` ContextVar from `run_context.py`, separate to avoid a circular import): every paid call goes through `begin_call` (bound from the real messages, refused if over the remaining reservation) and `finish_call` (provider `usage.cost` -> confirmed, tokens only -> computed, unknown outcome -> counted at the bound)
-- SQLite at `SPENDING_DB_PATH` (default `spending.db` next to `DATA_DIR`), tables `runs` and `calls`; `recover_interrupted()` on startup marks leftover active runs interrupted (single-worker assumption)
-- `summary()` / `limit_status()` / `get_balance()` (read-only `/credits` + `/key`; never purchases)
-- Limits live in `settings_store` under `spending` (defaults: confirm $1, per-request $5, daily $5, monthly $25, UTC, output caps 4096/2048/4096/40, rounds 2048, research 4096 and 3 searches, research $5/day, external assistants $0 = off). Never raise a default without the owner's approval
-- `estimate_run(mode=...)` and `estimate_round()` share `_Plan`; round estimates use the real stored texts and budget only the new outputs; stages `rebuttal`/`reconsideration` use `round_max_tokens`, `round_synthesis` uses `stage3_max_tokens`
+**`estimates.py`** / **`spending.py`** / **`funds.py`** / **`resources.py`** / **`run_context.py`** - Money
+- Keep these apart: money (`resources.py` profiles), reasoning effort (`intelligence.py`), output length, how much may be looked up (`resources.TIERS`), the mode. Never lower one because another is short
+- `estimates.Plan` prices every call from the real prompt. `required_usd`: least that must be reserved (per step: likely cost of the steps before it + its own worst case). `room_usd`: most the run could sensibly use. `useful_usd`: what more money would be good for. `typical_usd`: display only, corrected by `spending.experience()` after 5 finished runs of a kind. `authorise()` fixes `total_usd` between required and room. Tests that compare sizes compare `required_usd`
+- `CostBoundError` if any price is unknown or variable, or the catalog can't be reached -> run refused
+- `spending.reserve()`: duplicate key / busy conversation / assignment, day, month, research, project and assistant limits / confirmation, checked and inserted atomically (process RLock + SQLite `BEGIN IMMEDIATE`)
+- An *assignment* is a question with its rounds, resume and follow-ups (`continues`), or an assistant's task. The per-request limit covers all of it, so splitting doesn't help
+- `RunTracker` (in the `current_run` ContextVar): every paid call goes through `begin_call` (worst case from the real messages against what is left; output limit from its fair share) and `finish_call` (provider `usage.cost` -> confirmed, tokens only -> computed, unknown outcome -> counted at the bound). `pot()` sets one investigator's share aside
+- `reconcile()`: read-only `/generation` and `/key` lookups, only when the owner asks
+- `Funds`: the lower of the resource profile and the limits. One-time approvals (`exception_usd`, at most `EXCEPTION_CEILING_USD`) only for the owner and only if `exceptions_enabled`
+- SQLite at `SPENDING_DB_PATH`, tables `runs` and `calls`; `recover_interrupted()` on startup (single-worker assumption)
+- Limits live in `settings_store` under `spending`: confirm $1, assignment $5, day $5, month $25, exceptions off, research $5/day, external assistants $0 = off. `PROPOSED_SPENDING`/`PROPOSED_AUTONOMOUS` only fill the form in. Never raise a default without the owner's approval
 
 **`projects.py`** / **`knowledge.py`** / **`export.py`** - Project workspaces (Part 5)
 - `projects.py`: files under `PROJECTS_DIR/{id}/` (`project.json` with `instructions_history`, `entries.json`, `documents/{doc}/meta.json` + `v{n}` verbatim bytes, read-only). Same filename -> new version; identical sha256 -> `unchanged`. Accepted types and text extraction are in `extract.py`; <= `MAX_DOCUMENT_BYTES` (100 MB)
@@ -80,6 +85,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `iter_lines`/`read_lines`: windows of exact text by line number (the viewer pages 1,000 lines; an over-long line is cut and listed in `truncated_lines`)
 - Exports (`export.write_project_json/markdown`) stream documents from disk into a temp file under the data root, then `FileResponse`
 - Entry kinds: decision, recommendation, hypothesis, rejected, question, founder_statement, assumption, parked, conflict, risk, priority. Decisions have `decision_type` (final/conditional/delegated) and may `supersedes` another (kept, derived status `superseded`). `add_entry` enforces: AI author only recommendation/hypothesis/question/assumption/conflict/risk; owner never "recommendation"; decision needs `owner_confirmed: true`. AI text is immutable (note only). A recommendation's `status` (open/decided/rejected) is derived from owner entries `based_on` it, never stored. Nothing promotes automatically
+- The search index is built in the background (`IndexBuilding` -> 503 for questions in projects meanwhile); its `schema` row is written last, so an unfinished build starts over. WAL: `_lock` only for writers, searches read alongside
 - `knowledge.py`: SQLite FTS5 (`porter unicode61`) at `KNOWLEDGE_DB_PATH`, derived and rebuilt from files when missing/schema changes. Passages keep refs (doc version + line range / JSON path, speaker, date; entry; conversation message part). `search()` quotes terms (no FTS syntax injection), AND then OR fallback, bm25, fused with vector similarity (`matched`: words/meaning). Also `chronology()`, `possible_conflicts()`, collections and `linked_projects` (one-way, owner-set). `build_context()` = instructions + labelled `[S#]` excerpts + rules
 - Context injection: `run_context.current_project_text` set in `_tracked`; `openrouter.query_model` merges it into the system message via `with_project_context` BEFORE `begin_call` (so per-call bounds include it), for every stage except `title`. `_Plan(project_text)` adds the same tokens to every non-title estimate item. Context is computed once per run (`_project_context`) for estimate + run, stored as `context` (sources, not text) on the message / round
 - Rounds exclude the current conversation from retrieval; question runs don't
@@ -89,17 +95,19 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - `durable.atomic_write_json/bytes`: unique temp file in the same dir, fsync, `os.replace`, fsync dir. All JSON stores use it; `storage` serialises read-modify-write with an RLock
 - `backup.startup_checks()` (first thing in `lifespan`): `REQUIRE_PERSISTENT_DISK` -> refuse to start unless the data root is a mount point; apply a queued restore; snapshot all data into `BACKUP_DIR` when `APP_VERSION` (`RENDER_GIT_COMMIT`, else a hash of `backend/*.py`) differs from the `.council-data.json` marker
 - Snapshots hard-link original document versions (mode 0444, detected by mode bits not `os.access`, which is always true for root), copy JSON, use the SQLite backup API for `spending.db`; newest `BACKUP_KEEP` automatic ones kept, `before-restore-*` never pruned
-- `build_archive()`: zip + `manifest.json` of SHA-256s (no knowledge.db: derived). `verify_archive()` checks paths (allow-list, no traversal), hashes, size (`MAX_RESTORE_BYTES`), data format. Restores are queued (`stage_restore`) and applied at the next start; `_swap_in` moves current data into `backups/*-before-restore-*` (nothing deleted) and drops the search index
+- `build_archive()`: zip + `manifest.json` of SHA-256s (no knowledge.db: derived). `verify_archive()` checks paths (allow-list, no traversal), hashes, size (`MAX_RESTORE_BYTES`), data format. Restores are queued (`stage_restore`) and applied at the next start; `_swap_in` moves current data into `backups/*-before-restore-*` (nothing deleted) and drops the search index. Every move is journalled in `.restore-moves.json`; if a restore fails or is killed, all moves are undone, at once or at the next start. The app refuses to start on data it could not put back (`MixedData`)
+- `durable.JsonCache`: parsed files by (inode, mtime, size). Its results are shared: never modify them (`projects.get_document` gives a fresh copy)
 - CLI: `python -m backend.backup list|snapshot|archive|restore-snapshot NAME|restore-archive PATH`
 
-**`intelligence.py`** / **`router.py`** / **`runs.py`** - Orchestration
-- `runs.plan_question()` is the single path from a question to a priced plan; the UI, the estimate endpoint and MCP all use it. `start_run()` reserves and launches
+**`planning.py`** / **`intelligence.py`** / **`router.py`** / **`runs.py`** - Orchestration
+- `planning.plan_question()` is the single path from a question to a priced plan; the UI, the estimate endpoint and MCP all use it. `runs.start_run()` reserves and launches. Options that aren't understood are refused (422), never dropped
 - Effort precedence: question > project > council; within a layer an explicit effort beats a profile. `fit()` maps an unsupported level to the nearest supported one and returns a note that is always shown. Levels come from the catalog, else `KNOWN_EFFORTS`, else generic
-- Only the `auto` profile may step down to fit limits (with a warning). Anything the owner chose explicitly runs as asked or is refused
+- Only automatic choices may step down to fit the money (excerpts, challenge, reasoning level), with a warning. Less research independence than the question called for always asks first (`plan["ask"]`). Anything the owner chose explicitly runs as asked or is refused
 - `router.route()` is deterministic (regex), makes no paid call, and always returns a `reason`
 
 **`research.py`**
-- Researcher (web search server tool, engine named in `WEB_SEARCH_ENGINE`) -> `check_sources()` opens cited pages (public addresses only, SSRF-safe, no model) -> a different model checks and looks for contrary evidence
+- Three approaches (`resources.APPROACHES`): *economical* (one investigates, all get the findings, optional check by another model), *hybrid* (one gathers; members get exact passages without its conclusions and look further by themselves), *independent* (nothing shared before all have answered). What members found themselves is pooled only for stages 2 and 3
+- Web searches run through a small model (`SEARCH_MODEL`) with the web search server tool; the investigating model writes the query and reads the results. `check_claims()` looks for each quote in what the researcher was shown, then opens cited pages (public addresses only, SSRF-safe, no model)
 - `claim_status()` never shows a "verified fact" whose quote wasn't found. Records live in `RESEARCH_DIR`, scoped to a project; `find_similar()` offers reuse
 - All web text is untrusted: it reaches models only inside the nonce fence
 
@@ -107,7 +115,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - Per-evaluator random labels and order, own answers excluded, ballots validated deterministically (invalid ones are dropped, never repaired or retried), one vote per distinct base model, pairwise share, `insufficient` when there are too few independent voters. Ballots are translated back to canonical labels before anyone else reads them. Components rated separately (`combine|conflict|standalone|drop`)
 
 **`investigate.py`** / **`packets.py`** / **`scope.py`** - Independent investigation
-- Tool loop per member before stage 1 (`TIERS`: quick/standard/deep). Read-only tools over project documents, register and pinned repositories. Each step is a paid call through the tracker; a member stops at its reserved share. Return `reasoning_details` unaltered between steps
+- One tool loop for the researcher, the checker and every member (`resources.TIERS`: quick/standard/deep). Read-only tools over project documents, register, pinned repositories and, if allowed, the web. Each step is a paid call through the tracker; before each, the worst case of that step and of the final answer must still fit. The model is told its real limits once, and when one is reached
 - Every result goes into the evidence packet (content-addressed texts, manifest hash) and is redistributed to evaluators and the chairman under neutral labels; packets record per member what was opened, failed or cut. `examined` ranges must reflect what was really delivered: coverage claims depend on them
 - `scope.py` picks context size and depth from the question (regex, free); limits may shrink both, always with a visible note
 
@@ -121,7 +129,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`oauth.py`**: OAuth 2.1 for `/mcp` only (PKCE S256, CIMD, dynamic registration, resource, `iss`, rotating refresh tokens). Approval creates an `agents.py` entry with a $0 budget. `sources_api.py` holds the routes for connections, packets, resume, transcription, ratings and track record
 
-**`performance.py`**: track record per model and area from votes and owner ratings; informs, never changes assignments
+**`performance.py`**: track record per model and area from votes and owner ratings, and whether evaluators favoured answers for being shown first or being longer (after 100 comparisons); informs, never changes assignments
 
 **`semantic.py`**
 - Static word vectors from the bundled `wordllama` weights read directly (no torch, no network). `available()` False -> keyword search only. Vectors are stored in the derived knowledge.db
@@ -130,7 +138,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 
 **`agents.py`** / **`mcp_server.py`** - External assistants (`docs/EXTERNAL-ASSISTANTS.md`)
 - `/mcp`: stateless, tools-only MCP (2026-07-28 plus the older initialize handshake). Tokens stored as hashes in `AGENTS_PATH`, left out of backups and exports
-- Scopes, project list and three budgets per token, plus the global `autonomous_*` allowance (default 0 = off) enforced inside `spending.reserve`. Runs carry `source = agent:<id>`; identical requests within 24 h return the earlier result
+- Scopes, project list and three budgets per token, plus the global `autonomous_*` allowance per assignment and month (default 0 = off) enforced inside `spending.reserve`. `agents.assignment()` puts similar or same-named requests under one allowance. Runs carry `source = agent:<id>`; identical requests within 24 h return the earlier result
 - Never add a tool that changes settings, limits or the decision register
 
 **`main.py`**
@@ -161,7 +169,7 @@ LLM Council is a 3-stage deliberation system where multiple LLMs collaboratively
 - The question draft lives in App so it survives tab switches and is restored if the council refuses to run
 - Handles message sending and metadata storage
 - Mode selector in the composer (remembered as `ui.default_mode`); rounds are requested from the answer, each opens the cost sheet in `round` mode (always requires approval)
-- Composer: `QuestionOptions.jsx` (mode, intelligence, one-off options) with data in `questionOptions.js`; `ResearchReport.jsx`, `RunDetails.jsx` (why this route, efforts), `ExternalAssistants.jsx`, `IntelligenceSettings.jsx`
+- Composer: `QuestionOptions.jsx` (mode, intelligence, budget, research, one-off options) with data in `questionOptions.js`; `Further.jsx` (recommended investigation), `Marks.jsx`, `answers.js`; `ResearchReport.jsx`, `RunDetails.jsx` (why this route, efforts), `ExternalAssistants.jsx`, `IntelligenceSettings.jsx`
 - Projects tab: `ProjectWorkspace.jsx` (Overview with `ProjectBrief`, Documents, Knowledge, Research, Explore, Settings with `ProjectIntelligence`); `SaveToProjectSheet.jsx` saves verbatim AI quotes; `ProjectSources.jsx` shows what was sent; history scope (all / none / project) is kept in localStorage
 - `AssistantMessage.jsx` renders by mode; `Deliberation.jsx` holds the dissent record and rounds; `PerspectiveLibrary.jsx` edits the library
 
@@ -279,7 +287,7 @@ Councils are configured in the app (Settings) and stored by `settings_store`. `b
 
 ## Testing Notes
 
-CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP; `test_voting.py`, `test_sources.py` and `test_oauth.py` cover ballots, connections/investigation/resume, and assistant sign-in (the official SDK client tests need Python >= 3.11). `uv run pytest -n 4` runs in parallel.
+CI: `.github/workflows/ci.yml` (pytest on Python 3.10 and 3.12, frontend lint + build, Docker build, `scripts/container-smoke.sh` and the Docker HEALTHCHECK). No secrets, no paid calls. `tests/test_audit.py` holds the Part 6 regression tests (auth, CSRF, cost accounting, prompt fences, persistence, large files, backups); `tests/test_anonymity.py` checks that no deliberation prompt reveals a model identity. `test_intelligence.py`, `test_research.py`, `test_platform.py` and `test_agents.py` cover profiles and routing, research, knowledge and decisions, and MCP; `test_voting.py`, `test_sources.py` and `test_oauth.py` cover ballots, connections/investigation/resume, and assistant sign-in (the official SDK client tests need Python >= 3.11); `test_resources.py` budgets, assignments and one-time approvals; `test_openrouter.py` streaming and the retry rule; `test_data_safety.py` interrupted imports, restores, index builds and Drive copies. `uv run pytest -n 4` runs in parallel.
 
 Run `uv run pytest` for the backend suite (`tests/`): it mocks the catalog and the OpenRouter HTTP API (`FakeOpenRouter` via `httpx.MockTransport` in `conftest.py`), so it needs no network or API key and spends nothing. `tests/test_spending.py` covers estimates, limits, failures, interrupted runs and concurrent submissions; `tests/test_modes.py` covers every mode, perspectives, the chairman structure, the dissent record and extended rounds; `tests/test_projects.py` covers verbatim documents and versions, entry rules (no automatic promotion), search, retrieval in prompts and estimates, project isolation and exports. Run `npm run lint` and `npm run build` in `frontend/`.
 
