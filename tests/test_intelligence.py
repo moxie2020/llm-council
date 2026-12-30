@@ -232,7 +232,9 @@ def test_saved_council_accepts_numbered_seats(client):
     ("Investigate what we may have overlooked.", "research", None, None),
     ("Compare the models on this question.", "comparison", None, None),
     ("What is the difference between an LLC and an S corporation?", "single", ASTRA, None),
-    ("What does the airport charge per pickup?", "single", NEON, None),  # a fact to look up
+    ("What does the airport charge per pickup?", "single", NEON, None),  # facts to look up
+    ("What is the current price of a Tesla Model Y?", "single", NEON, None),
+    ("Do we need a permit for airport pickups?", "single", ASTRA, None),  # the law takes judgement too
     ("Why does this database deploy fail?", "single", OPUS, None),
     # Weighty in plain words
     ("Should I fire my operations manager?", "council", None, None),
@@ -241,9 +243,14 @@ def test_saved_council_accepts_numbered_seats(client):
     ("A driver hit a pedestrian last night. What should I say to the press and to the family?", "council", None, None),
     ("Should we let drivers set their own fares?", "council", None, None),
     ("Develop a national standard for accessible airport transfers.", "council", None, None),
+    ("Should we open a depot in Tampa or Orlando?", "council", None, None),
+    ("Is it worth adding a second location?", "council", None, None),
+    ("Should we outsource dispatch?", "council", None, None),
     # ... and light ones
     ("Should I tip $5?", "single", ASTRA, None),
     ("Which font should we use for the logo?", "single", ASTRA, None),
+    ("Should we serve coffee at the meeting?", "single", ASTRA, None),
+    ("How do I start a car with a flat battery?", "single", ASTRA, None),
     ("Convert 45 miles to kilometres.", "single", ASTRA, None),
 ])
 def test_natural_language_routing(text, mode, model, role):

@@ -240,6 +240,6 @@ def route(question: str, config: Dict[str, Any], specialists: Dict[str, str],
         return pick("research", "You asked for research.", role=None)
     if _ENGINEERING.search(question):
         return pick("single", "A single engineering opinion should be enough.", model=specialists["engineering"])
-    if asks_facts(question) and not stakes(scores) and not _DECISION.search(question):
+    if asks_facts(question) and not scores["legal"] and not _DECISION.search(question):
         return pick("single", "A question of fact, which suits the research specialist.", model=specialists["research"])
     return pick("single", "A single general opinion should be enough.", model=specialists["strategy"])

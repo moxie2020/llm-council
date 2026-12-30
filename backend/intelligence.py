@@ -158,6 +158,12 @@ _SIGNALS = {
         r"\bstrateg", r"\bcompetit", r"\bexpan(d|sion)", r"\bacqui(re|ring|sition)", r"\bpartner", r"\blaunch",
         r"\bbusiness model", r"\bhire\b|\bhiring\b|\blay ?offs?\b", r"\blong[- ]term", r"\bmarkets?\b", r"\bfranchis",
         r"\bmerg(e|er|ing)\b", r"\bpilot\b", r"\b(national|nationwide|industry|worldwide)\b", r"\b(co-?founders?|investors?|shareholders?)\b",
+        # Commitments that are hard to take back, in plain words
+        r"\b(buy(ing)?|purchas(e|ing)|order(ing)?|leas(e|ing)|open(ing)?|mov(e|ing)|relocat(e|ing)|switch(ing)?|outsourc(e|ing)|stop(ping)?|start(ing)?"
+        r"|build(ing)?|replac(e|ing)|drop(ping)?|clos(e|ing)|add(ing)?|enter(ing)?|leav(e|ing)|serv(e|ing))\b[^.?!]{0,40}"
+        r"\b(vans?|vehicles?|cars?|bus(es)?|trucks?|fleet|depots?|branch(es)?|locations?|offices?|headquarters|warehouses?|garages?|stores?|our own app"
+        r"|platforms?|dispatch\w*|night shifts?|services?|routes?|cit(y|ies)|regions?|airports?|suppliers?|insurers?|staffing)\b",
+        r"\bgrow(ing)? (our|my|the) \w+|\bgrowth\b", r"\b(owner-operators?|(sub)?contractors?|freelancers?|employees?)\b", r"\b(rebrand|rename|chang(e|ing) (our|the company'?s?|my company'?s?) name)",
     ],
     "legal": [
         r"\b(il)?legal", r"\blaws?\b(?! of)|\b(un)?lawful", r"\bregulat", r"\blicen[cs]", r"\bcomplian", r"\bliab", r"\bcontract|\bagreement\b",
